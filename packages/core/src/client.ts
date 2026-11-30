@@ -530,7 +530,9 @@ export class AgxClient {
 		capability: string,
 		payload: unknown,
 	): Promise<unknown> {
-		let card: AgxPeerCard | null;
+		this.assertRestored();
+		const stopCount = this.stopCount;
+		let card: AgxPeerCard | null = null;
 		try {
 			card = (await this.transport.resolvePeer(peer)).card;
 		} catch (error) {
@@ -539,8 +541,10 @@ export class AgxClient {
 				capability,
 				error: String(error),
 			});
-			return payload;
 		}
+		// The request is not tracked until it is sent, so a stop() that ran during
+		// the lookup has to be noticed here.
+		if (this.stopCount !== stopCount) throw new Error("AGX client stopped");
 		const schema = card?.skills?.find(
 			(candidate) => candidate.id === capability,
 		)?.inputSchema;
