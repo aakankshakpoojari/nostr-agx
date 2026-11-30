@@ -35,7 +35,18 @@ const mediaTypeSchema = z
 	.min(1)
 	.max(AGX_AGENT_CARD_LIMITS.mediaTypeChars)
 	.regex(mediaTypePattern);
-const schemaDocumentSchema = z.record(z.string(), z.unknown());
+// A card read from JSON text has "__proto__" as an own key, and zod's record
+// parser skips it, so it would vanish from the schema without a trace. Check
+// for it first and make the schema invalid.
+const schemaDocumentSchema = z
+	.custom(
+		(value) =>
+			typeof value !== "object" ||
+			value === null ||
+			!Object.hasOwn(value, "__proto__"),
+		{ message: 'schema must not have a top-level "__proto__" key' },
+	)
+	.pipe(z.record(z.string(), z.unknown()));
 
 // Not strict: unknown fields are dropped, so a later card version stays
 // readable as typed.
@@ -106,7 +117,13 @@ export function parseAgxAgentSkill(
 	try {
 		const parsed = skillSchema.safeParse(raw);
 		if (!parsed.success) {
-			return { problem: issueProblem(parsed.error) };
+			const problem = issueProblem(parsed.error);
+			// `id` is checked first, so a first issue inside a schema means the ID
+			// passed and can name the skill, as the other schema problems do.
+			const field = parsed.error.issues[0]?.path[0];
+			return field === "inputSchema" || field === "outputSchema"
+				? { problem: `${(raw as { id: string }).id} ${problem}` }
+				: { problem };
 		}
 		const skill = parsed.data;
 		for (const keyword of ["inputSchema", "outputSchema"] as const) {

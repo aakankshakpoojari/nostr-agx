@@ -349,6 +349,14 @@ function childPath(path: string, key: string): string {
 	return `${path}[${JSON.stringify(key)}]`;
 }
 
+/** A whole number's shortest decimal, which is what JSON.stringify writes: 1e25
+ * is a 1 and 25 zeros. Past 2^53 the stored double is only near that number. */
+function decimalInteger(value: number): bigint {
+	const [mantissa = "", exponent = "0"] = String(value).split("e");
+	const [whole = "", fraction = ""] = mantissa.split(".");
+	return BigInt(whole + fraction) * 10n ** BigInt(Number(exponent) - fraction.length);
+}
+
 function validatePayloadNode(
 	schema: AgxJsonSchema,
 	value: unknown,
@@ -403,15 +411,31 @@ function validatePayloadNode(
 			return `${path}: not below exclusiveMaximum`;
 		}
 		if (schema.multipleOf !== undefined) {
-			const quotient = value / (schema.multipleOf as number);
-			const tolerance =
-				Number.EPSILON * Math.max(1, Math.abs(quotient)) * 4;
-			// An overflowing quotient would compare NaN > tolerance (false) and pass.
-			if (
-				!Number.isFinite(quotient) ||
-				Math.abs(quotient - Math.round(quotient)) > tolerance
-			) {
-				return `${path}: not a multipleOf value`;
+			const step = schema.multipleOf as number;
+			// A whole number against a whole step is decided exactly: the rounding
+			// test below cannot reject anything once the quotient passes about 2^49.
+			// Past 2^53 parsing loses which text was sent, so a multiple of the
+			// stored value (`%` is exact) or of its shortest decimal both count. A
+			// fractional step or value keeps the rounding test, which reads 0.3 as
+			// a multiple of 0.1.
+			if (Number.isInteger(value) && Number.isInteger(step)) {
+				if (
+					value % step !== 0 &&
+					decimalInteger(value) % decimalInteger(step) !== 0n
+				) {
+					return `${path}: not a multipleOf value`;
+				}
+			} else {
+				const quotient = value / step;
+				const tolerance =
+					Number.EPSILON * Math.max(1, Math.abs(quotient)) * 4;
+				// An overflowing quotient would compare NaN > tolerance (false) and pass.
+				if (
+					!Number.isFinite(quotient) ||
+					Math.abs(quotient - Math.round(quotient)) > tolerance
+				) {
+					return `${path}: not a multipleOf value`;
+				}
 			}
 		}
 	}

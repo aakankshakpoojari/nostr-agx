@@ -1,10 +1,14 @@
 import {
 	AgxClient,
+	AgxPendingRequestStoreError,
 	type AgxLogger,
 	type AgxTransport,
+	type PendingRequestStore,
+	type RecoveredPendingRequest,
 	type TaskStatusUpdate,
 } from "@nostr-agx/core";
 import { MAX_WRAP_BACKDATE_SEC } from "@nostr-agx/nostr";
+import { MAX_BACKGROUND_TASKS_IN_FLIGHT, MAX_TASK_OPERATIONS_IN_FLIGHT } from "./idempotency.js";
 
 /** How often the inbox is polled for results while requests are waiting. */
 const RESULT_POLL_MS = 1_000;
@@ -20,10 +24,9 @@ function nowSec(): number {
  * inbox, because that one waits for a webhook while it runs a task: a workflow
  * answering a task that itself requests another agent's task through this
  * gateway would otherwise wait on a result that inbox cannot read until the
- * workflow returns. This client keeps its replay records in memory, never
- * dispatches anything but results, and polls only while a request waits; after
- * an idle spell longer than the NIP-59 backdate, the next request starts a
- * fresh client from now instead of reading everything since.
+ * workflow returns. Stored operations use durable correlation; recovery still
+ * starts from now, so results received while the gateway was fully down are not
+ * guaranteed until the requester gets its own durable cursor (S-14b).
  */
 export class Requester {
 	private waiting = 0;
@@ -35,6 +38,8 @@ export class Requester {
 	constructor(
 		private readonly transport: AgxTransport,
 		private readonly logger?: AgxLogger,
+		private readonly pendingRequests?: PendingRequestStore,
+		private readonly maxRestoredRequests = MAX_TASK_OPERATIONS_IN_FLIGHT + MAX_BACKGROUND_TASKS_IN_FLIGHT,
 	) {
 		this.client = this.newClient();
 	}
@@ -44,26 +49,56 @@ export class Requester {
 			transport: this.transport,
 			logger: this.logger,
 			startCursor: nowSec(),
+			pendingRequests: this.pendingRequests,
+			maxRestoredRequests: this.maxRestoredRequests,
 		});
+	}
+
+	async restore(): Promise<RecoveredPendingRequest[]> {
+		const recovered = await this.client.restorePendingRequests();
+		if (recovered.length > 0) {
+			this.waiting += recovered.length;
+			for (const handle of recovered) {
+				void handle.result.catch(() => undefined).finally(() => {
+					this.waiting -= 1;
+				});
+			}
+			this.poll();
+		}
+		return recovered;
 	}
 
 	/** Send a task and wait for its result; rejects as `AgxClient.request` does,
 	 * or when `signal` aborts (the API client went away), which stops polling
-	 * for it. */
+	 * for it. `storageKey` is the existing local task-operation ID. */
 	async request(
 		peer: string,
 		capability: string,
 		payload: unknown,
 		timeoutMs: number,
 		signal?: AbortSignal,
+		storageKey?: string,
 		onTaskStatus?: (update: TaskStatusUpdate) => void | Promise<void>,
 	): Promise<unknown> {
 		if (this.waiting === 0 && nowSec() - this.lastPolledSec > MAX_WRAP_BACKDATE_SEC) {
 			this.client = this.newClient();
 			this.lastPolledSec = nowSec();
 		}
+		try {
+			if ((await this.client.restorePendingRequests()).length > 0) {
+				throw new Error("AGX gateway recovered requests must be attached before new work");
+			}
+		} catch (error) {
+			// A local store problem, not the remote agent's failure, and nothing was
+			// sent yet: report it by type so its text stays in the gateway's log.
+			this.logger?.error?.("AGX gateway: stored requests could not be restored before new work", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			throw new AgxPendingRequestStoreError({ mayHavePublished: false });
+		}
 		const result = this.client.request(peer, capability, payload, {
 			timeoutMs,
+			storageKey: this.pendingRequests ? (storageKey ?? null) : undefined,
 			onTaskStatus,
 		});
 		// Settled by its timeout even when nobody waits for it any more.
@@ -89,8 +124,9 @@ export class Requester {
 		}
 	}
 
-	stop(): void {
+	async stop(): Promise<void> {
 		this.stopped = true;
+		await this.client.stop({ preservePending: true });
 	}
 
 	private poll(): void {

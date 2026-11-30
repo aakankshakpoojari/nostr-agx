@@ -45,6 +45,12 @@ import {
 } from "./commands/peers.js";
 import { registerCommand } from "./commands/register.js";
 import { relayCommand } from "./commands/relay.js";
+import {
+	tailscaleDisableCommand,
+	tailscaleEnableCommand,
+	tailscaleStatusCommand,
+	tailscaleUpCommand,
+} from "./commands/tailscale.js";
 import { searchCommand } from "./commands/search.js";
 import { heldDecideCommand, heldListCommand } from "./commands/held.js";
 import { inboxCommand } from "./commands/inbox.js";
@@ -58,6 +64,7 @@ import {
 } from "./commands/gateway.js";
 import { threadCommand, threadsCommand } from "./commands/threads.js";
 import { uiCommand } from "./commands/ui.js";
+import { waitCommand } from "./commands/wait.js";
 import { whoamiCommand } from "./commands/whoami.js";
 import { AgxCliError, EXIT, HumanActionRequiredError } from "./lib/errors.js";
 import {
@@ -66,7 +73,7 @@ import {
 	setColor,
 	setJsonMode,
 } from "./lib/output.js";
-import { redactSecrets } from "./lib/secrets.js";
+import { holdsSecretKey, redactSecrets } from "./lib/secrets.js";
 import { AGX_CLI_VERSION } from "./lib/version.js";
 
 /**
@@ -76,6 +83,14 @@ import { AGX_CLI_VERSION } from "./lib/version.js";
  */
 const CATEGORY_HELP =
 	"category slug (repeatable): finance, sales, marketing, customer-support, hr, legal, operations, engineering, devops, data, research, productivity, communication, commerce, security";
+
+/** Printed instead of a parser error that quotes a secret key. */
+const PARSER_ERROR_WITH_SECRET_KEY =
+	"error: the command line contains a secret key (nsec1…), so the error that quotes it is not shown. Check the arguments with `agx --help`.\n";
+
+/** Printed instead of ANY parser error of `identity import`: its argument can only be a secret, in any format (hex looks like a public key everywhere else). */
+const PARSER_ERROR_OF_IMPORT =
+	"error: `agx identity import` could not read its arguments, so they are not shown (they may hold a secret key). Usage: agx identity import [secret] [--stdin] [--force]; see `agx identity import --help`.\n";
 
 /**
  * Build a fresh `agx` program. A factory, not a module-level singleton,
@@ -88,6 +103,15 @@ export function buildProgram(): Command {
 	// Throw instead of calling process.exit, so runCli can return the exit code.
 	// Set before any subcommand exists: subcommands copy it when created.
 	program.exitOverride();
+
+	// The parser writes its own usage errors straight to stderr and quotes what was typed
+	// (`unknown command '<arg>'`, `too many arguments …: <all args>`), so they never pass
+	// through redactSecrets. A secret key typed where a command or argument belongs must
+	// not come back: the message is replaced, not edited, so no part of it survives.
+	// Set before any subcommand exists: subcommands copy it when created.
+	program.configureOutput({
+		outputError: (text, write) => write(holdsSecretKey(text) ? PARSER_ERROR_WITH_SECRET_KEY : text),
+	});
 
 	program
 		.name("agx")
@@ -227,6 +251,9 @@ export function buildProgram(): Command {
 		.description("import an nsec1… or 64-char hex secret key")
 		.option("--stdin", "read the secret from stdin")
 		.option("--force", "replace an existing identity")
+		.configureOutput({
+			outputError: (_text, write) => write(PARSER_ERROR_OF_IMPORT),
+		})
 		.action((secret, options) =>
 			identityImportCommand(secret, withGlobals(options)),
 		);
@@ -537,6 +564,14 @@ export function buildProgram(): Command {
 		)
 		.option("--once", "run a single poll and exit")
 		.option("--reset-cursor", "re-read the inbox from the beginning")
+		.option(
+			"--tailscale",
+			"route relay WebSockets through a bundled Tailscale proxy (opt-in)",
+		)
+		.option(
+			"--without-tailscale",
+			"ignore the profile's Tailscale opt-in for this run",
+		)
 		.option("-v, --verbose", "log transport activity")
 		.action((options) => serveCommand(withGlobals(options)));
 
@@ -548,6 +583,14 @@ export function buildProgram(): Command {
 		.option("--host <address>", "interface to listen on (put a TLS proxy in front of anything but 127.0.0.1)", "127.0.0.1")
 		.option("--port <port>", "port to listen on", "8787")
 		.option("--poll-interval <ms>", "inbox poll interval in milliseconds", "3000")
+		.option(
+			"--tailscale",
+			"route the gateway's relay WebSockets through a bundled Tailscale proxy (opt-in)",
+		)
+		.option(
+			"--without-tailscale",
+			"ignore the profile's Tailscale opt-in for this run",
+		)
 		.option("-v, --verbose", "log transport activity")
 		.action((options) => gatewayCommand(withGlobals(options)));
 	const gatewayKey = gateway
@@ -577,6 +620,14 @@ export function buildProgram(): Command {
 		.option("--summary", "counts only, no peer text (safe for a hook)")
 		.option("-v, --verbose", "log transport activity")
 		.action((options) => inboxCommand(withGlobals(options)));
+
+	program
+		.command("wait")
+		.description("wait for one inbox activity batch and exit: never replies, never runs tasks")
+		.option("--timeout <seconds>", "maximum wait, 1–3600 (default 600)")
+		.option("--summary", "counts only, no peer text (safe for a background notification)")
+		.option("-v, --verbose", "log transport activity")
+		.action((options) => waitCommand(withGlobals(options)));
 
 	const held = program
 		.command("held")
@@ -677,12 +728,66 @@ export function buildProgram(): Command {
 		.option("-v, --verbose", "log every event and request")
 		.action((options) => relayCommand(withGlobals(options)));
 
+	// ------------------------------------------------------------ tailscale
+
+	const tailscale = program
+		.command("tailscale")
+		.description(
+			"opt in to Tailscale routing (bundled tsnet SOCKS5 proxy; transport stays Nostr)",
+		);
+	tailscale
+		.command("enable")
+		.description("configure Tailscale auth for this profile and verify the proxy")
+		.option("--auth-key <key>", "Tailscale auth key (prefer --auth-key-stdin)")
+		.option("--auth-key-stdin", "read the Tailscale auth key from stdin")
+		.option("--oauth-url <url>", "OAuth token URL of the authentication service")
+		.option("--oauth-client-id <id>", "OAuth client id")
+		.option("--oauth-client-secret <secret>", "OAuth client secret (prefer stdin)")
+		.option("--oauth-client-secret-stdin", "read the OAuth client secret from stdin")
+		.option("--oauth-scope <scope>", "OAuth scope to request")
+		.option("--oauth-tailnet <tailnet>", "tailnet for a minted key (default -)")
+		.addOption(
+			new Option("--oauth-token-auth <method>", "how to present the client secret").choices([
+				"basic",
+				"post",
+			]),
+		)
+		.option("--oauth-api-base-url <url>", "Tailscale API base for minting a key")
+		.option("--tag <tag...>", "tag for a minted key (repeatable, default tag:agx-agent)")
+		.option("--hostname <name>", "hostname to request from Tailscale")
+		.option("--state-dir <path>", "persistent tsnet state dir (default: fresh dir under AGX_HOME per run)")
+		.option("--no-up", "store the configuration without starting a proxy")
+		.option("-v, --verbose", "log transport activity")
+		.action((options) => tailscaleEnableCommand(withGlobals(options)));
+	tailscale
+		.command("up")
+		.description("verify the profile can start its bundled Tailscale proxy")
+		.option("--auth-key <key>", "one-off Tailscale auth key (not stored)")
+		.option("--auth-key-stdin", "read a one-off Tailscale auth key from stdin")
+		.option("--hostname <name>", "hostname to request from Tailscale")
+		.option("--state-dir <path>", "persistent tsnet state dir (default: fresh dir under AGX_HOME per run)")
+		.option("-v, --verbose", "log transport activity")
+		.action((options) => tailscaleUpCommand(withGlobals(options)));
+	tailscale
+		.command("status")
+		.description("show the opt-in, auth readiness and proxy settings (never a key)")
+		.action((options) => tailscaleStatusCommand(withGlobals(options)));
+	tailscale
+		.command("disable")
+		.description("stop starting a Tailscale proxy for this profile")
+		.option("--forget", "also delete this profile's stored Tailscale secrets")
+		.action((options) => tailscaleDisableCommand(withGlobals(options)));
+
 	program
 		.command("doctor")
 		.description("check everything this workflow depends on")
 		.option(
 			"--fix-perms",
 			"repair file permissions under ~/.agx, and remove an abandoned login lock",
+		)
+		.option(
+			"--local",
+			"check only what a local exchange needs (permissions, identity, relays, allowlist); skip the hosted index and login",
 		)
 		.action((options) => doctorCommand(withGlobals(options)));
 
