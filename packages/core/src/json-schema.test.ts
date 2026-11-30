@@ -104,9 +104,33 @@ describe("AGX JSON Schema validation", () => {
 			expectInvalid(multipleOf(1e-320), 1.5, /multipleOf/);
 		});
 
-		/** The exact answer, from integer arithmetic. */
+		/** A whole number as it is written and sent: 1e25 is a 1 and 25 zeros. */
+		const written = (n: number) => {
+			const [mantissa = "", exponent = "0"] = n.toExponential().split("e");
+			const decimals = mantissa.split(".")[1]?.length ?? 0;
+			return (
+				BigInt(mantissa.replace(".", "")) *
+				10n ** BigInt(Number(exponent) - decimals)
+			);
+		};
+
+		/** The exact answer, from integer arithmetic on the written digits. */
 		const isMultiple = (value: number, step: number) =>
-			BigInt(value) % BigInt(step) === 0n;
+			written(value) % written(step) === 0n;
+
+		it("reads a huge whole number as written, not as the double stores it", () => {
+			// The double nearest 1e25 is 10000000000000000905969664, so `%` says
+			// that 1e25 is not a multiple of 10.
+			expect(1e25 % 10).not.toBe(0);
+			expectValid(multipleOf(10), 1e25);
+			expectValid(multipleOf(10), -1e25);
+			expectValid(multipleOf(10), 1e30);
+			expectValid(multipleOf(5), 1e23);
+			expectValid(multipleOf(3), 3e25);
+			expectValid(multipleOf(100), 1e100);
+			expectValid(multipleOf(1e23), 3e23);
+			expectInvalid(multipleOf(3), 1e25, /multipleOf/);
+		});
 
 		it("rejects a huge whole number that is not a multiple", () => {
 			// Past 2^53 every double is whole, so a rounding test passes anything.
