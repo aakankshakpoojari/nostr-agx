@@ -341,4 +341,86 @@ describe("request() with both validate and storageKey", () => {
 		expect(store.calls).toEqual([]);
 		await alice.stop();
 	});
+
+	/** Holds the next card lookup open until the returned function is called. */
+	function holdLookup(wire: Wire): () => void {
+		let release!: () => void;
+		const held = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		wire.resolvePeer.mockImplementationOnce(async () => {
+			await held;
+			return { relays: [], card: reviewCard };
+		});
+		return release;
+	}
+
+	it.each([
+		["stop()", {}],
+		["stop({ preservePending: true })", { preservePending: true }],
+	])("%s during the card lookup sends and stores nothing", async (_name, stopOptions) => {
+		const wire = new Wire(reviewCard);
+		const store = new RecordingStore();
+		const alice = await durableClient(wire, store);
+		const release = holdLookup(wire);
+
+		const outcome = alice
+			.request(BOB, CAPABILITY, { a: 1 }, { validate: true, storageKey: "op-7" })
+			.then(
+				() => "resolved",
+				(error: Error) => error.message,
+			);
+		await alice.stop(stopOptions);
+		release();
+		await new Promise((resolve) => setTimeout(resolve, 20));
+
+		expect(wire.published).toEqual([]);
+		expect(store.calls).toEqual([]);
+		await expect(
+			Promise.race([outcome, Promise.resolve("still pending")]),
+		).resolves.toBe("AGX client stopped");
+	});
+
+	it("stop() during a card lookup that then fails sends nothing", async () => {
+		const wire = new Wire(reviewCard);
+		const store = new RecordingStore();
+		const alice = await durableClient(wire, store);
+		let fail!: (error: Error) => void;
+		wire.resolvePeer.mockImplementationOnce(
+			() =>
+				new Promise((_resolve, reject) => {
+					fail = reject;
+				}),
+		);
+
+		const outcome = alice
+			.streamRequest(BOB, CAPABILITY, { a: 1 }, { validate: true })
+			.then(
+				() => "sent",
+				(error: Error) => error.message,
+			);
+		await alice.stop();
+		fail(new Error("relay down"));
+		await new Promise((resolve) => setTimeout(resolve, 20));
+
+		expect(wire.published).toEqual([]);
+		await expect(
+			Promise.race([outcome, Promise.resolve("still pending")]),
+		).resolves.toBe("AGX client stopped");
+	});
+
+	it("does not look the peer up for a durable client that was never restored", async () => {
+		const wire = new Wire(reviewCard);
+		const alice = new AgxClient({
+			transport: wire.transport(),
+			pendingRequests: new RecordingStore(),
+			startCursor: 0,
+		});
+
+		await expect(
+			alice.request(BOB, CAPABILITY, { a: 1 }, { validate: true }),
+		).rejects.toThrow(/must be restored/);
+		expect(wire.resolvePeer).not.toHaveBeenCalled();
+		await alice.stop();
+	});
 });
