@@ -28,6 +28,26 @@ describe("a __proto__ key in a skill schema", () => {
 		},
 	);
 
+	it.each(["inputSchema", "outputSchema"])(
+		"names the skill in the problem with its %s",
+		(keyword) => {
+			expect(
+				parseAgxAgentSkill(skillFromCard('{"__proto__":{}}', keyword)),
+			).toEqual({
+				problem: `invoice.review ${keyword}: schema must not have a top-level "__proto__" key`,
+			});
+		},
+	);
+
+	it("does not name a skill by an ID that failed its own check", () => {
+		const raw = JSON.parse(
+			'{"id":"billing.*","description":"Review","inputSchema":{"__proto__":{}}}',
+		);
+		expect(parseAgxAgentSkill(raw)).toEqual({
+			problem: "id: typed skill IDs must be concrete capability keys",
+		});
+	});
+
 	it.each(['{"type":"string"}', "null", "1", '"x"', "[]", "{}"])(
 		"is rejected whatever its value: %s",
 		(value) => {
