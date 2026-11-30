@@ -117,7 +117,13 @@ export function parseAgxAgentSkill(
 	try {
 		const parsed = skillSchema.safeParse(raw);
 		if (!parsed.success) {
-			return { problem: issueProblem(parsed.error) };
+			const problem = issueProblem(parsed.error);
+			// `id` is checked first, so a first issue inside a schema means the ID
+			// passed and can name the skill, as the other schema problems do.
+			const field = parsed.error.issues[0]?.path[0];
+			return field === "inputSchema" || field === "outputSchema"
+				? { problem: `${(raw as { id: string }).id} ${problem}` }
+				: { problem };
 		}
 		const skill = parsed.data;
 		for (const keyword of ["inputSchema", "outputSchema"] as const) {
