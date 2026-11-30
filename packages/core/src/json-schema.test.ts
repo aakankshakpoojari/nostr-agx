@@ -114,9 +114,22 @@ describe("AGX JSON Schema validation", () => {
 			);
 		};
 
-		/** The exact answer, from integer arithmetic on the written digits. */
+		/** Integer arithmetic on either reading: the stored value, or the digits it
+		 * is written with. */
 		const isMultiple = (value: number, step: number) =>
+			BigInt(value) % BigInt(step) === 0n ||
 			written(value) % written(step) === 0n;
+
+		it("accepts a huge whole number that is a multiple as stored only", () => {
+			// A sender with 64-bit integers writes 2^55 as 36028797018963968, which
+			// 4 divides. JSON.stringify writes the same double as ...970.
+			expectValid(multipleOf(4), 2 ** 55);
+			expectValid(multipleOf(16), 2 ** 60);
+			expectValid(multipleOf(1024), 2 ** 60);
+			expectValid(multipleOf(4096), 2 ** 63);
+			// Parsing loses which text was sent, so either reading counts.
+			expectValid(multipleOf(5), 2 ** 60);
+		});
 
 		it("reads a huge whole number as written, not as the double stores it", () => {
 			// The double nearest 1e25 is 10000000000000000905969664, so `%` says
