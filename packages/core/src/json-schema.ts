@@ -349,6 +349,14 @@ function childPath(path: string, key: string): string {
 	return `${path}[${JSON.stringify(key)}]`;
 }
 
+/** A whole number as the digits JSON writes it with: 1e25 is a 1 and 25 zeros.
+ * Past 2^53 the stored double is only near that number. */
+function writtenInteger(value: number): bigint {
+	const [mantissa = "", exponent = "0"] = String(value).split("e");
+	const [whole = "", fraction = ""] = mantissa.split(".");
+	return BigInt(whole + fraction) * 10n ** BigInt(Number(exponent) - fraction.length);
+}
+
 function validatePayloadNode(
 	schema: AgxJsonSchema,
 	value: unknown,
@@ -404,12 +412,12 @@ function validatePayloadNode(
 		}
 		if (schema.multipleOf !== undefined) {
 			const step = schema.multipleOf as number;
-			// `%` on doubles is exact, so a whole number against a whole step is
-			// checked with it: the rounding test below cannot reject anything once
-			// the quotient passes about 2^49. A fractional step or value keeps the
+			// A whole number against a whole step is decided exactly, on the written
+			// digits: the rounding test below cannot reject anything once the
+			// quotient passes about 2^49. A fractional step or value keeps the
 			// rounding test, which reads 0.3 as a multiple of 0.1.
 			if (Number.isInteger(value) && Number.isInteger(step)) {
-				if (value % step !== 0) {
+				if (writtenInteger(value) % writtenInteger(step) !== 0n) {
 					return `${path}: not a multipleOf value`;
 				}
 			} else {
