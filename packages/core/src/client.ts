@@ -531,7 +531,6 @@ export class AgxClient {
 		payload: unknown,
 	): Promise<unknown> {
 		this.assertRestored();
-		const stopCount = this.stopCount;
 		let card: AgxPeerCard | null = null;
 		try {
 			card = (await this.transport.resolvePeer(peer)).card;
@@ -542,9 +541,6 @@ export class AgxClient {
 				error: String(error),
 			});
 		}
-		// The request is not tracked until it is sent, so a stop() that ran during
-		// the lookup has to be noticed here.
-		if (this.stopCount !== stopCount) throw new Error("AGX client stopped");
 		const schema = card?.skills?.find(
 			(candidate) => candidate.id === capability,
 		)?.inputSchema;
@@ -576,9 +572,13 @@ export class AgxClient {
 			storageKey?: string | null;
 		},
 	): Promise<Output> {
+		// The request is not tracked until it is sent, so a stop() that runs while
+		// the preflight is awaited has to be noticed here.
+		const stopCount = this.stopCount;
 		const sent = opts?.validate
 			? await this.preflightInput(peer, capability, payload)
 			: payload;
+		if (this.stopCount !== stopCount) throw new Error("AGX client stopped");
 		const { result } = await this.sendRequest<Output>(
 			peer,
 			capability,
@@ -596,9 +596,13 @@ export class AgxClient {
 		payload: unknown,
 		opts?: { timeoutMs?: number; validate?: boolean },
 	): Promise<StreamResponse<Output>> {
+		// The request is not tracked until it is sent, so a stop() that runs while
+		// the preflight is awaited has to be noticed here.
+		const stopCount = this.stopCount;
 		const sent = opts?.validate
 			? await this.preflightInput(peer, capability, payload)
 			: payload;
+		if (this.stopCount !== stopCount) throw new Error("AGX client stopped");
 		const taskId = randomId();
 		let resolveResult!: (output: Output) => void;
 		let rejectResult!: (error: Error) => void;
