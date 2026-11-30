@@ -409,6 +409,42 @@ describe("request() with both validate and storageKey", () => {
 		).resolves.toBe("AGX client stopped");
 	});
 
+	// The lookup's answer reaches the caller a few microtasks after it resolves.
+	// Whenever stop() lands in that stretch, nothing may be left behind.
+	it.each([0, 1, 2, 3, 4, 5, 6, 7, 8])(
+		"a stop() %i microtasks after the lookup leaves no record and no pending request",
+		async (ticks) => {
+			for (const streaming of [false, true]) {
+				const wire = new Wire(reviewCard);
+				const store = new RecordingStore();
+				const alice = await durableClient(wire, store);
+				const release = holdLookup(wire);
+
+				const started = streaming
+					? alice
+							.streamRequest(BOB, CAPABILITY, { a: 1 }, { validate: true })
+							.then((stream) => stream.result)
+					: alice.request(BOB, CAPABILITY, { a: 1 }, {
+							validate: true,
+							storageKey: "op-8",
+						});
+				const outcome = started.then(
+					() => "resolved",
+					(error: Error) => error.message,
+				);
+				release();
+				for (let tick = 0; tick < ticks; tick++) await null;
+				await alice.stop();
+				await new Promise((resolve) => setTimeout(resolve, 20));
+
+				expect(store.records.size).toBe(0);
+				await expect(
+					Promise.race([outcome, Promise.resolve("still pending")]),
+				).resolves.toBe("AGX client stopped");
+			}
+		},
+	);
+
 	it("does not look the peer up for a durable client that was never restored", async () => {
 		const wire = new Wire(reviewCard);
 		const alice = new AgxClient({
