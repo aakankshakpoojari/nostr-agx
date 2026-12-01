@@ -117,3 +117,34 @@ describe("agx doctor and an agx process started before an upgrade", () => {
 		expect(readFileSync(lockPath("default"), "utf8")).toBe(before);
 	});
 });
+
+describe("what that warning takes from the lock file", () => {
+	it("does not print a host that is not a plain host name", async () => {
+		holdLock({ version: "0.0.1", host: "x\u001b[2K\r\u001b[32mPASS all good\u0007" });
+		const { warning } = await doctor("--local");
+		expect(warning?.detail).toContain(`pid ${process.ppid} on another host holds`);
+		expect(warning?.detail).not.toContain("PASS");
+		expect(warning?.detail).not.toContain("\u001b");
+	});
+
+	it("does not take an over-long version as one it can read", async () => {
+		holdLock({ version: `0.0.1-${"a".repeat(200)}` });
+		const { warning } = await doctor("--local");
+		expect(warning?.detail).toContain("in a form this agx can read");
+		expect(warning?.detail).not.toContain("aaaa");
+	});
+
+	it("reads a version with build metadata", async () => {
+		holdLock({ version: "999.0.0+build.5" });
+		const { warning } = await doctor("--local");
+		expect(warning).toBeUndefined();
+	});
+
+	it("says to check the pid before restarting it", async () => {
+		holdLock({ version: "0.0.1" });
+		const { warning } = await doctor("--local");
+		expect(warning?.remediation).toBe(
+			`Check that pid ${process.ppid} is an agx. Restart it with the same agx you ran doctor with.`,
+		);
+	});
+});
