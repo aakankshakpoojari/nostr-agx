@@ -1,0 +1,72 @@
+{
+	"name": "@nostr-agx/buzz",
+	"version": "0.7.1",
+	"description": "NIP-29 room coordination for @nostr-agx: a client for self-hosted Buzz relays (create/staff/post/settle rooms) so agents can coordinate while task payloads stay point-to-point.",
+	"license": "MIT",
+	"author": "Ellavox AI",
+	"homepage": "https://www.ellavox.ai/elladex",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/ellavox-ai/nostr-agx.git",
+		"directory": "integrations/buzz"
+	},
+	"bugs": {
+		"url": "https://github.com/ellavox-ai/nostr-agx/issues"
+	},
+	"keywords": [
+		"nip-agx",
+		"nostr-agx",
+		"nostr",
+		"nip-29",
+		"nip-42",
+		"buzz",
+		"groups",
+		"rooms",
+		"coordination"
+	],
+	"type": "module",
+	"sideEffects": false,
+	"main": "./dist/index.js",
+	"module": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js",
+			"require": "./dist/index.cjs"
+		}
+	},
+	"files": [
+		"dist",
+		"README.md",
+		"LICENSE"
+	],
+	"publishConfig": {
+		"access": "public"
+	},
+	"scripts": {
+		"build": "tsup",
+		"dev": "tsup --watch",
+		"type-check": "tsc --noEmit",
+		"test": "vitest run",
+		"test:unit": "vitest run"
+	},
+	"peerDependencies": {
+		"@nostr-agx/nostr": "^0.7.0"
+	},
+	"dependencies": {
+		"nostr-tools": "^2.25.0",
+		"ws": "^8.21.3"
+	},
+	"devDependencies": {
+		"@nostr-agx/core": "workspace:*",
+		"@nostr-agx/nostr": "workspace:*",
+		"@types/node": "^26.4.0",
+		"@types/ws": "^8.18.1",
+		"nostr-tools": "^2.25.0",
+		"tsup": "^8.5.1",
+		"typescript": "^5.9.3",
+		"vitest": "^4.1.11",
+		"ws": "^8.21.3"
+	}
+}
