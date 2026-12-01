@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { pathToFileURL, fileURLToPath } from "node:url";
 import {
 	AgxClient,
 	type AgxIncomingMessage,
@@ -8,6 +8,7 @@ import {
 	DEFAULT_CONTENT_TYPE,
 	type Task,
 } from "@nostr-agx/core";
+import { BuzzClient, postStatus, publishProfile, staffRoom, subscribeRoom } from "@nostr-agx/buzz";
 import kleur from "kleur";
 import { effectiveProfile, resolveProfileName } from "../lib/config.js";
 import { AgxCliError, EXIT } from "../lib/errors.js";
@@ -22,16 +23,45 @@ import {
 import { heading, info, kv, say, shortNpub, warn } from "../lib/output.js";
 import { profileDir } from "../lib/paths.js";
 import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
+import { RoomStatusReporter, shouldReactToRoomMessage } from "../lib/room-reporter.js";
+import {
+	ActivityHub,
+	ConsoleActivitySink,
+	JsonlActivitySink,
+	createActivityContext,
+	activityJournalPath,
+	type ActivitySink,
+	type HandlerActivityContext,
+} from "../lib/activity.js";
+import { loadRoomCa, resolveRoomEvents, resolveRoomRelayUrl } from "../lib/room-relay.js";
 import {
 	capabilitiesToServe,
 	noTasksConflicts,
 	PING_CAPABILITY,
+	ROOM_LISTENER_HOOK,
 	servesPing,
 	unservedTaskNote,
 } from "../lib/serve-tasks.js";
 import { FileSeenStore, loadState, updateState } from "../lib/state.js";
 import { MessageStore } from "../lib/store/message-store.js";
+import { RoomStore } from "../lib/store/room-store.js";
+import { LocalSpawnProvider } from "../lib/spawn-provider.js";
 import { createTransport, makeLogger } from "../lib/transport.js";
+import { resolveCapabilityPeer } from "../lib/dispatch.js";
+
+/** This CLI's entry, for spawned sub-agents (a copy of THIS binary serves).
+ * Resolved against the BUILT layout first (the single-file bundle at
+ * dist/agx.js), with a fallback for source-layout runs; resolved lazily — at
+ * spawn time — so importing this module never depends on a build. */
+function resolveCliEntry(): string {
+	for (const candidate of ["./agx.js", "../agx.js"]) {
+		const path = fileURLToPath(new URL(candidate, import.meta.url));
+		if (existsSync(path)) {
+			return path;
+		}
+	}
+	throw new Error("cannot locate the built CLI entry (dist/agx.js) — run: pnpm build");
+}
 
 /**
  * Run as a real off-platform agent: connect to relays, poll, decrypt, dispatch
@@ -70,14 +100,50 @@ export interface ServeOptions {
 	/** `--tailscale` / `--without-tailscale`; config is the opt-in default. */
 	tailscale?: boolean;
 	withoutTailscale?: boolean;
+	/**
+	 * Post this task's status transitions into a Buzz room (NIP-29). The value is
+	 * the room's channel id (from `agx room create`); the first task this serve
+	 * accepts is bound to the room when the profile has no mapping for it yet.
+	 * Coordination only — the task's payloads stay on the 1:1 transport.
+	 */
+	room?: string;
+	/** The Buzz relay to post room status to (defaults to the profile's roomRelay). */
+	roomRelay?: string;
+	/** Which emissions the room sees: all | log (default) | status. `all` posts
+	 * `debug` activity too — an LLM runner's thinking trace. */
+	roomEvents?: string;
+	/** PEM file to trust for a wss:// room relay with a private CA. */
+	roomCa?: string;
+	/**
+	 * Also LISTEN to the room: human-typed messages (prose without a `status`
+	 * tag, not the serve's own) are handed to the handler module's reserved
+	 * `room.message` hook, and whatever it returns is posted back into the room.
+	 * Without it, serve only writes status transitions.
+	 */
+	roomListen?: boolean;
+	/** Create sub-agents on demand when `ctx.spawn` has no peer and no agent
+	 * advertises the capability. The spawned agent is a throwaway profile that
+	 * serves only this one, and is torn down with its task. */
+	spawnNew?: boolean;
+	/** Handler template every spawned sub-agent runs (default: serve's built-in
+	 * stand-in answering the spawned capability). */
+	spawnHandler?: string;
 }
 
-/** What a `--handler` module default-exports: capability key → implementation. */
+/** What a `--handler` module default-exports: capability key → implementation.
+ * The third argument is the activity context: `ctx.log`/`ctx.progress` emit
+ * coordination lines (console, the profile journal, and — under `--room` — the
+ * Buzz room), `ctx.notify` directs a line at one peer, `ctx.spawn` runs a
+ * subtask on another agent over the 1:1 transport. The reserved key
+ * `room.message` (only called under `serve --room --room-listen`) has a
+ * different shape: it receives the inbound room message and the same context,
+ * and may return the reply text. */
 export type HandlerModule = Record<
 	string,
 	(
 		payload: Record<string, unknown>,
 		task: Task<Record<string, unknown>>,
+		ctx?: HandlerActivityContext,
 	) => unknown | Promise<unknown>
 >;
 
@@ -209,6 +275,112 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	});
 	// Keeps what arrives, held senders' text included. Output below is unchanged.
 	const store = new MessageStore(profileDir(profileName), undefined, { claimSpool: true });
+
+	// Activity: every handler emission fans out to the sinks wired here. The
+	// console keeps serve's output informative; the journal makes the profile's
+	// activity durable. Room reporters are PER-TASK sinks (the room bound to
+	// the task's capability) and join emissions via the task's context. A
+	// failed sink never fails the task.
+	const activitySinks: ActivitySink[] = [
+		new ConsoleActivitySink((line) => say(kleur.dim(`ACT   ${neutralizeControls(line)}`))),
+		new JsonlActivitySink(activityJournalPath(profileDir(profileName))),
+	];
+
+	// Room coordination: a pinned `--room` (every task) or the profile's local
+	// `rooms` bindings (capability → room, consulted per task). Bindings are
+	// local policy — they never cross the wire, and a task envelope never
+	// touches a room relay. All bindings use the profile's `roomRelay`; one
+	// that cannot connect is skipped with a warning (serve runs unobserved for
+	// that capability), while an explicit `--room` stays fatal. The room
+	// connection is kept for the process lifetime (it reconnects with the
+	// socket); a failed room post never fails the task — see RoomStatusReporter.
+	const roomStore = new RoomStore(profileDir(profileName));
+	// The name humans see in the room: the profile's org (the Agent Card's
+	// display label) when set, the profile name otherwise.
+	const displayName = profile.org ?? profileName;
+	const publishRoomProfile = async (client: BuzzClient): Promise<void> => {
+		try {
+			await publishProfile(client, { name: displayName, about: "AGX agent" });
+		} catch (error) {
+			warn(
+				`Could not publish this agent's profile name: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	};
+	let roomReporter: RoomStatusReporter | null = null;
+	let roomClient: BuzzClient | null = null;
+	const boundReporters: { capability?: string; room: string; reporter: RoomStatusReporter }[] = [];
+	if (options.room) {
+		const roomRelayUrl = resolveRoomRelayUrl(options.roomRelay, profile);
+		roomClient = new BuzzClient({
+			url: roomRelayUrl,
+			signer: identity.signer,
+			ca: loadRoomCa(options.roomCa, profile),
+			// On the tailnet the room relay is dialed through the SAME proxied
+			// WebSocket the payload transport uses — one tsnet node, one route.
+			wsImpl: transport.webSocket,
+		});
+		try {
+			await roomClient.connect();
+		} catch (error) {
+			throw new AgxCliError(
+				`Could not reach the room relay ${roomRelayUrl}: ${error instanceof Error ? error.message : String(error)}`,
+				{
+					exitCode: EXIT.network,
+					remediation: `Start the relay, or change this profile's room relay:\n    agx config set roomRelay ws://localhost:3000\n  (serve runs fine without --room)`,
+				},
+			);
+		}
+		roomReporter = new RoomStatusReporter({
+			client: roomClient,
+			store: roomStore,
+			record: roomStore.byChannel(options.room),
+			channelId: options.room,
+			relay: roomRelayUrl,
+			logger,
+			events: resolveRoomEvents(options.roomEvents, profile),
+			name: displayName,
+		});
+		await publishRoomProfile(roomClient);
+		boundReporters.push({ room: options.room, reporter: roomReporter });
+		// --room-listen: hand human-typed room prose to the handler's reserved
+		// `room.message` hook and post its answer back. The guards (own posts,
+		// tagged agent lines, a per-run cap) live in the listener block below,
+		// after the handlers are loaded.
+	} else {
+		const profileEvents = resolveRoomEvents(options.roomEvents, profile);
+		for (const binding of profile.rooms) {
+			try {
+				const roomRelayUrl = resolveRoomRelayUrl(options.roomRelay, profile);
+				const bindingClient = new BuzzClient({
+					url: roomRelayUrl,
+					signer: identity.signer,
+					ca: loadRoomCa(options.roomCa, profile),
+					wsImpl: transport.webSocket,
+				});
+				await bindingClient.connect();
+				const reporter = new RoomStatusReporter({
+					client: bindingClient,
+					store: roomStore,
+					record: roomStore.byChannel(binding.room),
+					channelId: binding.room,
+					relay: roomRelayUrl,
+					logger,
+					events: binding.events ?? profileEvents,
+					name: displayName,
+				});
+				boundReporters.push({ capability: binding.capability, room: binding.room, reporter });
+				await publishRoomProfile(bindingClient);
+			} catch (error) {
+				warn(
+					`Room binding "${binding.capability}" → ${binding.room} skipped: ${
+						error instanceof Error ? error.message : String(error)
+					}`,
+				);
+			}
+		}
+	}
+	const activityHub = new ActivityHub(activitySinks);
 	const collector = createCollector({
 		store,
 		allowed,
@@ -237,6 +409,11 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			),
 		);
 		say(kleur.dim(`       allow this peer:  agx identity allow ${npub}`));
+		// The room learns that a stranger knocked, not who the stranger is: a
+		// deny line carries the capability and the event, not the sender's key.
+		for (const { reporter } of boundReporters) {
+			void reporter.note(`✗ denied task ${capability} — sender not on the allowlist`);
+		}
 		say(
 			kleur.dim(
 				"       allow every peer: agx serve --allow-all   (accepts tasks from anyone)",
@@ -250,6 +427,11 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		logger,
 		identity: { org: profile.org ?? undefined, nip05: profile.nip05 },
 		startCursor: state.cursor,
+		// A room handler can `ctx.delegate(...)` to a sub-agent and AWAIT its
+		// result. With the default concurrency of 1 this pump waits for the
+		// handler to finish, so it would never see the delegated result — a
+		// deadlock. Room serves get one spare slot; ordinary serves are unchanged.
+		maxConcurrentTasks: boundReporters.length > 0 || options.spawnNew ? 2 : undefined,
 		// The sentinel, never `() => true` — the SPEC treats open access as a
 		// deliberate opt-in, and the literal is what makes that legible.
 		authorize: options.allowAll
@@ -397,12 +579,186 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		},
 	});
 
+	// ctx.spawn: a handler's subtask runs on the SAME `AgxClient.request` a
+	// normal 1:1 task uses — a pinned `{ peer }`, a capability resolved by the
+	// Agent-Card scan, or an agent created on demand (`--spawn-new`). Only the
+	// coordination around a spawn reaches the activity sinks, never the payload.
+	activityHub.setDispatcher(async (capability, payload, opts) =>
+		client.request(opts?.peer!, capability, payload, opts),
+	);
+	// Dispatch (`existing`): the card scan runs on this profile's relays, and
+	// THIS serve's allowlist is the decision — discovery finds candidates,
+	// authorization still says who may be invoked.
+	activityHub.setDispatchResolver(async (capability) =>
+		resolveCapabilityPeer({
+			capability,
+			relays: profile.relays,
+			// Card scans ride the proxied sockets too: in a tailnet deployment
+			// the payload relays (where cards live) are only reachable there.
+			ws: transport.webSocket,
+			allowed: (pubkey) => options.allowAll === true || allowed.has(pubkey),
+			logger,
+		}),
+	);
+	if (options.spawnNew) {
+		const provider = new LocalSpawnProvider({
+			cliPath: resolveCliEntry(),
+			parentProfile: profileName,
+			parentNpub: identity.npub,
+			relays: profile.relays,
+			handler: options.spawnHandler,
+			roomRelay: profile.roomRelay ?? undefined,
+			roomRelayCa: profile.roomRelayCa ?? undefined,
+			tailscale: profile.tailscale,
+			roomEvents: resolveRoomEvents(options.roomEvents, profile),
+			// The sub-agent JOINS the room(s) live: staffed by this serve (it
+			// needs room admin for that — failure is announced, not fatal), then
+			// started with --room so its own statuses and activity mirror.
+			attach: roomClient
+				? async (peerHex: string) => {
+						const roomIds: string[] = [];
+						for (const { room, reporter } of boundReporters) {
+							try {
+								const staffed = await staffRoom(roomClient, { h: room, participants: [peerHex] });
+								if (!staffed.ok) {
+									throw new Error(staffed.message || "relay refused");
+								}
+								roomIds.push(room);
+								await reporter.note(`spawn: sub-agent ${toDisplayNpub(peerHex)} joined the room`);
+							} catch (error) {
+								void reporter.note(
+									`spawn: could not staff the new sub-agent (${error instanceof Error ? error.message : String(error)})`,
+								);
+							}
+						}
+						return roomIds;
+					}
+				: undefined,
+		});
+		activityHub.setSpawnProvider(provider);
+		// A serve that dies with a spawned agent still running reaps it here.
+		process.once("exit", () => provider.stopAll());
+	}
+
 	// A handler module turns this from a demo into an actual runtime binding: the
 	// file default-exports `{ [capability]: (payload, task) => result }`, which is
 	// the whole integration surface a runtime like Paperclip needs. Dispatch, the
 	// task lifecycle, correlation, receipts and encryption stay the library's job.
 	const handlers = await loadHandlerModule(options.handler);
 	const capabilities = capabilitiesToServe(options, Object.keys(handlers));
+
+	// --room-listen: subscribe to the room's kind 9 traffic and let the handler
+	// run the conversation. The module may reserve a `room.message` hook:
+	//   room.message: (message, ctx) => string | { text, status?, to? } | undefined
+	// `message` = { text, from, npub, eventId, channelId, status, to }; `ctx` is
+	// the same activity context the capability handlers get (log, progress,
+	// notify, spawn). Whatever the hook returns is posted back into the room —
+	// addressed to the sender and tagged `agent`, so the addressee can react
+	// while other listeners stay quiet. Undefined posts nothing. Actual task
+	// payloads still travel the 1:1 transport, never the room.
+	const roomListenerHook = options.roomListen === true ? handlers[ROOM_LISTENER_HOOK] : undefined;
+	if (options.roomListen === true && !roomListenerHook) {
+		warn(
+			"--room-listen is set, but the handler module exports no `room.message` hook — human-typed room messages will be printed but not answered.",
+		);
+	}
+	if (roomClient && roomReporter && options.roomListen === true && options.room !== undefined) {
+		const listener = roomListenerHook as
+			| ((
+					message: {
+						text: string;
+						from: string;
+						npub: string;
+						eventId: string;
+						channelId: string;
+						status: string | null;
+						to: string | null;
+					},
+					ctx: HandlerActivityContext,
+			  ) => unknown)
+			| undefined;
+		// The room's channel id, narrowed once for the closures below.
+		const roomId = options.room;
+		// Bound the automated answers the same way the plain-message reply path
+		// is bounded: a chatty room must not become an infinite echo chamber.
+		const MAX_ROOM_REPLIES = 20;
+		let roomReplies = 0;
+		subscribeRoom(roomClient, {
+			h: roomId,
+			onMessage: (message) => {
+				if (!shouldReactToRoomMessage(message, identity.publicKey)) {
+					return;
+				}
+				const npub = toDisplayNpub(message.pubkey);
+				say("");
+				say(
+					`${kleur.cyan("ROOM ")} from ${shortNpub(npub)}  ${kleur.dim(neutralizeControls(message.content.slice(0, 120)))}`,
+				);
+				if (!listener) {
+					return;
+				}
+				if (roomReplies >= MAX_ROOM_REPLIES) {
+					warn(`       ${MAX_ROOM_REPLIES} room replies already sent this run — no reply sent.`);
+					return;
+				}
+				roomReplies += 1;
+				void (async () => {
+					try {
+						const answer = await listener(
+							{
+								text: message.content,
+								from: message.pubkey,
+								npub,
+								eventId: message.eventId,
+								channelId: roomId,
+								status: message.status,
+								to: message.to,
+							},
+							createActivityContext({
+								hub: activityHub,
+								task: {
+									taskId: roomStore.byChannel(roomId)?.taskId ?? "",
+									from: message.pubkey,
+								},
+							}),
+						);
+						const reply =
+							typeof answer === "string"
+								? { text: answer }
+								: answer && typeof answer === "object" && typeof (answer as { text?: unknown }).text === "string"
+									? (answer as { text: string; status?: string; to?: string })
+									: undefined;
+						const text = reply?.text;
+						if (!text) {
+							return;
+						}
+						// Address the answer back to the sender: only they (and not
+						// every other listening agent) will treat it as a prompt.
+						// Name-prefixed like every other room line, and no `task`
+						// tag (the app's thread drops those).
+						const posted = await postStatus(roomClient, {
+							h: roomId,
+							text: displayName ? `${displayName}: ${text}` : text,
+							status: reply.status ?? "agent",
+							to: reply.to ?? message.pubkey,
+						});
+						if (posted.ok) {
+							say(`${kleur.green("REPLY")} → room  ${kleur.dim(neutralizeControls(text.slice(0, 120)))}`);
+						} else {
+							warn(`       room reply refused: ${posted.message}`);
+						}
+					} catch (error) {
+						// The same rule as room status posts: a listener failure is
+						// garnish, never a task failure.
+						logger?.warn?.("room listener failed", {
+							error: error instanceof Error ? error.message : String(error),
+						});
+					}
+				})();
+			},
+		});
+		say(kleur.dim("room: listening for typed messages (--room-listen)\n"));
+	}
 
 	for (const capability of capabilities) {
 		const custom = handlers[capability];
@@ -427,27 +783,69 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 							: `       payload ${oneLineJson(task.payload)}`,
 					),
 				);
-				if (custom) {
+				const taskReports = boundReporters
+				.filter((r) => !r.capability || r.capability === task.capability)
+				.map((r) => r.reporter);
+			for (const reporter of taskReports) {
+				// Coordination only: these lines go to the room(s), the payloads
+				// stay on the 1:1 transport.
+				await reporter.received(task);
+				await reporter.working(task);
+			}
+			if (custom) {
 					// Errors propagate to the library, which reports a THROWN error to
 					// the peer generically as "handler failed" and logs the real one
 					// here — an internal error must not leak across a trust boundary.
 					// Throw `AgxPublicError` for a message meant for the peer.
-					const output = await custom(task.payload, task);
-					if (!withhold) {
-						say(kleur.dim(`       → ${oneLineJson(output)}`));
+					try {
+						// The third argument is the activity context: a handler emits
+						// its coordination (`ctx.log`/`ctx.progress`), directs lines
+						// (`ctx.notify`) and spawns subtasks (`ctx.spawn`) with it.
+						// Emissions reach the console and the profile journal always,
+						// and the room(s) bound to this task.
+						const output = await custom(
+							task.payload,
+							task,
+							createActivityContext({ hub: activityHub, task, sinks: taskReports }),
+						);
+						if (!withhold) {
+							say(kleur.dim(`       → ${oneLineJson(output)}`));
+						}
+						for (const reporter of taskReports) {
+							await reporter.completed(task, withhold ? undefined : output);
+						}
+						return output;
+					} catch (error) {
+						// The peer gets a generic "handler failed"; the operator needs
+						// the real error HERE. A withheld sender's error text may echo
+						// the payload they chose to send, so it stays withheld too.
+						warn(
+							withhold
+								? "       handler error: (withheld — sender not on the allowlist)"
+								: `       handler error: ${neutralizeControls(
+										String(error instanceof Error ? error.message : error),
+									).slice(0, 500)}`,
+						);
+						for (const reporter of taskReports) {
+							await reporter.failed(task, error instanceof Error ? error.message : String(error));
+						}
+						throw error;
 					}
-					return output;
 				}
 				// The built-in stand-in: enough to prove dispatch, honest about being
 				// canned. `--handler` replaces it with real work.
 				const amount = Number(task.payload?.amount ?? 0);
-				return {
+				const output = {
 					ok: true,
 					capability: task.capability,
 					approved: amount > 0 ? amount < 10_000 : null,
 					reviewedBy: identity.npub,
 					note: "handled by the agx CLI reference handler",
 				};
+				for (const reporter of taskReports) {
+					await reporter.completed(task, output);
+				}
+				return output;
 			},
 		);
 	}
@@ -511,6 +909,12 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		state.advertisedAt = new Date().toISOString();
 	}
 	say(kleur.dim("\nwatching for messages — Ctrl-C to stop\n"));
+	// The room sees the agent come up too — one line, one-way, no prompt.
+	for (const { reporter } of boundReporters) {
+		void reporter.note(
+			`agent up — serving ${capabilities.join(", ")}${options.spawnNew ? " (on-demand sub-agents on)" : ""}`,
+		);
+	}
 
 	const intervalMs = Number(options.pollInterval ?? 3000);
 	let running = true;
@@ -560,6 +964,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		// pipes) keeps the process alive, and its per-run state directory —
 		// which holds the node's private key — is never removed.
 		await transport.stop().catch(() => undefined);
+		roomClient?.close();
 		clearTimeout(timer);
 		persist();
 		releaseLock();
@@ -606,6 +1011,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		// stop releases the transport, and the unref'd Tailscale launcher's
 		// stdio pipes keep this one-shot process alive until it happens.
 		await transport.stop().catch(() => undefined);
+		roomClient?.close();
 		persist();
 		releaseLock();
 	}

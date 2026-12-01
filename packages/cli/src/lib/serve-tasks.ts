@@ -60,7 +60,9 @@ export function noTasksConflicts(flags: ServeTaskFlags): string[] {
 
 /**
  * The capabilities to register handlers for, excluding `agx.ping` (see
- * {@link servesPing}). Empty under `--no-tasks`.
+ * {@link servesPing}) and the reserved room-listener hook `room.message` (not a
+ * capability — serve calls it for inbound room chatter under `--room-listen`).
+ * Empty under `--no-tasks`.
  */
 export function capabilitiesToServe(
 	flags: ServeTaskFlags,
@@ -69,11 +71,15 @@ export function capabilitiesToServe(
 	if (flags.tasks === false) {
 		return [];
 	}
+	const usable = handlerKeys.filter((key) => key !== ROOM_LISTENER_HOOK);
 	if (flags.capability?.length) {
 		return flags.capability;
 	}
-	return handlerKeys.length > 0 ? handlerKeys : [DEFAULT_CAPABILITY];
+	return usable.length > 0 ? usable : [DEFAULT_CAPABILITY];
 }
+
+/** The reserved handler-module key serve calls with inbound room chatter. */
+export const ROOM_LISTENER_HOOK = "room.message";
 
 export function servesPing(flags: ServeTaskFlags): boolean {
 	return flags.tasks !== false;

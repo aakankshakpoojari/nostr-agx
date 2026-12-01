@@ -40,11 +40,12 @@ export * from "./keys";
 export * from "./kinds";
 export type { NostrTransportConfig } from "./nostr-transport";
 export { NostrTransport } from "./nostr-transport";
-export type { FetchByAuthorResult, RelayFailureKind } from "./relay-pool";
+export type { FetchByAuthorResult, FetchByFilterResult, RelayFailureKind } from "./relay-pool";
 export {
 	DEFAULT_POLL_LIMIT,
 	fetchByAuthor,
 	fetchByAuthorWithStatus,
+	fetchByFilterWithStatus,
 	pollInbox,
 	publishToRelays,
 } from "./relay-pool";

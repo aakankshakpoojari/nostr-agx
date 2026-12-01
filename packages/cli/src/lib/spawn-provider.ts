@@ -1,0 +1,211 @@
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
+import type { SpawnedAgent, SpawnProvider } from "./activity.js";
+import { updateProfile, type Profile } from "./config.js";
+import { loadIdentityFile } from "./identity.js";
+import { profileDir } from "./paths.js";
+import { loadTailscaleSecret, saveTailscaleSecret } from "./tailscale/credentials.js";
+
+/**
+ * The CLI's own {@link SpawnProvider}: mints a throwaway profile under the
+ * serve's `AGX_HOME`, starts a `serve` child for the requested capability, and
+ * tears both down again. This is a HOST capability — spawning an agent means
+ * identity + process, which never crosses the wire — and it is opt-in:
+ * `agx serve --spawn-new` (optionally `--spawn-handler <module>` for the
+ * template the sub-agents run; without one they answer the capability with
+ * serve's built-in stand-in).
+ *
+ * Trust: the spawned agent allowlists exactly ONE peer — the profile that
+ * spawned it. Default deny is inherited, not opened up.
+ */
+
+export interface LocalSpawnProviderOptions {
+	/** The CLI entry to launch sub-agents with (`dist/agx.js`). */
+	cliPath: string;
+	/** The spawning profile: the only peer the sub-agent will serve. */
+	parentProfile: string;
+	parentNpub: string;
+	/** Payload relays the sub-agent inherits from the parent. */
+	relays: string[];
+	/** Room transport for the sub-agent (so ITS serve can mirror into the room). */
+	roomRelay?: string;
+	/** CA for a wss:// room relay behind a private TLS terminator. */
+	roomRelayCa?: string;
+	/** Emission filter for the sub-agent's room reporting. */
+	roomEvents?: "all" | "log" | "status";
+	/** Staff the new agent into the spawner's room(s) and return the room ids
+	 * it should attach to. Best-effort by contract: a failed staffing (the
+	 * spawner may not be a room admin) must not fail the spawn — the agent
+	 * then works unattached, and only the spawner's coordination lines show. */
+	attach?: (peerHex: string) => Promise<string[]>;
+	/** Handler template for every spawned agent (optional). */
+	handler?: string;
+	/** The spawner's Tailscale config: a spawned agent on the tailnet joins
+	 * with the same auth mode, hostname policy and state rules, and inherits
+	 * the stored credentials so its own serve can dial the relays. */
+	tailscale?: Profile["tailscale"];
+	/** Serve readiness text; overridable for tests. */
+	readyMarker?: string;
+}
+
+/** The spawned agent joins the tailnet with its spawner's Tailscale config
+ * and a COPY of the stored credentials: its serve is a separate profile, and
+ * the per-profile secret store is where the auth key / OAuth client secret
+ * live. No-op when the spawner does not use Tailscale. */
+export function inheritTailscaleProfile(
+	parentProfile: string,
+	tailscale: Profile["tailscale"] | undefined,
+	spawnedProfile: string,
+): void {
+	if (!tailscale?.enabled) {
+		return;
+	}
+	updateProfile(spawnedProfile, { tailscale });
+	const secret = loadTailscaleSecret(parentProfile);
+	if (secret.authKey || secret.oauthClientSecret) {
+		saveTailscaleSecret(spawnedProfile, {
+			authKey: secret.authKey,
+			oauthClientSecret: secret.oauthClientSecret,
+		});
+	}
+}
+
+/** "spawn-invoice-audit-m5x2" — safe as a directory name. */
+export function spawnProfileName(capability: string, salt: string): string {
+	const slug = capability.replace(/[^a-zA-Z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "task";
+	return `spawn-${slug}-${salt}`;
+}
+
+export class LocalSpawnProvider implements SpawnProvider {
+	private readonly children: ChildProcess[] = [];
+
+	constructor(private readonly options: LocalSpawnProviderOptions) {}
+
+	async start(spec: { capability: string; lifetime?: "task" | "long" }): Promise<SpawnedAgent> {
+		const name = spawnProfileName(spec.capability, Date.now().toString(36));
+		const cli = this.options.cliPath;
+		const agx = (args: string[]): void => {
+			const result = spawnSync(process.execPath, [cli, "--profile", name, ...args], {
+				encoding: "utf8",
+				timeout: 60_000,
+			});
+			if (result.status !== 0) {
+				throw new Error(
+					`agx ${args.join(" ")} failed for the spawned profile: ${result.stderr ?? result.stdout ?? "no output"}`,
+				);
+			}
+		};
+
+		agx(["identity", "new"]);
+		for (const relay of this.options.relays) {
+			agx(["config", "set", "relays", relay]);
+		}
+		// A human-readable name for the room's people panel and the agent's
+		// own line prefix (serve publishes it as a kind-0 profile).
+		agx(["config", "set", "org", `Sub-agent (${spec.capability})`]);
+		inheritTailscaleProfile(this.options.parentProfile, this.options.tailscale, name);
+		// The sub-agent serves exactly one peer: the profile that spawned it.
+		agx(["identity", "allow", this.options.parentNpub]);
+		// Room transport + filter, so its own serve mirrors live.
+		if (this.options.roomRelay) {
+			agx(["config", "set", "roomRelay", this.options.roomRelay]);
+			if (this.options.roomRelayCa) {
+				agx(["config", "set", "roomRelayCa", this.options.roomRelayCa]);
+			}
+			if (this.options.roomEvents) {
+				agx(["config", "set", "roomEvents", this.options.roomEvents]);
+			}
+		}
+
+		const identity = loadIdentityFile(name, { allowInsecurePerms: true });
+		// Staffed into the spawner's room(s) BEFORE its serve starts, so its
+		// first task's statuses post instead of being refused. Failure is the
+		// spawner not being an admin: the agent works, just unattached.
+		const roomIds = this.options.attach ? await this.options.attach(identity.publicKey) : [];
+		const child = spawn(
+			process.execPath,
+			[
+				cli,
+				"--profile", name,
+				"serve",
+				...(roomIds.length > 0 ? ["--room", roomIds[0]] : []),
+				...(this.options.handler
+					? ["--handler", this.options.handler]
+					: ["--capability", spec.capability]),
+			],
+			{ stdio: ["ignore", "pipe", "pipe"] },
+		);
+		this.children.push(child);
+		// The spawned agent's output is echoed through THIS process, prefixed —
+		// the operator (and a demo that streams this process's stdout) sees the
+		// sub-agent work in real time, not only at teardown.
+		let output = "";
+		let rest = "";
+		const echo = (d: Buffer): void => {
+			output += d.toString();
+			rest += d.toString();
+			const lines = rest.split("\n");
+			rest = lines.pop() ?? "";
+			for (const line of lines) {
+				if (line.trim()) {
+					console.log(`[spawn:${spec.capability}] ${line}`);
+				}
+			}
+		};
+		child.stdout?.on("data", echo);
+		child.stderr?.on("data", echo);
+		child.on("close", (code) => {
+			if (rest.trim()) {
+				console.log(`[spawn:${spec.capability}] ${rest}`);
+			}
+			if (code !== null && code !== 0) {
+				console.error(`[spawn:${spec.capability}] exited with ${code}:\n${output.slice(-2000)}`);
+			}
+		});
+		const readyMarker = this.options.readyMarker ?? "watching for messages";
+		const deadline = Date.now() + 30_000;
+		while (!output.includes(readyMarker)) {
+			if (Date.now() > deadline) {
+				child.kill("SIGTERM");
+				throw new Error(`the spawned agent for "${spec.capability}" never became ready:\n${output.slice(-2000)}`);
+			}
+			await new Promise((resolve) => setTimeout(resolve, 200));
+		}
+
+		const lifetime = spec.lifetime ?? "task";
+		let stopped = false;
+		return {
+			npub: identity.npub,
+			stop: async (): Promise<void> => {
+				if (stopped) {
+					return;
+				}
+				stopped = true;
+				child.kill("SIGTERM");
+				await new Promise<void>((resolve) => {
+					if (child.exitCode !== null) {
+						resolve();
+						return;
+					}
+					child.once("close", () => resolve());
+					setTimeout(() => resolve(), 5_000);
+				});
+				// An ephemeral ("task") agent leaves nothing behind: its key and
+				// journal are removed with the process. A "long" agent stays.
+				if (lifetime === "task") {
+					rmSync(profileDir(name), { recursive: true, force: true });
+				}
+			},
+		};
+	}
+
+	/** Best-effort reaping for serve shutdown: anything still running dies. */
+	stopAll(): void {
+		for (const child of this.children.splice(0)) {
+			if (child.exitCode === null) {
+				child.kill("SIGTERM");
+			}
+		}
+	}
+}

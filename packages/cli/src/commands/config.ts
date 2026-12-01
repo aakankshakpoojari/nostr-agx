@@ -110,6 +110,14 @@ export function configShowCommand(options: ConfigOptions): void {
 	);
 	kv("orgSlug", profile.orgSlug);
 	kv("relays", profile.relays.join(", "));
+	kv("roomRelay", profile.roomRelay);
+	kv("roomEvents", profile.roomEvents);
+	kv(
+		"rooms",
+		profile.rooms.length === 0
+			? "—"
+			: profile.rooms.map((binding) => `${binding.capability} → ${binding.room}`).join(", "),
+	);
 	kv("org", profile.org);
 	kv("nip05", profile.nip05);
 	kv("allow", `${profile.allow.length} peer(s)`);
