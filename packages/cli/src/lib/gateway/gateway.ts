@@ -773,7 +773,11 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 		};
 
 		const recovered = await requester.restore();
-		taskOperations.recover(recovered, (operation) => runRecoveredTaskRequest(deps, operation));
+		taskOperations.recover(
+			recovered,
+			(operation) => runRecoveredTaskRequest(deps, operation),
+			(publicId) => taskEvents.get(publicId)?.markTerminal(),
+		);
 
 		const host = options.host ?? "127.0.0.1";
 		await new Promise<void>((resolve, reject) => {
