@@ -1244,6 +1244,40 @@ describe("agx gateway: outbound", () => {
 		expect(runs).toBe(1);
 	}, 45_000);
 
+	it("ends a recovered task's event stream when the task settles, not at the next recheck", async () => {
+		const reviewer = await peer({ authorize: "accept-all", maxConcurrentTasks: 2 });
+		let runs = 0;
+		let release: () => void = () => undefined;
+		reviewer.client.handle("invoice.background.recovered.stream", async () => {
+			runs += 1;
+			await new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			return { run: runs };
+		});
+		const acceptedResponse = await api("/v1/tasks", {
+			method: "POST",
+			body: JSON.stringify({ peer: reviewer.npub, capability: "invoice.background.recovered.stream", background: true, timeoutSec: 30 }),
+		});
+		expect(acceptedResponse.status).toBe(202);
+		const id = (await json(acceptedResponse)).id as string;
+		await waitForPeer(() => runs === 1, reviewer.client);
+		await gateway.close();
+		// So long that only the settle itself can end the stream within this test.
+		gateway = await startGateway({ ...gatewayOptions(), taskSseRevalidateMs: 600_000 });
+		try {
+			const live = sseConnection(await api(`/v1/tasks/${id}/events`));
+			await live.readUntil(reviewer.client, (text) => text.includes(": heartbeat"));
+			release();
+			const end = await live.readToEnd(reviewer.client);
+			expect(end).toContain("event: completed");
+			expect(end).toContain('"run":1');
+		} finally {
+			await gateway.close();
+			gateway = await startGateway(gatewayOptions());
+		}
+	}, 45_000);
+
 	it("starts with stored waiting work above lowered in-flight limits and keeps all of it", async () => {
 		await gateway.close();
 		const path = gatewayTaskOperationsPath(profile);
