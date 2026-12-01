@@ -68,7 +68,7 @@ async function publishCard(card: AgentCard, secretKey: Uint8Array): Promise<void
 		card,
 		Math.floor(Date.now() / 1000),
 	);
-	expect((await publishToRelays([relayUrl], event)).ok).toBe(true);
+	expect((await publishToRelays([relayUrl], event, undefined, WebSocket)).ok).toBe(true);
 }
 
 function lastJson(stdout: string): Record<string, any> {
@@ -100,6 +100,7 @@ describe("agx card typed skills over a real local relay", () => {
 			publisher.publicKey,
 			[relayUrl],
 			localSigner(requester.secretKey),
+			WebSocket,
 		);
 		expect(resolved).toMatchObject({
 			capabilities: ["invoice.review"],
