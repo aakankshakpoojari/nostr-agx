@@ -577,7 +577,8 @@ already has the terminal event gets `204 No Content`, which stops a browser `Eve
 reconnecting; some proxies alter or retry a 204, so let it through unchanged.
 
 Intermediate replay is bounded, in memory, and does not survive restart; the stored terminal view is
-authoritative and is always available without rerunning the task. The gateway keeps at most 128
+authoritative and is always available without rerunning the task. A task recovered after a restart
+gets no further `working` events: its stream carries only the terminal one. The gateway keeps at most 128
 `working` events and 64 KiB per task, and 4 MiB across at most 1,000 tasks for up to 24 hours. Past that it drops
 the oldest events of finished tasks first, so a running task keeps its live updates. The terminal
 event is read from the task store when it is sent, not kept in the event buffer.
