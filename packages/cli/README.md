@@ -755,6 +755,11 @@ The three failures that produce no useful error on their own are an index that
 is not running, a relay nobody is running, and a listing that is `listed` but
 not `public` — `doctor` names all three.
 
+A process that was already running keeps its old code after an upgrade.
+`agx doctor` and `agx doctor --local` warn, without failing, when the process
+holding the profile (`serve`, `ui` or `gateway`, say) is an older agx than the
+one installed. Restart it.
+
 ### Only the local exchange: `agx doctor --local`
 
 The report above also needs the hosted index and a login, so it can fail while a

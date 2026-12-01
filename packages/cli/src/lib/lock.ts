@@ -3,6 +3,7 @@ import { existsSync, linkSync, readFileSync, renameSync, rmSync, statSync, utime
 import { hostname } from "node:os";
 import { AgxCliError, EXIT, type ExitCode } from "./errors.js";
 import { ensureDir, lockPath, profileDir } from "./paths.js";
+import { AGX_CLI_VERSION } from "./version.js";
 
 /** The holder refreshes the lock file's mtime this often... */
 export const LOCK_HEARTBEAT_MS = 10_000;
@@ -16,18 +17,28 @@ interface LockRecord {
 	pid: number;
 	host: string;
 	token: string;
+	/** The CLI version that took the lock; absent from locks written before it was recorded. */
+	version?: string;
 }
+
+/** Anything else in the file's `version` is ignored, so it is never printed. */
+const RELEASE_VERSION = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
 
 function readRecord(path: string): LockRecord | null {
 	try {
 		const text = readFileSync(path, "utf8").trim();
 		const parsed: unknown = text.startsWith("{") ? JSON.parse(text) : { pid: Number(text) };
-		const { pid, host, token } = parsed as Partial<LockRecord>;
+		const { pid, host, token, version } = parsed as Partial<LockRecord>;
 		// An empty or torn file reads as pid 0 or NaN; `kill(0, 0)` would call that "alive".
 		if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
 			return null;
 		}
-		return { pid, host: typeof host === "string" ? host : "", token: typeof token === "string" ? token : "" };
+		return {
+			pid,
+			host: typeof host === "string" ? host : "",
+			token: typeof token === "string" ? token : "",
+			version: typeof version === "string" && RELEASE_VERSION.test(version) ? version : undefined,
+		};
 	} catch {
 		return null;
 	}
@@ -62,6 +73,16 @@ function heldByLiveOwner(path: string, record: LockRecord | null): boolean {
 	} catch {
 		return false;
 	}
+}
+
+/** The live process holding the profile lock, if any. Only reads: never takes or clears the lock. */
+export function liveLockHolder(profile: string): Omit<LockRecord, "token"> | null {
+	const path = lockPath(profile);
+	const record = readRecord(path);
+	if (record === null || !heldByLiveOwner(path, record)) {
+		return null;
+	}
+	return { pid: record.pid, host: record.host, version: record.version };
 }
 
 function sameRecord(a: LockRecord | null, b: LockRecord | null): boolean {
@@ -111,7 +132,7 @@ export function acquireLock(
 	ensureDir(profileDir(profile));
 	const token = randomUUID();
 	const mine = `${path}.${process.pid}.${token.slice(0, 8)}`;
-	const record: LockRecord = { pid: process.pid, host: hostname(), token };
+	const record: LockRecord = { pid: process.pid, host: hostname(), token, version: AGX_CLI_VERSION };
 	writeFileSync(mine, `${JSON.stringify(record)}\n`, { mode: 0o600 });
 	try {
 		for (let attempt = 0; attempt < 3; attempt += 1) {
