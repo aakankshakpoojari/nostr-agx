@@ -853,6 +853,9 @@ export class AgxClient {
 
 			const recovered: RecoveredPendingRequest[] = [];
 			for (const record of records as PendingRequestRecord[]) {
+				// A record dropped below is still a finished request of ours: the
+				// peer's late `working` updates are not for `onMessage`.
+				this.rememberRequest(record.taskId, record.peer);
 				if (record.phase === "publishing") {
 					await store.remove(record.key);
 					assertNotStopped();
