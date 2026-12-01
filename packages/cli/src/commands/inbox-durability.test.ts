@@ -25,7 +25,8 @@ const control = vi.hoisted(() => ({
 	},
 }));
 
-vi.mock("@nostr-agx/core", () => ({
+vi.mock("@nostr-agx/core", async (importOriginal) => ({
+	...(await importOriginal<typeof import("@nostr-agx/core")>()),
 	AgxClient: class {
 		private readonly onMessage: (msg: AgxIncomingMessage) => void;
 
