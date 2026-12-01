@@ -807,7 +807,8 @@ export class AgxClient {
 
 	/** Re-register stored waiting requests without publishing them again. Concurrent
 	 * calls share one restore and later calls return []: attach the returned handles
-	 * exactly once. A stop() during the restore rejects it with nothing registered. */
+	 * exactly once. A stop() during the restore rejects it with nothing registered.
+	 * `onTaskStatus` is not stored: a restored request delivers only its result. */
 	async restorePendingRequests(): Promise<RecoveredPendingRequest[]> {
 		if (!this.pendingRequests) {
 			this.needsRestore = false;

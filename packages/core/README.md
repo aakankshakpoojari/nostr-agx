@@ -49,7 +49,8 @@ const result = await agx.request(peer, "invoice.review", { amount: 25 }, {
   validate: true,
   onTaskStatus(update) {
     // Ordered `working` updates; the request stays pending. Not awaited: it never delays dispatch,
-    // and a thrown error or rejected promise is logged.
+    // and a thrown error or rejected promise is logged. Not stored: a durable request
+    // restored after a restart delivers only its result.
     console.log(update.seq, update.message);
   },
 });
