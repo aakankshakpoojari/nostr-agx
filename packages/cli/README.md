@@ -758,7 +758,8 @@ not `public` — `doctor` names all three.
 A process that was already running keeps its old code after an upgrade.
 `agx doctor` and `agx doctor --local` warn, without failing, when the process
 holding the profile (`serve`, `ui` or `gateway`, say) is an older agx than the
-one installed. Restart it.
+`agx` you run `doctor` with, or did not record its version. Check that the pid
+it names is an agx, then restart it with that same `agx`.
 
 ### Only the local exchange: `agx doctor --local`
 

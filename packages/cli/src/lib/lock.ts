@@ -22,7 +22,7 @@ interface LockRecord {
 }
 
 /** Anything else in the file's `version` is ignored, so it is never printed. */
-const RELEASE_VERSION = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
+const RELEASE_VERSION = /^\d{1,9}\.\d{1,9}\.\d{1,9}([-+][0-9A-Za-z.+-]{1,64})?$/;
 
 function readRecord(path: string): LockRecord | null {
 	try {

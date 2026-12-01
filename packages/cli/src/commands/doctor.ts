@@ -27,7 +27,7 @@ import {
 } from "../lib/paths.js";
 import { runtime } from "../lib/runtime.js";
 import { FileSeenStore, loadState } from "../lib/state.js";
-import { AGX_CLI_VERSION } from "../lib/version.js";
+import { AGX_CLI_VERSION, isOlderRelease } from "../lib/version.js";
 
 /** A login closer to expiry than this is worth a warning. */
 const EXPIRY_WARNING_MS = 7 * 24 * 60 * 60 * 1000;
@@ -323,13 +323,8 @@ function probeRelay(url: string, timeoutMs = 4000): Promise<RelayProbe> {
 	});
 }
 
-/** Whether release `a` is older than release `b`, by their numbers only. */
-function isOlderRelease(a: string, b: string): boolean {
-	const numbers = (version: string) => version.split("-")[0].split(".").map(Number);
-	const [left, right] = [numbers(a), numbers(b)];
-	const differs = left.findIndex((part, i) => part !== right[i]);
-	return differs !== -1 && left[differs] < right[differs];
-}
+/** The lock file's host is printed only when it looks like a host name. */
+const PLAIN_HOST_NAME = /^[A-Za-z0-9._-]{1,253}$/;
 
 /**
  * A running process keeps the code it started with, so an upgrade does not reach
@@ -340,15 +335,18 @@ function runningAgxCheck(profileName: string): Check | null {
 	if (!holder || (holder.version && !isOlderRelease(holder.version, AGX_CLI_VERSION))) {
 		return null;
 	}
-	const where = holder.host && holder.host !== hostname() ? ` on ${holder.host}` : "";
+	let where = "";
+	if (holder.host && holder.host !== hostname()) {
+		where = PLAIN_HOST_NAME.test(holder.host) ? ` on ${holder.host}` : " on another host";
+	}
 	const runs = holder.version
 		? `runs agx ${holder.version}`
-		: "is an older agx that did not record its version";
+		: "did not record its version in a form this agx can read";
 	return {
 		name: "running agx",
 		verdict: "warn",
 		detail: `pid ${holder.pid}${where} holds profile "${profileName}" and ${runs}; the installed agx is ${AGX_CLI_VERSION}`,
-		remediation: "Restart that process so it runs the installed version.",
+		remediation: `Check that pid ${holder.pid} is an agx. Restart it with the same agx you ran doctor with.`,
 	};
 }
 
