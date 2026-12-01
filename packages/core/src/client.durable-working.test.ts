@@ -23,6 +23,8 @@ const TASK = "stored-task";
 class RecordingStore implements PendingRequestStore {
 	readonly records = new Map<string, PendingRequestRecord>();
 	readonly calls: string[] = [];
+	/** When set, remove() does not finish until it does. */
+	removeGate?: Promise<void>;
 
 	constructor(...records: PendingRequestRecord[]) {
 		for (const record of records) this.records.set(record.key, record);
@@ -37,9 +39,10 @@ class RecordingStore implements PendingRequestStore {
 		this.records.set(record.key, { ...record });
 	}
 
-	remove(key: string): void {
+	remove(key: string): void | Promise<void> {
 		this.calls.push("remove");
 		this.records.delete(key);
+		return this.removeGate;
 	}
 }
 
@@ -151,6 +154,33 @@ describe("working updates on durable requests", () => {
 		await client.pump();
 		await expect(recovered.result).resolves.toBe("done");
 		await client.stop();
+	});
+
+	it("gives no progress to a request that stop() has already rejected", async () => {
+		const store = new RecordingStore();
+		const { client, deliver } = aliceOn(store);
+		await client.restorePendingRequests();
+		const onTaskStatus = vi.fn();
+		const result = client.request(BOB, "long.task", {}, {
+			onTaskStatus,
+			storageKey: "op-1",
+		});
+		await vi.waitFor(() => expect(store.records.get("op-1")?.phase).toBe("waiting"));
+		const taskId = store.records.get("op-1")?.taskId ?? "";
+
+		// stop() is held while it removes the stored record.
+		let finishRemove: () => void = () => undefined;
+		store.removeGate = new Promise((resolve) => {
+			finishRemove = resolve;
+		});
+		const stopping = client.stop();
+		await expect(result).rejects.toThrow("AGX client stopped");
+		deliver(BOB, working(taskId));
+		await client.pump();
+		expect(onTaskStatus).not.toHaveBeenCalled();
+
+		finishRemove();
+		await stopping;
 	});
 
 	it.each([
