@@ -20,6 +20,7 @@ import { AGX_CLI_VERSION } from "../version.js";
 import { type RunningGateway, startGateway } from "./gateway.js";
 import { TaskOperationStore } from "./idempotency.js";
 import { createGatewayKey, revokeGatewayKey } from "./keys.js";
+import { TaskEventStreams } from "./task-events.js";
 
 /**
  * `agx gateway` end to end: a real gateway on a sandboxed profile, the CLI's
@@ -1275,6 +1276,31 @@ describe("agx gateway: outbound", () => {
 		} finally {
 			await gateway.close();
 			gateway = await startGateway(gatewayOptions());
+		}
+	}, 45_000);
+
+	it("registers no event stream when a finished background task is submitted again", async () => {
+		const reviewer = await peer({ authorize: "accept-all" });
+		reviewer.client.handle("invoice.background.replayed", () => ({ ok: true }));
+		const submit = () => api("/v1/tasks", {
+			method: "POST",
+			headers: { "idempotency-key": "replay-finished-background" },
+			body: JSON.stringify({ peer: reviewer.npub, capability: "invoice.background.replayed", background: true, timeoutSec: 30 }),
+		});
+		const id = (await json(await submit())).id as string;
+		await settledBackgroundTask(id, reviewer.client);
+		await gateway.close();
+		gateway = await startGateway(gatewayOptions());
+		// A stream registered here would never be marked finished, and would count
+		// as a running one when streams are evicted.
+		const ensure = vi.spyOn(TaskEventStreams.prototype, "ensure");
+		try {
+			const replay = await submit();
+			expect(replay.status).toBe(202);
+			expect(await json(replay)).toMatchObject({ id, status: "completed" });
+			expect(ensure).not.toHaveBeenCalled();
+		} finally {
+			ensure.mockRestore();
 		}
 	}, 45_000);
 
