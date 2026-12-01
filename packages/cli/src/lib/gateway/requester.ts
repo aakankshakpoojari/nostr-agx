@@ -5,6 +5,7 @@ import {
 	type AgxTransport,
 	type PendingRequestStore,
 	type RecoveredPendingRequest,
+	type TaskStatusUpdate,
 } from "@nostr-agx/core";
 import { MAX_WRAP_BACKDATE_SEC } from "@nostr-agx/nostr";
 import { MAX_BACKGROUND_TASKS_IN_FLIGHT, MAX_TASK_OPERATIONS_IN_FLIGHT } from "./idempotency.js";
@@ -77,6 +78,7 @@ export class Requester {
 		timeoutMs: number,
 		signal?: AbortSignal,
 		storageKey?: string,
+		onTaskStatus?: (update: TaskStatusUpdate) => void | Promise<void>,
 	): Promise<unknown> {
 		if (this.waiting === 0 && nowSec() - this.lastPolledSec > MAX_WRAP_BACKDATE_SEC) {
 			this.client = this.newClient();
@@ -97,6 +99,7 @@ export class Requester {
 		const result = this.client.request(peer, capability, payload, {
 			timeoutMs,
 			storageKey: this.pendingRequests ? (storageKey ?? null) : undefined,
+			onTaskStatus,
 		});
 		// Settled by its timeout even when nobody waits for it any more.
 		result.catch(() => undefined);

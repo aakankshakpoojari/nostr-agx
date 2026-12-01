@@ -7,6 +7,7 @@ import {
 	DEFAULT_CONTENT_TYPE,
 	matchesCapability,
 	randomId,
+	type TaskStatusUpdate,
 } from "@nostr-agx/core";
 import {
 	type AgxSigner,
@@ -185,6 +186,7 @@ export async function runTaskRequest(
 	req: TaskRequest,
 	signal?: AbortSignal,
 	storageKey?: string,
+	onTaskStatus?: (update: TaskStatusUpdate) => void | Promise<void>,
 ): Promise<Record<string, unknown>> {
 	if (req.checkCard) {
 		const { card, reachable } = await resolvePeerCardWithStatus(
@@ -217,7 +219,15 @@ export async function runTaskRequest(
 	return awaitTaskResult(
 		deps,
 		req,
-		deps.requester.request(req.peer, req.capability, req.payload, req.timeoutSec * 1000, signal, storageKey),
+		deps.requester.request(
+			req.peer,
+			req.capability,
+			req.payload,
+			req.timeoutSec * 1000,
+			signal,
+			storageKey,
+			onTaskStatus,
+		),
 	);
 }
 

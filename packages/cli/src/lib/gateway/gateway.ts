@@ -32,6 +32,8 @@ import { verifyGatewayKey } from "./keys.js";
 import { type OperationDeps, parseTaskRequest, readCard, runRecoveredTaskRequest, runTaskRequest, sendMessage } from "./operations.js";
 import { Requester } from "./requester.js";
 import { KeyedSlots } from "./slots.js";
+import { TaskEventStreams } from "./task-events.js";
+import { isTerminalView, serveTaskEvents, TASK_STREAM_REVALIDATE_MS, TaskStreamSlots } from "./task-events-http.js";
 import {
 	assertWebhookHost,
 	parseSubscriptionInput,
@@ -85,6 +87,14 @@ export interface GatewayOptions {
 	maxTaskOperationsInFlight?: number;
 	/** For tests: background task operations running at once. Default 64. */
 	maxBackgroundTasksInFlight?: number;
+	/** SSE comment heartbeat interval. Default 15000. */
+	taskSseHeartbeatMs?: number;
+	/** For tests: how often an open SSE stream rechecks its task. Default 5000. */
+	taskSseRevalidateMs?: number;
+	/** For tests: open SSE task streams per API key. Default 64. */
+	maxTaskStreamsPerCredential?: number;
+	/** For tests: open SSE task streams across the gateway. Default 256. */
+	maxTaskStreams?: number;
 }
 
 export interface RunningGateway {
@@ -191,6 +201,11 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 			log,
 			maxInFlight: options.maxTaskOperationsInFlight ?? MAX_TASK_REQUESTS_WAITING,
 			maxBackgroundInFlight: options.maxBackgroundTasksInFlight,
+		});
+		const taskEvents = new TaskEventStreams();
+		const taskStreamSlots = new TaskStreamSlots({
+			perCredential: options.maxTaskStreamsPerCredential,
+			total: options.maxTaskStreams,
 		});
 		const queue = new DeliveryQueue({
 			retryDelaysMs: options.deliveryRetryDelaysMs,
@@ -541,6 +556,22 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 				});
 				return;
 			}
+			const eventRoute = /^\/v1\/tasks\/([^/]+)\/events$/.exec(path);
+			if (method === "GET" && eventRoute) {
+				const credential = bearer(req);
+				const taskId = decodeURIComponent(eventRoute[1]);
+				serveTaskEvents(req, res, {
+					id: taskId,
+					credential,
+					getView: () => taskOperations.get(credential, taskId),
+					stillAuthorized: () => verifyGatewayKey(name, credential) !== null,
+					streams: taskEvents,
+					slots: taskStreamSlots,
+					heartbeatMs: Math.max(10, options.taskSseHeartbeatMs ?? 15_000),
+					revalidateMs: Math.max(10, options.taskSseRevalidateMs ?? TASK_STREAM_REVALIDATE_MS),
+				});
+				return;
+			}
 			const task = /^\/v1\/tasks\/([^/]+)$/.exec(path);
 			if (method === "GET" && task) {
 				const output = taskOperations.get(bearer(req), decodeURIComponent(task[1]));
@@ -585,7 +616,30 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 					const taskRequest = parseTaskRequest(body);
 					const operation = (operationId: string) => runTaskRequest(deps, taskRequest, undefined, operationId);
 					if (taskRequest.background) {
-						sendJson(res, 202, taskOperations.submit(bearer(req), idempotencyKey, body, operation));
+						const pendingEvents = taskEvents.create();
+						const backgroundOperation = (operationId: string) => runTaskRequest(
+							deps,
+							taskRequest,
+							undefined,
+							operationId,
+							(update) => pendingEvents.push(update),
+						);
+						const submitted = taskOperations.submit(
+							bearer(req),
+							idempotencyKey,
+							body,
+							backgroundOperation,
+							(publicId) => taskEvents.get(publicId)?.markTerminal(),
+						);
+						if (typeof submitted.id !== "string") {
+							throw new Error("Background task store returned no public task ID");
+						}
+						// A finished task submitted again needs no stream here: the
+						// events route makes one, already marked finished.
+						if (!isTerminalView(submitted)) {
+							taskEvents.ensure(submitted.id, pendingEvents);
+						}
+						sendJson(res, 202, submitted);
 						return;
 					}
 					const output = idempotencyKey === null
@@ -723,7 +777,11 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 		};
 
 		const recovered = await requester.restore();
-		taskOperations.recover(recovered, (operation) => runRecoveredTaskRequest(deps, operation));
+		taskOperations.recover(
+			recovered,
+			(operation) => runRecoveredTaskRequest(deps, operation),
+			(publicId) => taskEvents.get(publicId)?.markTerminal(),
+		);
 
 		const host = options.host ?? "127.0.0.1";
 		await new Promise<void>((resolve, reject) => {
