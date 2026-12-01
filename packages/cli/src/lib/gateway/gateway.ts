@@ -33,7 +33,7 @@ import { type OperationDeps, parseTaskRequest, readCard, runRecoveredTaskRequest
 import { Requester } from "./requester.js";
 import { KeyedSlots } from "./slots.js";
 import { TaskEventStreams } from "./task-events.js";
-import { serveTaskEvents, TASK_STREAM_REVALIDATE_MS, TaskStreamSlots } from "./task-events-http.js";
+import { isTerminalView, serveTaskEvents, TASK_STREAM_REVALIDATE_MS, TaskStreamSlots } from "./task-events-http.js";
 import {
 	assertWebhookHost,
 	parseSubscriptionInput,
@@ -634,7 +634,11 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 						if (typeof submitted.id !== "string") {
 							throw new Error("Background task store returned no public task ID");
 						}
-						taskEvents.ensure(submitted.id, pendingEvents);
+						// A finished task submitted again needs no stream here: the
+						// events route makes one, already marked finished.
+						if (!isTerminalView(submitted)) {
+							taskEvents.ensure(submitted.id, pendingEvents);
+						}
 						sendJson(res, 202, submitted);
 						return;
 					}

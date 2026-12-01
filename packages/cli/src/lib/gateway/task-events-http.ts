@@ -70,7 +70,7 @@ export interface TaskEventRoute {
 	revalidateMs: number;
 }
 
-const isTerminalView = (view: Record<string, unknown> | null) =>
+export const isTerminalView = (view: Record<string, unknown> | null) =>
 	view?.status === "completed" || view?.status === "failed";
 
 /** `GET /v1/tasks/:id/events`: buffered and live `working` updates, then one
