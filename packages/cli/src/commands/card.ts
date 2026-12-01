@@ -17,6 +17,7 @@ import {
 } from "../lib/inbound-lines.js";
 import { heading, info, json, kv, say, warn } from "../lib/output.js";
 import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
+import { HANDSHAKE_TIMEOUT_MS, withHandshakeTimeout } from "../lib/transport.js";
 
 /**
  * Read an agent's published Agent Card (kind 11337) and relay list (kind 10002)
@@ -165,13 +166,16 @@ export async function cardCommand(
 	}
 	const pubkey = toHexPubkey(peer, "agent identity");
 
+	// Node 20 has no global WebSocket, so the connection is passed in.
+	const ws = withHandshakeTimeout(HANDSHAKE_TIMEOUT_MS);
 	const [cardEvents, relayEvents] = await Promise.all([
-		fetchByAuthor({ relays, author: pubkey, kinds: [CARD_KIND], limit: 1 }),
+		fetchByAuthor({ relays, author: pubkey, kinds: [CARD_KIND], limit: 1, ws }),
 		fetchByAuthor({
 			relays,
 			author: pubkey,
 			kinds: [RELAY_LIST_KIND],
 			limit: 1,
+			ws,
 		}),
 	]);
 
