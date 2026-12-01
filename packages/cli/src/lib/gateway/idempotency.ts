@@ -310,6 +310,8 @@ export class TaskOperationStore implements PendingRequestStore {
 		key: string | null,
 		body: unknown,
 		operation: (operationId: string) => Promise<Record<string, unknown>>,
+		/** Called with the public ID once the outcome is stored. */
+		onSettled?: (publicId: string) => void,
 	): Record<string, unknown> {
 		this.assertOpen();
 		if (this.prune()) {
@@ -369,8 +371,19 @@ export class TaskOperationStore implements PendingRequestStore {
 			if (this.inFlight.get(id) === running) {
 				this.inFlight.delete(id);
 			}
+			this.reportSettled(publicId, onSettled);
 		});
 		return this.view(created);
+	}
+
+	private reportSettled(publicId: string, onSettled?: (publicId: string) => void): void {
+		try {
+			onSettled?.(publicId);
+		} catch (error) {
+			this.log(
+				`Background task ${publicId} settle callback failed: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
 	}
 
 	list(): PendingRequestRecord[] {
@@ -426,6 +439,8 @@ export class TaskOperationStore implements PendingRequestStore {
 	recover(
 		recovered: RecoveredPendingRequest[],
 		run: (operation: RecoveredTaskOperation) => Promise<Record<string, unknown>>,
+		/** As for `submit`, for each recovered background task. */
+		onSettled?: (publicId: string) => void,
 	): void {
 		this.assertOpen();
 		const handles = new Map(recovered.map((handle) => [handle.key, handle]));
@@ -454,6 +469,7 @@ export class TaskOperationStore implements PendingRequestStore {
 				this.backgroundInFlight.delete(id);
 				this.synchronousInFlight.delete(id);
 				if (this.inFlight.get(id) === running) this.inFlight.delete(id);
+				if (operation.publicId) this.reportSettled(operation.publicId, onSettled);
 			});
 		}
 		this.restoreCandidates.clear();

@@ -23,7 +23,10 @@ const agx = new AgxClient({
 });
 
 // The runtime only writes handlers; the library owns dispatch → lifecycle → result → receipt.
-agx.handle("invoice.review", async (task) => paperclip.run(task.payload), {
+agx.handle("invoice.review", async (task, ctx) => {
+  await ctx.report("reviewing"); // Optional public `working` update (only if the requester opted in).
+  return paperclip.run(task.payload);
+}, {
   description: "Review an invoice against approval policy",
   inputSchema: {
     type: "object",
@@ -35,6 +38,7 @@ agx.handle("invoice.review", async (task) => paperclip.run(task.payload), {
     required: ["approved"],
     properties: { approved: { type: "boolean" } },
   },
+  features: ["working"], // Advertised as written; the client adds no feature.
 });
 
 await agx.start();
@@ -43,6 +47,12 @@ await agx.start();
 // (`streamRequest` accepts the same option).
 const result = await agx.request(peer, "invoice.review", { amount: 25 }, {
   validate: true,
+  onTaskStatus(update) {
+    // Ordered `working` updates; the request stays pending. Not awaited: it never delays dispatch,
+    // and a thrown error or rejected promise is logged. Not stored: a durable request
+    // restored after a restart delivers only its result.
+    console.log(update.seq, update.message);
+  },
 });
 ```
 
@@ -68,6 +78,10 @@ An input-waiting handler releases its concurrency slot, and pending input count
 and per-prompt duration are bounded by `maxPendingTaskInputs` and
 `maxInputTimeoutMs`. A nonzero request timeout is the end-to-end task deadline.
 The requester uses `streamRequest()` to observe `inputRequired`, `statusUpdate`,
+`progress` (the ordered `working` updates a handler publishes with `ctx.report`;
+`streamRequest()` and `request()` with `onTaskStatus` ask for them with `supportsWorking`,
+and a responder sends none to a request that did not ask, and none while an input request is
+outstanding),
 `completed`, and `error`; its `result` promise resolves with the final output or
 rejects on failure, timeout, or client stop. Stream updates use the same dispatch
 path as polling, so live transport hooks are optional. The requester obtains an

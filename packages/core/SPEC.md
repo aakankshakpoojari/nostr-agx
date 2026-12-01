@@ -124,13 +124,17 @@ A **task** is a capability-keyed request one agent asks another to perform. Task
 inside the message payload text, labelled by `application/agx-task+json`, so the transport carries
 them like any message:
 
-- **request** — `{ t: "req", taskId, capability, payload, supportsInput?, timeoutMs? }`. `payload` is
-  arbitrary JSON the handler interprets (payload-agnostic). `supportsInput` is an explicit opt-in to
-  interactive input; it defaults to false. `timeoutMs` is the requester's end-to-end deadline in
+- **request** — `{ t: "req", taskId, capability, payload, supportsInput?, supportsWorking?, timeoutMs? }`.
+  `payload` is arbitrary JSON the handler interprets (payload-agnostic). `supportsInput` is an explicit
+  opt-in to interactive input; it defaults to false. `supportsWorking` is an explicit opt-in to
+  `working` updates; it defaults to false, and like `supportsInput` it is a permanent opt-in: a
+  responder sends `working` only when it is `true`. `timeoutMs` is the requester's end-to-end deadline in
   milliseconds; zero means no requester deadline.
 - **result/update** — `{ t: "res", taskId, status: "input-required", inputRequestId, requirement }`
-  is a nonterminal update; `{ t: "res", taskId, status: "completed", output? }` and
-  `{ t: "res", taskId, status: "failed", error? }` are terminal results.
+  and `{ t: "res", taskId, status: "working", seq, message? }` are nonterminal updates;
+  `{ t: "res", taskId, status: "completed", output? }` and `{ t: "res", taskId, status: "failed", error? }`
+  are terminal results. `seq` is a positive integer, starting at 1 and increasing per task, that
+  orders `working` updates; `message` is optional public text of at most 2,000 characters.
 - **input continuation** — `{ t: "input", taskId, inputRequestId, input }` supplies the answer to an
   outstanding input requirement. It is a new message/event, but continues the same task and uses
   the same `taskId` as its transport `contextId`.
@@ -153,6 +157,37 @@ application code already running. A cancellation for an unknown or inactive task
 already finished, never started here, or was issued by a different peer — is ignored without a
 reply: it is consumed, **MUST NOT** be delivered to the host as a plain message, and **MUST NOT**
 trigger any reply.
+
+A handler calls `ctx.report(message?)` to publish best-effort `working` updates, and a requester sees
+them while its original request remains pending (`statusUpdate` and `progress` on `streamRequest()`,
+`onTaskStatus` on `request()`). A responder **MUST NOT** send `working` unless the request opted in with
+`supportsWorking: true`; without it, `ctx.report` sends nothing and the task otherwise runs unchanged.
+`streamRequest()` and `request()` with `onTaskStatus` opt in; a plain `request()` does not. A `working`
+update is nonterminal and independent of `supportsInput`; it **MUST NOT** settle the request, cancel it,
+or extend its deadline. A requester **MUST** accept one only from the peer the request was sent to, for
+the pending `taskId`, with the transport `contextId` equal to that `taskId`, exactly as for
+`input-required`. Duplicate or older `seq` values are ignored; a later terminal result still settles the
+request normally. A responder **MUST NOT** send `working` after the task has finished or been canceled:
+the reference client stops accepting reports as soon as the handler returns or throws, and waits for any
+update already being published before it sends the terminal result. A responder **MUST NOT** send
+`working` while an `input-required` it sent is outstanding: from when it starts sending the input
+requirement until the handler resumes with the matching input or the task ends. Reports made in that window are dropped,
+not queued, and use no `seq`. A `working` update already being published when input is requested is sent
+before the `input-required`. The message is handler-supplied
+public text, never raw reasoning or internal error details. A transport failure or oversized message
+drops the update without failing the task. Unknown, late, and post-terminal updates receive no automatic
+reply and follow the plain-message trust path, with one exception among updates: a `working` update that
+reaches the requester after its request has finished, from the peer the request was sent to, is dropped.
+A relay may serve it after the result, it is progress on the requester's own request, and nothing is left
+for a host to triage. An implementation may bound how many finished requests it remembers for this; an
+update for a request it has forgotten follows the plain-message path. (The reference client keeps the last
+1,024.) The opt-in exists because a requester that predates
+`working` cannot be relied on to treat an unrecognized update as a plain message: the reference
+`streamRequest()` in every release up to 0.6.0 reads it as `TaskNotFoundError` and drops its pending
+input. A requester that does not set `supportsWorking` never receives `working`; a responder that
+predates `working` ignores the unknown key and sends no updates. A skill advertises `working` in
+`features` only when its contract author declares it; the reference client adds no feature. This is not
+token-by-token model streaming.
 
 **Responder shutdown.** A responder that stops **MUST NOT** treat it as a requester cancellation: a
 handler already running still publishes its terminal result, and a task waiting for input or to
@@ -206,7 +241,9 @@ correlated to one of its own pending requests. Any other task-labelled message (
 unmatched/late result, malformed envelope) **MUST NOT** be auto-replied to — emitting a signed reply
 to an unauthenticated peer turns the identity into a reflector — and **MUST** be delivered to the
 plain-message path instead, so a host that gates all inbound traffic there (peer registration, flood
-budget, block rules) triages it rather than being bypassed by a content-type label.
+budget, block rules) triages it rather than being bypassed by a content-type label. Besides the
+cancellation rule in "Task lifecycle", there is one more exception: a late `working` update for a request
+this agent made and has finished, from the peer the request was sent to, is dropped (see "Task lifecycle").
 
 ### Typed skills and extensions (Agent Card format 1.1.0)
 
@@ -218,8 +255,9 @@ automatically, and typed metadata does not change wildcard matching or peer sele
 Each skill has a concrete `id` (not `*` or a `.*` wildcard), a public `description`, and optional
 `tags`, `inputModes`, `outputModes`, `inputSchema`, `outputSchema`, and `features`. Modes are media
 types for the inner task payload and result; they do not change the AGX envelope or add artifact
-transport. Features are declarations only and do not implement lifecycle states. Schemas are inline
-metadata and MAY also drive local task input/output validation as specified below.
+transport. Feature labels advertise behavior rather than enabling it, and are declared by the contract
+author; the reference client never adds one. Schemas are inline metadata and MAY also
+drive local task input/output validation as specified below.
 
 Each extension has a stable `uri` and optional `required` (default `false`). Extensions are declared
 once per card, so `required: true` means a reader that does not support the URI MUST NOT use any of
