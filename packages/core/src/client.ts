@@ -1499,6 +1499,8 @@ export class AgxClient {
 			}
 			p.preservePending = opts?.preservePending === true && p.durableKey !== undefined;
 			const error = new Error("AGX client stopped");
+			// Gone before the awaits below: nothing may reach a rejected request.
+			this.pending.delete(taskId);
 			p.reject(error);
 			p.onError?.(error);
 			p.cancelRequested = !p.preservePending;
