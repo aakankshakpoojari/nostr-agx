@@ -755,6 +755,7 @@ export function buildProgram(): Command {
 		.option("--tag <tag...>", "tag for a minted key (repeatable, default tag:agx-agent)")
 		.option("--hostname <name>", "hostname to request from Tailscale")
 		.option("--state-dir <path>", "persistent tsnet state dir (default: fresh dir under AGX_HOME per run)")
+		.option("--control-url <url>", "control server URL, for a Headscale or other non-Tailscale tailnet (https, or http on loopback; empty clears)")
 		.option("--no-up", "store the configuration without starting a proxy")
 		.option("-v, --verbose", "log transport activity")
 		.action((options) => tailscaleEnableCommand(withGlobals(options)));

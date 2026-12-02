@@ -14,6 +14,7 @@ import {
 	startTailscaleForProfile,
 	tailscaleStatusForProfile,
 	type TailscaleStatusInfo,
+	validateControlUrl,
 } from "../lib/tailscale/index.js";
 
 /**
@@ -38,6 +39,9 @@ export interface TailscaleEnableOptions {
 	tag?: string[];
 	hostname?: string;
 	stateDir?: string;
+	/** `--control-url <url>`: control server URL for a Headscale (or other
+	 * non-Tailscale) tailnet. Empty string clears the stored value. */
+	controlUrl?: string;
 	/** Commander turns `--no-up` into `up: false`. */
 	up?: boolean;
 	verbose?: boolean;
@@ -166,6 +170,11 @@ export async function tailscaleEnableCommand(
 
 	const tokenAuth = tokenAuthOf(options.oauthTokenAuth);
 	const authMode: "key" | "oauth" = oauthRequested ? "oauth" : "key";
+	// Refuse a bad control URL before anything is stored or started. An empty
+	// value means "clear the stored one", so it needs no validation.
+	if (options.controlUrl) {
+		validateControlUrl(options.controlUrl, "--control-url");
+	}
 
 	const next = updateProfile(profileName, {
 		tailscale: {
@@ -180,6 +189,10 @@ export async function tailscaleEnableCommand(
 				options.stateDir === undefined
 					? profile.tailscale.stateDir
 					: options.stateDir || null,
+			controlUrl:
+				options.controlUrl === undefined
+					? profile.tailscale.controlUrl
+					: options.controlUrl || null,
 			ephemeral: profile.tailscale.ephemeral,
 			oauth: {
 				...profile.tailscale.oauth,
@@ -219,9 +232,19 @@ export async function tailscaleEnableCommand(
 	kv("hostname", status.hostname);
 	kv("state dir", stateDirDescription(status));
 	kv("transport", "SOCKS5 relay proxy (bundled tsnet)");
+	if (status.controlUrl) {
+		kv("control server", status.controlUrl);
+	}
 
 	if (options.up === false) {
 		info("Not starting the proxy yet (--no-up). Run `agx tailscale up` to check it.");
+		json({
+			profile: profileName,
+			enabled: true,
+			authMode,
+			hostname: status.hostname,
+			controlUrl: status.controlUrl,
+		});
 		return;
 	}
 
@@ -238,6 +261,7 @@ export async function tailscaleEnableCommand(
 			enabled: true,
 			authMode,
 			hostname: status.hostname,
+			controlUrl: status.controlUrl,
 			relayProxy: displayTailscaleProxyUrl(proxy.url),
 		});
 	} finally {
@@ -286,6 +310,7 @@ export async function tailscaleUpCommand(
 		kv("profile", profileName);
 		kv("hostname", status.hostname);
 		kv("state dir", stateDirDescription(status));
+		kv("control", status.controlUrl ?? "Tailscale (default)");
 		kv("relay proxy", displayTailscaleProxyUrl(proxy.url));
 		info(
 			"Verified and stopped the node. Long-running commands start their own proxy when Tailscale is enabled.",
@@ -293,6 +318,7 @@ export async function tailscaleUpCommand(
 		json({
 			profile: profileName,
 			hostname: status.hostname,
+			controlUrl: status.controlUrl,
 			relayProxy: displayTailscaleProxyUrl(proxy.url),
 		});
 	} finally {
@@ -315,6 +341,7 @@ export async function tailscaleStatusCommand(
 	kv("hostname", status.hostname);
 	kv("state dir", stateDirDescription(status));
 	kv("ephemeral nodes", status.ephemeral ? "yes" : "no");
+	kv("control", status.controlUrl ?? "Tailscale (default)");
 	kv("transport", "SOCKS5 relay proxy (bundled tsnet)");
 	if (!status.enabled) {
 		info("Tailscale is opt-in. Enable it with `agx tailscale enable`.");

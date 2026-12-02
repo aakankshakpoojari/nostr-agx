@@ -84,6 +84,10 @@ export const tailscaleProfileSchema = z.object({
 	stateDir: z.string().nullable().default(null),
 	/** Register ephemeral nodes. Defaults to true. */
 	ephemeral: z.boolean().default(true),
+	/** Control server URL, for a tailnet run by Headscale or another
+	 * non-Tailscale control server. Null joins Tailscale's own control
+	 * plane. Must be `https:`, or `http:` on a loopback host only. */
+	controlUrl: z.string().nullable().default(null),
 });
 
 export const profileSchema = z.object({

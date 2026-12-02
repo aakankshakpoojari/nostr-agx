@@ -87,6 +87,39 @@ tailscaleRelayProxy({
 An absent source falls through to the next one. A source that returns a
 malformed key fails loudly instead of falling through.
 
+## A non-Tailscale control server (Headscale and friends)
+
+Pass `controlUrl` to join a tailnet run by Headscale or another control
+server that speaks the Tailscale coordination protocol:
+
+```ts
+tailscaleRelayProxy({
+  authKey: process.env.TS_AUTHKEY,
+  hostname: "my-agent",
+  controlUrl: "https://headscale.internal",
+});
+```
+
+The bundled launcher takes the same value as `--control-url`, which becomes
+`tsnet.Server.ControlURL`. Unset, the node joins Tailscale's own control
+plane, as before.
+
+In the CLI the URL lives in the profile (and `agx tailscale status` shows
+which control plane a node joins):
+
+```bash
+printf %s "$KEY" | agx tailscale enable --auth-key-stdin \
+  --control-url https://headscale.internal
+agx tailscale status   # control: https://headscale.internal
+agx tailscale up
+```
+
+`AGX_TAILSCALE_CONTROL_URL` overrides the profile for one run, the same way
+`AGX_TAILSCALE_OAUTH_*` do. The URL must be `https:`, or `http:` on a
+loopback host (`localhost`, `127.0.0.1`, `::1`) for a Headscale on this
+machine — a control URL carries the node's identity, so it never crosses a
+real network unencrypted. Reset to the default with `--control-url ""`.
+
 ## Routing scope
 
 Tailscale routing is **all-or-nothing** for a transport: every relay
@@ -155,6 +188,10 @@ binaries are generated and are not checked in; stage them locally when testing.
   scope; nothing is sent to the node until a key has been minted.
 - **Proxy fails to join** — check the key has not expired, the device is not
   rejected in the admin console, and the tag exists in tailnet policy.
+- **Join fails with a connection error to the control plane** — a
+  `--control-url` (or `AGX_TAILSCALE_CONTROL_URL`) that the machine cannot
+  reach, or that is not the control server's base URL, fails the join. Omit
+  both to use Tailscale's own control plane.
 - **A peer cannot connect** — the relay URL must be reachable on the tailnet
   and allowed by its ACLs. A wrong tag on the node is usually caused by a reused
   state dir.

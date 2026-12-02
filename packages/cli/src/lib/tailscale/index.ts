@@ -112,6 +112,77 @@ function envValue(name: string): string | null {
 	return value ? value : null;
 }
 
+/** Hosts a plain `http:` control URL may use: a Headscale on this machine, or
+ * one on a private address this machine reaches as itself. Anything else
+ * must be `https:`, so a control URL never ships a node's identity in the
+ * clear across a real network. */
+function isLoopbackHost(host: string): boolean {
+	return (
+		host === "localhost" ||
+		host === "127.0.0.1" ||
+		host === "[::1]" ||
+		host === "::1" ||
+		host.endsWith(".localhost")
+	);
+}
+
+/**
+ * Validate a control server URL: `https:` anywhere, `http:` on loopback only.
+ * Returns the URL trimmed, or null for an empty value (nothing configured).
+ * A malformed or non-https URL is a configuration error naming where the
+ * value came from.
+ */
+export function validateControlUrl(
+	value: unknown,
+	source: string,
+): string | null {
+	if (typeof value !== "string" || value.trim() === "") {
+		return null;
+	}
+	const trimmed = value.trim();
+	let parsed: URL;
+	try {
+		parsed = new URL(trimmed);
+	} catch {
+		throw configError(
+			`${source} is not a valid URL: ${trimmed.slice(0, 100)}.`,
+			"Use the control server's base URL, for example:\n    agx tailscale enable --control-url https://headscale.internal:443",
+		);
+	}
+	if (parsed.protocol === "https:") {
+		return trimmed;
+	}
+	if (parsed.protocol === "http:" && isLoopbackHost(parsed.hostname)) {
+		return trimmed;
+	}
+	throw configError(
+		`${source} must be https, or http on a loopback host (localhost, 127.0.0.1, ::1) — not ${parsed.protocol}//${parsed.hostname}.`,
+		"A control URL carries this node's identity; it must not cross a real network unencrypted. Put TLS in front of the control server and use https.",
+	);
+}
+
+/**
+ * The control server for this profile's node: `AGX_TAILSCALE_CONTROL_URL`
+ * wins over the profile's stored value; neither set means Tailscale's own
+ * control plane (null). Invalid in either place is a configuration error.
+ */
+export function controlUrlFor(
+	profileName: string,
+	profile: Profile,
+): string | null {
+	const fromEnv = validateControlUrl(
+		process.env.AGX_TAILSCALE_CONTROL_URL,
+		"AGX_TAILSCALE_CONTROL_URL",
+	);
+	if (fromEnv) {
+		return fromEnv;
+	}
+	return validateControlUrl(
+		profile.tailscale.controlUrl,
+		`controlUrl of profile "${profileName}"`,
+	);
+}
+
 /**
  * Resolve the profile into SDK launcher config. The key is a lazy provider:
  * environment and stored keys win over OAuth, and the minted key (if any) is
@@ -158,6 +229,7 @@ export async function tailscaleConfigForProfile(
 		hostname: profile.tailscale.hostname ?? defaultTailscaleHostname(profileName),
 		stateDir: profile.tailscale.stateDir ?? undefined,
 		ephemeral: profile.tailscale.ephemeral,
+		controlUrl: controlUrlFor(profileName, profile) ?? undefined,
 		start: testStarter,
 	};
 }
@@ -272,6 +344,8 @@ export interface TailscaleStatusInfo {
 	hostname: string;
 	stateDir: string | null;
 	ephemeral: boolean;
+	/** The control server this node joins, or null for Tailscale's own. */
+	controlUrl: string | null;
 }
 
 /** Describe the profile's opt-in and credential readiness without starting a node. */
@@ -301,5 +375,6 @@ export function tailscaleStatusForProfile(
 		hostname: profile.tailscale.hostname ?? defaultTailscaleHostname(profileName),
 		stateDir: profile.tailscale.stateDir,
 		ephemeral: profile.tailscale.ephemeral,
+		controlUrl: controlUrlFor(profileName, profile),
 	};
 }

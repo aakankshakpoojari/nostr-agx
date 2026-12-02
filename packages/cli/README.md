@@ -247,6 +247,26 @@ and the key reaches the launcher through its environment, never argv.
 Each run uses a fresh ephemeral tsnet state dir so a one-off key's tags are
 applied. Use `--state-dir <path>` to keep state across runs.
 
+### Joining a tailnet on a non-Tailscale control server
+
+For a tailnet run by Headscale or another control server, point the node's
+`tsnet` at it once and for all:
+
+```bash
+printf %s "$KEY" | agx tailscale enable --auth-key-stdin \
+  --control-url https://headscale.internal
+agx tailscale status  # control: https://headscale.internal
+agx serve
+```
+
+The URL must be `https:`, or `http:` on a loopback host (`localhost`,
+`127.0.0.1`, `::1`) for a control server on this machine — a control URL
+carries the node's identity, so it never crosses a real network unencrypted.
+`AGX_TAILSCALE_CONTROL_URL` overrides the profile for one run; unset (the
+default), the node joins Tailscale's own control plane exactly as before.
+Reset with `--control-url ""`. See
+[integrations/tailscale/docs/tailscale.md](../../integrations/tailscale/docs/tailscale.md).
+
 Routing is all-or-nothing for the profile's transport: with Tailscale enabled,
 its relays and peer-advertised NIP-65 relays are dialed through tsnet. Public
 relays/peers are not guaranteed to be reachable that way, so keep them in a
