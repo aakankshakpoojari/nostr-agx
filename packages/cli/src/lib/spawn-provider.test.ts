@@ -109,24 +109,45 @@ async function until(condition: () => boolean, timeoutMs = 5_000): Promise<void>
 }
 
 describe("inheritTailscaleProfile", () => {
-	it("copies the tailnet config and a COPY of the stored credentials", () => {
+	it("copies the tailnet config and hands the credentials to the child BY ENVIRONMENT, never by file", () => {
 		const base = effectiveProfile("default");
 		updateProfile("parent", { tailscale: { ...base.tailscale, enabled: true, hostname: "agx-parent" } });
 		saveTailscaleSecret("parent", { authKey: "tskey-auth-k123" });
 
-		inheritTailscaleProfile("parent", effectiveProfile("parent").tailscale, "spawned");
+		const env = inheritTailscaleProfile("parent", effectiveProfile("parent").tailscale, "spawned");
 
 		const spawned = effectiveProfile("spawned");
 		expect(spawned.tailscale.enabled).toBe(true);
 		expect(spawned.tailscale.hostname).toBe("agx-parent");
-		// The spawned profile holds its own copy: its serve never reads the
-		// parent's secret store.
-		expect(loadTailscaleSecret("spawned").authKey).toBe("tskey-auth-k123");
+		// The spawned profile holds NO copy of the secret: its serve receives
+		// the key through the environment (which it resolves ahead of any
+		// stored key), so a leftover profile can never keep it.
+		expect(loadTailscaleSecret("spawned").authKey).toBeNull();
+		expect(loadTailscaleSecret("spawned").oauthClientSecret).toBeNull();
+		expect(env.AGX_TAILSCALE_AUTH_KEY).toBe("tskey-auth-k123");
+		expect(env.AGX_TAILSCALE_OAUTH_CLIENT_SECRET).toBeUndefined();
 		expect(loadTailscaleSecret("parent").authKey).toBe("tskey-auth-k123");
 	});
 
+	it("returns the OAuth client secret in the environment when the parent authenticates by OAuth", () => {
+		const base = effectiveProfile("default");
+		updateProfile("parent", {
+			tailscale: { ...base.tailscale, enabled: true, authMode: "oauth", oauth: { ...base.tailscale.oauth, clientId: "k123" } },
+		});
+		saveTailscaleSecret("parent", { oauthClientSecret: "secsecret" });
+
+		const env = inheritTailscaleProfile("parent", effectiveProfile("parent").tailscale, "spawned");
+
+		expect(env.AGX_TAILSCALE_OAUTH_CLIENT_SECRET).toBe("secsecret");
+		expect(env.AGX_TAILSCALE_AUTH_KEY).toBeUndefined();
+		// The client id rides the copied CONFIG, not the environment.
+		expect(effectiveProfile("spawned").tailscale.oauth.clientId).toBe("k123");
+		expect(loadTailscaleSecret("spawned").oauthClientSecret).toBeNull();
+	});
+
 	it("is a no-op when the spawner does not use Tailscale", () => {
-		inheritTailscaleProfile("default", effectiveProfile("default").tailscale, "spawned");
+		const env = inheritTailscaleProfile("default", effectiveProfile("default").tailscale, "spawned");
+		expect(env).toEqual({});
 		expect(effectiveProfile("spawned").tailscale.enabled).toBe(false);
 		expect(loadTailscaleSecret("spawned").authKey).toBeNull();
 	});

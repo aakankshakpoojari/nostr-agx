@@ -5,7 +5,7 @@ import type { SpawnedAgent, SpawnProvider } from "./activity.js";
 import { updateProfile, type Profile } from "./config.js";
 import { loadIdentityFile } from "./identity.js";
 import { profileDir } from "./paths.js";
-import { loadTailscaleSecret, saveTailscaleSecret } from "./tailscale/credentials.js";
+import { loadTailscaleSecret } from "./tailscale/credentials.js";
 
 /**
  * The CLI's own {@link SpawnProvider}: mints a throwaway profile under the
@@ -42,33 +42,48 @@ export interface LocalSpawnProviderOptions {
 	/** Handler template for every spawned agent (optional). */
 	handler?: string;
 	/** The spawner's Tailscale config: a spawned agent on the tailnet joins
-	 * with the same auth mode, hostname policy and state rules, and inherits
-	 * the stored credentials so its own serve can dial the relays. */
+	 * with the same auth mode, hostname policy and state rules. The stored
+	 * credentials are NOT copied into the spawned profile's secret store —
+	 * they travel to the child's process as environment variables (which its
+	 * serve resolves ahead of any stored key), so a spawned profile never
+	 * keeps a copy of the parent's auth key or OAuth client secret on disk. */
 	tailscale?: Profile["tailscale"];
 	/** Serve readiness text; overridable for tests. */
 	readyMarker?: string;
 }
 
-/** The spawned agent joins the tailnet with its spawner's Tailscale config
- * and a COPY of the stored credentials: its serve is a separate profile, and
- * the per-profile secret store is where the auth key / OAuth client secret
- * live. No-op when the spawner does not use Tailscale. */
+/**
+ * Copy the spawner's Tailscale CONFIG onto the spawned profile (auth mode,
+ * hostname policy, state rules) and return the environment the spawned
+ * serve must run with to use the parent's credentials.
+ *
+ * The secret itself is deliberately NOT written to the spawned profile: a
+ * throwaway agent whose directory is removed the moment its task ends would
+ * otherwise keep a live copy of the parent's bearer secret until then — and
+ * keep it forever if any cleanup path was ever missed. Environment variables
+ * die with the process.
+ *
+ * Returns `{}` when the spawner does not use Tailscale.
+ */
 export function inheritTailscaleProfile(
 	parentProfile: string,
 	tailscale: Profile["tailscale"] | undefined,
 	spawnedProfile: string,
-): void {
+): Record<string, string> {
 	if (!tailscale?.enabled) {
-		return;
+		return {};
 	}
 	updateProfile(spawnedProfile, { tailscale });
 	const secret = loadTailscaleSecret(parentProfile);
-	if (secret.authKey || secret.oauthClientSecret) {
-		saveTailscaleSecret(spawnedProfile, {
-			authKey: secret.authKey,
-			oauthClientSecret: secret.oauthClientSecret,
-		});
+	const env: Record<string, string> = {};
+	if (tailscale.authMode === "key" && secret.authKey) {
+		env.AGX_TAILSCALE_AUTH_KEY = secret.authKey;
 	}
+	if (tailscale.authMode === "oauth" && secret.oauthClientSecret) {
+		// The client id rides the copied config; only the secret is sensitive.
+		env.AGX_TAILSCALE_OAUTH_CLIENT_SECRET = secret.oauthClientSecret;
+	}
+	return env;
 }
 
 /** "spawn-invoice-audit-m5x2" — safe as a directory name. */
@@ -154,7 +169,7 @@ export class LocalSpawnProvider implements SpawnProvider {
 			// A human-readable name for the room's people panel and the agent's
 			// own line prefix (serve publishes it as a kind-0 profile).
 			agx(["config", "set", "org", `Sub-agent (${spec.capability})`]);
-			inheritTailscaleProfile(this.options.parentProfile, this.options.tailscale, name);
+			const spawnEnv = inheritTailscaleProfile(this.options.parentProfile, this.options.tailscale, name);
 			// The sub-agent serves exactly one peer: the profile that spawned it.
 			agx(["identity", "allow", this.options.parentNpub]);
 			// Room transport + filter, so its own serve mirrors live.
@@ -184,8 +199,11 @@ export class LocalSpawnProvider implements SpawnProvider {
 						? ["--handler", this.options.handler]
 						: ["--capability", spec.capability]),
 				],
-				{ stdio: ["ignore", "pipe", "pipe"] },
-		);
+				{
+					stdio: ["ignore", "pipe", "pipe"],
+					env: { ...process.env, ...spawnEnv },
+				},
+			);
 			const record: SpawnRecord = { child, profile: name, lifetime, stopped: false };
 			this.spawns.push(record);
 			// The spawned agent's output is echoed through THIS process, prefixed —
