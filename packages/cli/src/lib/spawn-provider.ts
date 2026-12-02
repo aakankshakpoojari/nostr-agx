@@ -77,6 +77,32 @@ export function spawnProfileName(capability: string, salt: string): string {
 	return `spawn-${slug}-${salt}`;
 }
 
+/** SIGTERM the child, wait for it to exit, SIGKILL if it ignores the grace. */
+async function killAndWait(child: ChildProcess, graceMs = 5_000): Promise<void> {
+	if (child.exitCode !== null || child.signalCode !== null) {
+		return;
+	}
+	child.kill("SIGTERM");
+	await new Promise<void>((resolve) => {
+		if (child.exitCode !== null || child.signalCode !== null) {
+			resolve();
+			return;
+		}
+		child.once("close", () => resolve());
+		const timer = setTimeout(resolve, graceMs);
+		timer.unref?.();
+	});
+	if (child.exitCode === null && child.signalCode === null) {
+		child.kill("SIGKILL");
+	}
+}
+
+/** Delete a task-lifetime agent's profile — its private key and journal with
+ * it. `force` so an already-removed directory is not an error. */
+function removeSpawnedProfile(name: string): void {
+	rmSync(profileDir(name), { recursive: true, force: true });
+}
+
 export class LocalSpawnProvider implements SpawnProvider {
 	private readonly children: ChildProcess[] = [];
 
@@ -97,107 +123,131 @@ export class LocalSpawnProvider implements SpawnProvider {
 			}
 		};
 
-		agx(["identity", "new"]);
-		for (const relay of this.options.relays) {
-			agx(["config", "set", "relays", relay]);
-		}
-		// A human-readable name for the room's people panel and the agent's
-		// own line prefix (serve publishes it as a kind-0 profile).
-		agx(["config", "set", "org", `Sub-agent (${spec.capability})`]);
-		inheritTailscaleProfile(this.options.parentProfile, this.options.tailscale, name);
-		// The sub-agent serves exactly one peer: the profile that spawned it.
-		agx(["identity", "allow", this.options.parentNpub]);
-		// Room transport + filter, so its own serve mirrors live.
-		if (this.options.roomRelay) {
-			agx(["config", "set", "roomRelay", this.options.roomRelay]);
-			if (this.options.roomRelayCa) {
-				agx(["config", "set", "roomRelayCa", this.options.roomRelayCa]);
+		// Everything from the first `identity new` to the readiness check can
+		// fail (a relay CLI step, a refused staffing, a child that never became
+		// ready). On any of those paths this block leaves NOTHING behind: the
+		// half-initialized profile — which already holds a private key — is
+		// deleted and the half-started child is killed.
+		let child: ChildProcess | undefined;
+		try {
+			agx(["identity", "new"]);
+			for (const relay of this.options.relays) {
+				agx(["config", "set", "relays", relay]);
 			}
-			if (this.options.roomEvents) {
-				agx(["config", "set", "roomEvents", this.options.roomEvents]);
-			}
-		}
-
-		const identity = loadIdentityFile(name, { allowInsecurePerms: true });
-		// Staffed into the spawner's room(s) BEFORE its serve starts, so its
-		// first task's statuses post instead of being refused. Failure is the
-		// spawner not being an admin: the agent works, just unattached.
-		const roomIds = this.options.attach ? await this.options.attach(identity.publicKey) : [];
-		const child = spawn(
-			process.execPath,
-			[
-				cli,
-				"--profile", name,
-				"serve",
-				...(roomIds.length > 0 ? ["--room", roomIds[0]] : []),
-				...(this.options.handler
-					? ["--handler", this.options.handler]
-					: ["--capability", spec.capability]),
-			],
-			{ stdio: ["ignore", "pipe", "pipe"] },
-		);
-		this.children.push(child);
-		// The spawned agent's output is echoed through THIS process, prefixed —
-		// the operator (and a demo that streams this process's stdout) sees the
-		// sub-agent work in real time, not only at teardown.
-		let output = "";
-		let rest = "";
-		const echo = (d: Buffer): void => {
-			output += d.toString();
-			rest += d.toString();
-			const lines = rest.split("\n");
-			rest = lines.pop() ?? "";
-			for (const line of lines) {
-				if (line.trim()) {
-					console.log(`[spawn:${spec.capability}] ${line}`);
+			// A human-readable name for the room's people panel and the agent's
+			// own line prefix (serve publishes it as a kind-0 profile).
+			agx(["config", "set", "org", `Sub-agent (${spec.capability})`]);
+			inheritTailscaleProfile(this.options.parentProfile, this.options.tailscale, name);
+			// The sub-agent serves exactly one peer: the profile that spawned it.
+			agx(["identity", "allow", this.options.parentNpub]);
+			// Room transport + filter, so its own serve mirrors live.
+			if (this.options.roomRelay) {
+				agx(["config", "set", "roomRelay", this.options.roomRelay]);
+				if (this.options.roomRelayCa) {
+					agx(["config", "set", "roomRelayCa", this.options.roomRelayCa]);
+				}
+				if (this.options.roomEvents) {
+					agx(["config", "set", "roomEvents", this.options.roomEvents]);
 				}
 			}
-		};
-		child.stdout?.on("data", echo);
-		child.stderr?.on("data", echo);
-		child.on("close", (code) => {
-			if (rest.trim()) {
-				console.log(`[spawn:${spec.capability}] ${rest}`);
-			}
-			if (code !== null && code !== 0) {
-				console.error(`[spawn:${spec.capability}] exited with ${code}:\n${output.slice(-2000)}`);
-			}
-		});
-		const readyMarker = this.options.readyMarker ?? "watching for messages";
-		const deadline = Date.now() + 30_000;
-		while (!output.includes(readyMarker)) {
-			if (Date.now() > deadline) {
-				child.kill("SIGTERM");
-				throw new Error(`the spawned agent for "${spec.capability}" never became ready:\n${output.slice(-2000)}`);
-			}
-			await new Promise((resolve) => setTimeout(resolve, 200));
-		}
 
-		const lifetime = spec.lifetime ?? "task";
-		let stopped = false;
-		return {
-			npub: identity.npub,
-			stop: async (): Promise<void> => {
-				if (stopped) {
-					return;
+			const identity = loadIdentityFile(name, { allowInsecurePerms: true });
+			// Staffed into the spawner's room(s) BEFORE its serve starts, so its
+			// first task's statuses post instead of being refused. Failure is the
+			// spawner not being an admin: the agent works, just unattached.
+			const roomIds = this.options.attach ? await this.options.attach(identity.publicKey) : [];
+			child = spawn(
+				process.execPath,
+				[
+					cli,
+					"--profile", name,
+					"serve",
+					...(roomIds.length > 0 ? ["--room", roomIds[0]] : []),
+					...(this.options.handler
+						? ["--handler", this.options.handler]
+						: ["--capability", spec.capability]),
+				],
+				{ stdio: ["ignore", "pipe", "pipe"] },
+			);
+			this.children.push(child);
+			// The spawned agent's output is echoed through THIS process, prefixed —
+			// the operator (and a demo that streams this process's stdout) sees the
+			// sub-agent work in real time, not only at teardown.
+			let output = "";
+			let rest = "";
+			const echo = (d: Buffer): void => {
+				output += d.toString();
+				rest += d.toString();
+				const lines = rest.split("\n");
+				rest = lines.pop() ?? "";
+				for (const line of lines) {
+					if (line.trim()) {
+						console.log(`[spawn:${spec.capability}] ${line}`);
+					}
 				}
-				stopped = true;
-				child.kill("SIGTERM");
-				await new Promise<void>((resolve) => {
-					if (child.exitCode !== null) {
-						resolve();
+			};
+			child.stdout?.on("data", echo);
+			child.stderr?.on("data", echo);
+			child.on("close", (code) => {
+				if (rest.trim()) {
+					console.log(`[spawn:${spec.capability}] ${rest}`);
+				}
+				if (code !== null && code !== 0) {
+					console.error(`[spawn:${spec.capability}] exited with ${code}:\n${output.slice(-2000)}`);
+				}
+			});
+			const readyMarker = this.options.readyMarker ?? "watching for messages";
+			const deadline = Date.now() + 30_000;
+			while (!output.includes(readyMarker)) {
+				if (child.exitCode !== null || child.signalCode !== null) {
+					// Died on its own: fail now instead of spinning to the deadline.
+					throw new Error(
+						`the spawned agent for "${spec.capability}" exited before it was ready (code ${child.exitCode}, signal ${child.signalCode}):\n${output.slice(-2000)}`,
+					);
+				}
+				if (Date.now() > deadline) {
+					throw new Error(`the spawned agent for "${spec.capability}" never became ready:\n${output.slice(-2000)}`);
+				}
+				await new Promise((resolve) => setTimeout(resolve, 200));
+			}
+
+			const lifetime = spec.lifetime ?? "task";
+			const spawnedChild = child;
+			let stopped = false;
+			return {
+				npub: identity.npub,
+				stop: async (): Promise<void> => {
+					if (stopped) {
 						return;
 					}
-					child.once("close", () => resolve());
-					setTimeout(() => resolve(), 5_000);
-				});
-				// An ephemeral ("task") agent leaves nothing behind: its key and
-				// journal are removed with the process. A "long" agent stays.
-				if (lifetime === "task") {
-					rmSync(profileDir(name), { recursive: true, force: true });
-				}
-			},
-		};
+					stopped = true;
+					spawnedChild.kill("SIGTERM");
+					await new Promise<void>((resolve) => {
+						if (spawnedChild.exitCode !== null) {
+							resolve();
+							return;
+						}
+						spawnedChild.once("close", () => resolve());
+						setTimeout(() => resolve(), 5_000);
+					});
+					// An ephemeral ("task") agent leaves nothing behind: its key and
+					// journal are removed with the process. A "long" agent stays.
+					if (lifetime === "task") {
+						removeSpawnedProfile(name);
+					}
+				},
+			};
+		} catch (error) {
+			// Failure of spawn setup or the readiness check: the child may be
+			// running (killed below) and its profile definitely exists. Neither
+			// may outlive this throw — a half-minted identity.json on disk is a
+			// private key nobody owns.
+			if (child) {
+				await killAndWait(child).catch(() => child!.kill("SIGKILL"));
+			}
+			removeSpawnedProfile(name);
+			throw error;
+		}
 	}
 
 	/** Best-effort reaping for serve shutdown: anything still running dies. */
