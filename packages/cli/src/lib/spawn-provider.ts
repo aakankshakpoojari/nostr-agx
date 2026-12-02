@@ -18,7 +18,38 @@ import { loadTailscaleSecret } from "./tailscale/credentials.js";
  *
  * Trust: the spawned agent allowlists exactly ONE peer — the profile that
  * spawned it. Default deny is inherited, not opened up.
+ *
+ * Lifecycle: a spawned agent never outlives its spawner, whatever kills the
+ * spawner. Two mechanisms, because no single one covers everything:
+ *
+ * 1. The LIFELINE. The child's stdin is a pipe the spawner holds open and
+ *    never writes to (flagged `AGX_SPAWN_LIFELINE=1`). When the spawner dies —
+ *    cleanly, or `kill -9`, or a crash — the OS closes the pipe, the child's
+ *    stdin hits EOF, and the child exits through serve's normal teardown. A
+ *    parent-pid watchdog covers the window before the child registers that
+ *    listener.
+ * 2. The REAPER. `stop()` / `stopAll()` / `stopAllAsync()` kill every child
+ *    this provider started and delete the profile of every `task`-lifetime
+ *    agent (identity.json included). serve calls the async one from its
+ *    shutdown; the sync one stays as the last-resort `exit` hook.
+ *
+ * The child also removes its own profile on the way out when
+ * `AGX_SPAWN_EPHEMERAL=1`, so even a child that outlives its reaper (the
+ * spawner SIGKILLed mid-cleanup) leaves no identity behind.
  */
+
+/** Set on a spawned serve so it watches stdin for the spawner's death. */
+export const SPAWN_LIFELINE_ENV = "AGX_SPAWN_LIFELINE";
+/** Set on a spawned serve whose profile must be deleted when it exits. */
+export const SPAWN_EPHEMERAL_ENV = "AGX_SPAWN_EPHEMERAL";
+
+/** How long `stop`/`stopAll` wait for a SIGTERM'd child before escalating. */
+const KILL_GRACE_MS = 5_000;
+
+/** Process-lifetime counter folded into the spawn profile's salt: two agents
+ * minted for the same capability within the same millisecond must still get
+ * distinct profiles (a shared directory would be two serves on one identity). */
+let spawnSaltCounter = 0;
 
 export interface LocalSpawnProviderOptions {
 	/** The CLI entry to launch sub-agents with (`dist/agx.js`). */
@@ -92,21 +123,19 @@ export function spawnProfileName(capability: string, salt: string): string {
 	return `spawn-${slug}-${salt}`;
 }
 
-/** What one spawned agent is, for the reaper. */
 interface SpawnRecord {
 	child: ChildProcess;
+	/** The child's stdin pipe: the spawner holds the write end for the child's
+	 * whole life and never writes. Kept referenced so it cannot be garbage
+	 * collected (a GC'd pipe would close stdin and kill the lifeline). */
+	stdin: NodeJS.WritableStream | null;
 	profile: string;
 	lifetime: "task" | "long";
 	stopped: boolean;
 }
 
-/** Process-lifetime counter folded into the spawn profile's salt: two agents
- * minted for the same capability within the same millisecond must still get
- * distinct profiles (a shared directory would be two serves on one identity). */
-let spawnSaltCounter = 0;
-
 /** SIGTERM the child, wait for it to exit, SIGKILL if it ignores the grace. */
-async function killAndWait(child: ChildProcess, graceMs = 5_000): Promise<void> {
+async function killAndWait(child: ChildProcess, graceMs = KILL_GRACE_MS): Promise<void> {
 	if (child.exitCode !== null || child.signalCode !== null) {
 		return;
 	}
@@ -126,7 +155,8 @@ async function killAndWait(child: ChildProcess, graceMs = 5_000): Promise<void> 
 }
 
 /** Delete a task-lifetime agent's profile — its private key and journal with
- * it. `force` so an already-removed directory is not an error. */
+ * it. `force` so an already-removed directory (the child cleans up after
+ * itself) is not an error. */
 function removeSpawnedProfile(name: string): void {
 	rmSync(profileDir(name), { recursive: true, force: true });
 }
@@ -158,8 +188,9 @@ export class LocalSpawnProvider implements SpawnProvider {
 		// Everything from the first `identity new` to the readiness check can
 		// fail (a relay CLI step, a refused staffing, a child that never became
 		// ready). On any of those paths this block leaves NOTHING behind: the
-		// half-initialized profile — which already holds a private key — is
-		// deleted and the half-started child is killed.
+		// half-initialized profile — which may already hold a private key, and
+		// under `inheritTailscaleProfile` no secret since that one travels by
+		// environment — is deleted and the half-started child is killed.
 		let child: ChildProcess | undefined;
 		try {
 			agx(["identity", "new"]);
@@ -200,12 +231,24 @@ export class LocalSpawnProvider implements SpawnProvider {
 						: ["--capability", spec.capability]),
 				],
 				{
-					stdio: ["ignore", "pipe", "pipe"],
-					env: { ...process.env, ...spawnEnv },
+					stdio: ["pipe", "pipe", "pipe"],
+					// The LIFELINE: the spawner holds the child's stdin write end open
+					// and never writes to it, so the pipe closes the moment this
+					// process dies — by exit, signal, or kill -9 — and the child's
+					// serve (flagged below) tears itself down on the EOF.
+					env: {
+						...process.env,
+						[SPAWN_LIFELINE_ENV]: "1",
+						...(lifetime === "task" ? { [SPAWN_EPHEMERAL_ENV]: "1" } : {}),
+						...spawnEnv,
+					},
 				},
 			);
-			const record: SpawnRecord = { child, profile: name, lifetime, stopped: false };
-			this.spawns.push(record);
+			// Never written to and never ended: when this process exits the OS
+			// closes the pipe for us. The error handler only keeps a dead child's
+			// EPIPE from surfacing as an uncaught exception.
+			child.stdin?.on("error", () => {});
+
 			// The spawned agent's output is echoed through THIS process, prefixed —
 			// the operator (and a demo that streams this process's stdout) sees the
 			// sub-agent work in real time, not only at teardown.
@@ -236,7 +279,6 @@ export class LocalSpawnProvider implements SpawnProvider {
 			const deadline = Date.now() + 30_000;
 			while (!output.includes(readyMarker)) {
 				if (child.exitCode !== null || child.signalCode !== null) {
-					// Died on its own: fail now instead of spinning to the deadline.
 					throw new Error(
 						`the spawned agent for "${spec.capability}" exited before it was ready (code ${child.exitCode}, signal ${child.signalCode}):\n${output.slice(-2000)}`,
 					);
@@ -247,7 +289,14 @@ export class LocalSpawnProvider implements SpawnProvider {
 				await new Promise((resolve) => setTimeout(resolve, 200));
 			}
 
-			const spawnedChild = child;
+			const record: SpawnRecord = {
+				child,
+				stdin: child.stdin,
+				profile: name,
+				lifetime,
+				stopped: false,
+			};
+			this.spawns.push(record);
 			return {
 				npub: identity.npub,
 				stop: async (): Promise<void> => {
@@ -255,7 +304,7 @@ export class LocalSpawnProvider implements SpawnProvider {
 						return;
 					}
 					record.stopped = true;
-					await killAndWait(spawnedChild);
+					await killAndWait(record.child);
 					// An ephemeral ("task") agent leaves nothing behind: its key and
 					// journal are removed with the process. A "long" agent stays.
 					if (record.lifetime === "task") {
@@ -295,7 +344,7 @@ export class LocalSpawnProvider implements SpawnProvider {
 					return;
 				}
 				record.child.once("close", () => resolve());
-				const timer = setTimeout(resolve, 5_000);
+				const timer = setTimeout(resolve, KILL_GRACE_MS);
 				timer.unref?.();
 			});
 			if (record.child.exitCode === null && record.child.signalCode === null) {
@@ -308,9 +357,10 @@ export class LocalSpawnProvider implements SpawnProvider {
 	}
 
 	/** Best-effort reaping for the `exit` event, which cannot await: anything
-	 * still running is SIGTERM'd and the ephemeral profiles are deleted. A
-	 * child that briefly writes after the delete fails its writes; its serve
-	 * never recreates the directory. */
+	 * still running is SIGTERM'd (the lifeline closes with this process, so
+	 * the child dies regardless) and the ephemeral profiles are deleted. A
+	 * child that briefly writes after the delete fails its writes and deletes
+	 * the directory again on its own way out. */
 	stopAll(): void {
 		for (const record of this.spawns) {
 			if (record.stopped) {

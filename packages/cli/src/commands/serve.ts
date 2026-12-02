@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import {
@@ -45,7 +45,11 @@ import {
 import { FileSeenStore, loadState, updateState } from "../lib/state.js";
 import { MessageStore } from "../lib/store/message-store.js";
 import { RoomStore } from "../lib/store/room-store.js";
-import { LocalSpawnProvider } from "../lib/spawn-provider.js";
+import {
+	LocalSpawnProvider,
+	SPAWN_EPHEMERAL_ENV,
+	SPAWN_LIFELINE_ENV,
+} from "../lib/spawn-provider.js";
 import { createTransport, makeLogger } from "../lib/transport.js";
 import { resolveCapabilityPeer } from "../lib/dispatch.js";
 
@@ -221,6 +225,13 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	const identity = loadIdentity(profileName);
 	const logger = makeLogger(options.verbose ?? false);
 	const releaseLock = acquireLock(profileName);
+	// A spawned sub-agent's two lifecycle flags (set by its spawner, see
+	// lib/spawn-provider.ts): the lifeline makes this serve exit when the
+	// spawner dies — by any death, `kill -9` included — and the ephemeral flag
+	// makes it delete its own profile (identity.json included) on the way out,
+	// so a throwaway agent never leaves a private key on disk.
+	const ephemeralSpawn = process.env[SPAWN_EPHEMERAL_ENV] === "1";
+	const lifelineSpawn = process.env[SPAWN_LIFELINE_ENV] === "1";
 
 	// Tailscale is opt-in and transport-only. `createTransport` below starts the
 	// SDK-managed SOCKS5 proxy for this run and hands its lifecycle to the
@@ -953,6 +964,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		const timer = setTimeout(() => {
 			persist();
 			releaseLock();
+			cleanupEphemeralProfile();
 			process.exit(EXIT.interrupted);
 		}, 10_000);
 		timer.unref();
@@ -978,7 +990,51 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		say(
 			`received ${stats.received} · replied ${stats.replied} · tasks ${stats.tasks} · denied ${stats.denied} · cursor ${state.cursor}`,
 		);
+		cleanupEphemeralProfile();
 		process.exit(EXIT.ok);
+	}
+
+	/** An ephemeral spawned agent deletes its own profile on the way out — its
+	 * identity.json (a private key) must not outlive the run that used it.
+	 * Its spawner deletes it too; both use `force`, so either going first is
+	 * a no-op for the other. */
+	function cleanupEphemeralProfile(): void {
+		if (ephemeralSpawn) {
+			rmSync(profileDir(profileName), { recursive: true, force: true });
+		}
+	}
+
+	// The LIFELINE: a spawned sub-agent's spawner holds this process's stdin
+	// write end open and never writes to it. When the spawner dies — cleanly,
+	// by signal, or `kill -9` — the OS closes the pipe, stdin hits EOF, and
+	// this serve runs the same teardown Ctrl-C would, instead of becoming an
+	// orphan that keeps its relays, its room connection and its key on disk.
+	// A parent-pid watchdog covers the window before this listener exists.
+	if (lifelineSpawn) {
+		const spawnerPid = process.ppid;
+		let lifelineFired = false;
+		const fireLifeline = (): void => {
+			if (lifelineFired || draining) {
+				return;
+			}
+			lifelineFired = true;
+			info("the spawner is gone — stopping…");
+			void shutdown();
+		};
+		const watchdog = setInterval(() => {
+			try {
+				process.kill(spawnerPid, 0);
+			} catch {
+				// The spawner's pid is gone (reparented to init). pids are reused,
+				// but far too slowly for a sub-agent that lives minutes.
+				fireLifeline();
+			}
+		}, 5_000);
+		watchdog.unref();
+		process.stdin.resume();
+		process.stdin.once("end", fireLifeline);
+		process.stdin.once("close", fireLifeline);
+		process.stdin.on("error", () => undefined);
 	}
 
 	process.on("SIGINT", () => void shutdown());
@@ -1024,5 +1080,6 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		roomClient?.close();
 		persist();
 		releaseLock();
+		cleanupEphemeralProfile();
 	}
 }

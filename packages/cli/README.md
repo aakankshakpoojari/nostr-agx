@@ -414,6 +414,16 @@ the pump that receives it.
   Without `--spawn-new`, a peerless `new` spawn fails rather than silently
   running on some other agent.
 
+A spawned agent never outlives its spawner. Its stdin is a pipe the spawner
+holds open and never writes: when the spawner dies — cleanly, by signal, or
+`kill -9` — the pipe closes and the sub-agent tears itself down, deleting its
+throwaway profile (its private key with it) on the way out. A spawn that fails
+part-way leaves nothing behind either. The spawner's Tailscale credentials
+(auth key / OAuth client secret) are NOT copied into the spawned profile's
+secret store; the sub-agent receives them through its process environment,
+which dies with the process, so no leftover profile can keep a live bearer
+secret on disk.
+
 Local room bindings (profile config `rooms`) map capabilities to rooms, so a
 long-running serve mirrors tasks without the `--room` flag. Local policy only —
 a binding never crosses the wire:

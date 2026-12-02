@@ -1,11 +1,17 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChildProcess } from "node:child_process";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { effectiveProfile, updateProfile } from "./config.js";
 import { sandbox } from "../test/helpers.js";
-import { inheritTailscaleProfile, LocalSpawnProvider, spawnProfileName } from "./spawn-provider.js";
+import {
+	inheritTailscaleProfile,
+	LocalSpawnProvider,
+	spawnProfileName,
+	SPAWN_EPHEMERAL_ENV,
+	SPAWN_LIFELINE_ENV,
+} from "./spawn-provider.js";
 import { loadTailscaleSecret, saveTailscaleSecret } from "./tailscale/credentials.js";
 
 // `loadIdentityFile` is stubbed so the provider can be driven by a FAKE cli
@@ -28,9 +34,11 @@ vi.mock("./identity.js", async (importOriginal) => {
 });
 
 let box: ReturnType<typeof sandbox>;
+
 beforeEach(() => {
 	box = sandbox();
 });
+
 afterEach(() => box.restore());
 
 const FAKE_CLI = `
@@ -49,11 +57,17 @@ if (args.includes("identity") && args.includes("new")) {
 	process.exit(0);
 }
 if (args.includes("serve")) {
+	process.stdout.write(
+		"LIFELINE=" + (process.env.AGX_SPAWN_LIFELINE ?? "unset") +
+		" EPHEMERAL=" + (process.env.AGX_SPAWN_EPHEMERAL ?? "unset") + "\\n",
+	);
 	if (process.env.FAKE_EXIT_FAST === "1") {
-		process.stdout.write("booting\\n");
 		process.exit(0);
 	}
 	process.stdout.write("watching for messages — Ctrl-C to stop\\n");
+	// Lifeline-shaped: a spawned serve exits when stdin closes.
+	process.stdin.resume();
+	process.stdin.on("end", () => process.exit(0));
 	setInterval(() => {}, 1_000);
 } else {
 	process.exit(0);
@@ -75,6 +89,22 @@ function spawnedDirs(): string[] {
 	return readdirSync(profiles).filter((name) => name.startsWith("spawn-"));
 }
 
+/** A child killed by a signal reports `signalCode`, not `exitCode`. */
+function dead(child: ChildProcess): boolean {
+	return (child.exitCode !== null && child.exitCode !== undefined) || child.signalCode !== null;
+}
+
+/** Poll until `condition`, for the child's asynchronous death. */
+async function until(condition: () => boolean, timeoutMs = 5_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!condition()) {
+		if (Date.now() > deadline) {
+			throw new Error("condition not met in time");
+		}
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+}
+
 function makeProvider(cliPath: string, options: Partial<ConstructorParameters<typeof LocalSpawnProvider>[0]> = {}): LocalSpawnProvider {
 	return new LocalSpawnProvider({
 		cliPath,
@@ -90,22 +120,6 @@ function records(provider: LocalSpawnProvider): { child: ChildProcess; profile: 
 	return (provider as unknown as {
 		spawns: { child: ChildProcess; profile: string; lifetime: string }[];
 	}).spawns;
-}
-
-/** A child killed by a signal reports `signalCode`, not `exitCode`. */
-function dead(child: ChildProcess): boolean {
-	return (child.exitCode !== null && child.exitCode !== undefined) || child.signalCode !== null;
-}
-
-/** Poll until `condition`, for the child's asynchronous death. */
-async function until(condition: () => boolean, timeoutMs = 5_000): Promise<void> {
-	const deadline = Date.now() + timeoutMs;
-	while (!condition()) {
-		if (Date.now() > deadline) {
-			throw new Error("condition not met in time");
-		}
-		await new Promise((resolve) => setTimeout(resolve, 25));
-	}
 }
 
 describe("inheritTailscaleProfile", () => {
@@ -175,21 +189,55 @@ describe("LocalSpawnProvider cleanup", () => {
 		rmSync(cli, { force: true });
 	}, 20_000);
 
+	it("runs every child on the lifeline: ephemeral task agents flagged, secret env, exit on stdin EOF", async () => {
+		const cli = fakeCli();
+		const logs: string[] = [];
+		const spy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+			logs.push(args.map(String).join(" "));
+		});
+		const provider = makeProvider(cli);
+		const agent = await provider.start({ capability: "invoice.review" });
+		try {
+			expect(logs.join("\n")).toContain("LIFELINE=1 EPHEMERAL=1");
+			const child = records(provider)[0]!.child;
+
+			// Simulate the spawner's death: the OS closes the pipe, the child's
+			// stdin hits EOF, and the sub-agent tears itself down.
+			child.stdin?.destroy();
+			await until(() => dead(child));
+			expect(child.signalCode ?? child.exitCode).toBe(0);
+		} finally {
+			spy.mockRestore();
+			await agent.stop().catch(() => undefined);
+			expect(spawnedDirs()).toHaveLength(0);
+			rmSync(cli, { force: true });
+		}
+	}, 20_000);
+
 	it("a long-lifetime agent keeps its profile but its process is still reaped by stopAll", async () => {
 		const cli = fakeCli();
+		const logs: string[] = [];
+		const spy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+			logs.push(args.map(String).join(" "));
+		});
 		const provider = makeProvider(cli);
 		const agent = await provider.start({ capability: "long.work", lifetime: "long" });
-		const record = records(provider)[0]!;
-		expect(record.lifetime).toBe("long");
+		try {
+			expect(logs.join("\n")).toContain("EPHEMERAL=unset");
+			const record = records(provider)[0]!;
+			expect(record.lifetime).toBe("long");
 
-		provider.stopAll();
-		await until(() => dead(record.child));
-		// The "long" agent's profile deliberately survives the reaping.
-		expect(spawnedDirs()).toHaveLength(1);
-		await agent.stop();
-		expect(spawnedDirs()).toHaveLength(1);
-		rmSync(join(box.home, "profiles"), { recursive: true, force: true });
-		rmSync(cli, { force: true });
+			provider.stopAll();
+			await until(() => dead(record.child));
+			// The "long" agent's profile deliberately survives the reaping.
+			expect(spawnedDirs()).toHaveLength(1);
+			await agent.stop();
+			expect(spawnedDirs()).toHaveLength(1);
+		} finally {
+			spy.mockRestore();
+			rmSync(join(box.home, "profiles"), { recursive: true, force: true });
+			rmSync(cli, { force: true });
+		}
 	}, 20_000);
 
 	it("stopAllAsync deletes every task-lifetime profile after the children exit", async () => {
@@ -220,7 +268,7 @@ describe("LocalSpawnProvider cleanup", () => {
 		}
 		expect(spawnedDirs()).toHaveLength(0);
 		rmSync(cli, { force: true });
-	}, 20_000);
+	});
 
 	it("deletes the spawned profile when a setup step fails", async () => {
 		const cli = fakeCli();
@@ -234,5 +282,5 @@ describe("LocalSpawnProvider cleanup", () => {
 		}
 		expect(spawnedDirs()).toHaveLength(0);
 		rmSync(cli, { force: true });
-	}, 20_000);
+	});
 });
