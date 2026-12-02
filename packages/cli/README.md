@@ -266,6 +266,51 @@ carries the node's identity, so it never crosses a real network unencrypted.
 default), the node joins Tailscale's own control plane exactly as before.
 Reset with `--control-url ""`. See
 [integrations/tailscale/docs/tailscale.md](../../integrations/tailscale/docs/tailscale.md).
+### Joining an Ellaworx-managed tailnet
+
+If your org runs an Ellaworx tailnet, its OAuth broker (Ellaworx epic EL-461)
+mints the auth key for you: `POST https://<ellaworx>/api/tailnet/oauth/token`
+answers `{ "authKey": "tskey-…" }`, which the OAuth route above already
+understands — no extra configuration:
+
+```bash
+printf '%s' "$SECRET" | agx tailscale enable \
+  --oauth-url https://<ellaworx>/api/tailnet/oauth/token \
+  --oauth-client-id etc_… \
+  --oauth-client-secret-stdin
+agx tailscale up      # verify: joins an ephemeral node, then stops it
+agx tailscale status  # readiness without printing any secret
+```
+
+To supply the broker credentials per run instead of keeping the client secret
+on disk, use the environment (the profile's auth mode must be OAuth, which the
+`enable` above sets once and for all):
+
+```bash
+AGX_TAILSCALE=1 \
+AGX_TAILSCALE_OAUTH_URL=https://<ellaworx>/api/tailnet/oauth/token \
+AGX_TAILSCALE_OAUTH_CLIENT_ID=etc_… \
+AGX_TAILSCALE_OAUTH_CLIENT_SECRET="$SECRET" \
+agx serve
+```
+
+- **Tags are the broker's job.** Ellaworx assigns the ACL tags when it mints
+  the key, so `--tag` and `AGX_TAILSCALE_TAGS` are not sent to the broker and
+  are ignored. Make sure the tag it assigns is allowed to reach your relay in
+  the tailnet policy (see the ACL notes in
+  [integrations/tailscale/docs/tailscale.md](../../integrations/tailscale/docs/tailscale.md)).
+- **A fresh key every run.** Each run mints a new single-use ephemeral key, so
+  every join is a new node. Revoking the client (or its secret) in Ellaworx
+  stops future joins; a node already running keeps working until its key
+  expires.
+- **`invalid_client`** means the broker rejected the credentials: re-check the
+  client id and the secret, and confirm the client has not been revoked in
+  Ellaworx. `printf '%s' "$SECRET"` keeps a stray trailing newline out of the
+  value. If the node joins but cannot reach the relay, the assigned tag is
+  likely missing an ACL grant to the relay.
+
+Once NOS-16 lands, `agx tailscale enable --ellaworx` will be the shortcut for
+the `--oauth-url`/`--oauth-client-id` pair above.
 
 Routing is all-or-nothing for the profile's transport: with Tailscale enabled,
 its relays and peer-advertised NIP-65 relays are dialed through tsnet. Public
