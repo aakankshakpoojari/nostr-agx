@@ -164,6 +164,111 @@ describe("agx tailscale enable", () => {
 	});
 });
 
+describe("agx tailscale control server (Headscale and friends)", () => {
+	const CONTROL = "https://headscale.internal";
+
+	beforeEach(() => {
+		delete process.env.AGX_TAILSCALE_CONTROL_URL;
+	});
+	afterEach(() => {
+		delete process.env.AGX_TAILSCALE_CONTROL_URL;
+	});
+
+	it("--control-url is stored, reaches the launcher, and shows in status", async () => {
+		fakeStarter();
+		const run = await withStdin(KEY, () =>
+			agx(
+				"tailscale",
+				"enable",
+				"--auth-key-stdin",
+				"--control-url",
+				CONTROL,
+				"--json",
+			),
+		);
+		expect(run.code, run.stderr).toBe(0);
+		expect(getProfile("default").tailscale.controlUrl).toBe(CONTROL);
+		expect(calls).toHaveLength(1);
+		expect(calls[0].options.controlUrl).toBe(CONTROL);
+		expect(jsonDocuments(run.stdout).at(-1)).toMatchObject({
+			controlUrl: CONTROL,
+		});
+	});
+
+	it("the default is unchanged when the URL is not set", async () => {
+		fakeStarter();
+		const run = await withStdin(KEY, () =>
+			agx("tailscale", "enable", "--auth-key-stdin", "--json"),
+		);
+		expect(run.code, run.stderr).toBe(0);
+		expect(getProfile("default").tailscale.controlUrl).toBeNull();
+		expect(calls[0].options.controlUrl).toBeUndefined();
+		expect(jsonDocuments(run.stdout).at(-1)).toMatchObject({ controlUrl: null });
+	});
+
+	it("http on a loopback host is accepted, https anywhere is, nothing else is", async () => {
+		fakeStarter();
+		await withStdin(KEY, () =>
+			agx("tailscale", "enable", "--auth-key-stdin", "--control-url", "http://127.0.0.1:8080", "--no-up"),
+		);
+		expect(getProfile("default").tailscale.controlUrl).toBe("http://127.0.0.1:8080");
+
+		const plainHttp = await withStdin(KEY, () =>
+			agx("tailscale", "enable", "--auth-key-stdin", "--control-url", "http://headscale.internal", "--no-up"),
+		);
+		expect(plainHttp.code).toBe(3);
+		expect(plainHttp.stderr).toMatch(/must be https, or http on a loopback host/);
+		// The refused value was not stored.
+		expect(getProfile("default").tailscale.controlUrl).toBe("http://127.0.0.1:8080");
+
+		const malformed = await withStdin(KEY, () =>
+			agx("tailscale", "enable", "--auth-key-stdin", "--control-url", "headscale.internal", "--no-up"),
+		);
+		expect(malformed.code).toBe(3);
+		expect(malformed.stderr).toMatch(/not a valid URL/);
+	});
+
+	it("an empty --control-url clears the stored value", async () => {
+		fakeStarter();
+		await withStdin(KEY, () =>
+			agx("tailscale", "enable", "--auth-key-stdin", "--control-url", CONTROL, "--no-up"),
+		);
+		const run = await withStdin(KEY, () =>
+			agx("tailscale", "enable", "--auth-key-stdin", "--control-url", "", "--json"),
+		);
+		expect(run.code, run.stderr).toBe(0);
+		expect(getProfile("default").tailscale.controlUrl).toBeNull();
+	});
+
+	it("AGX_TAILSCALE_CONTROL_URL wins over the profile and reaches the launcher", async () => {
+		fakeStarter();
+		await withStdin(KEY, () =>
+			agx("tailscale", "enable", "--auth-key-stdin", "--control-url", CONTROL, "--no-up"),
+		);
+		process.env.AGX_TAILSCALE_CONTROL_URL = "https://headscale.env";
+		const run = await agx("tailscale", "up", "--json");
+		expect(run.code, run.stderr).toBe(0);
+		expect(calls).toHaveLength(1);
+		expect(calls[0].options.controlUrl).toBe("https://headscale.env");
+		expect(jsonDocuments(run.stdout).at(-1)).toMatchObject({
+			controlUrl: "https://headscale.env",
+		});
+	});
+
+	it("an invalid env var is a config error when the node starts", async () => {
+		fakeStarter();
+		process.env.AGX_TAILSCALE_CONTROL_URL = "http://headscale.internal";
+		const run = await withStdin(KEY, () =>
+			agx("tailscale", "enable", "--auth-key-stdin"),
+		);
+		expect(run.code).toBe(3);
+		expect(run.stderr).toMatch(/AGX_TAILSCALE_CONTROL_URL/);
+		// The config error comes from resolving the profile before any node
+		// starts; the stored opt-in stays, as for any failed verification.
+		expect(calls).toHaveLength(0);
+	});
+});
+
 describe("agx tailscale status", () => {
 	it("reports readiness without printing the stored key", async () => {
 		fakeStarter();

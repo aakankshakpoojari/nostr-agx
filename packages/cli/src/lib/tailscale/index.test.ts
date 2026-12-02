@@ -1,12 +1,14 @@
 import { existsSync, mkdirSync, statSync } from "node:fs";
 import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { effectiveProfile } from "../config.js";
+import { effectiveProfile, updateProfile } from "../config.js";
 import { sandbox } from "../../test/helpers.js";
 import {
+	controlUrlFor,
 	setTailscaleStarterForTests,
 	startTailscaleForProfile,
 	tailscaleRelayProxyForProfile,
+	validateControlUrl,
 } from "./index.js";
 
 const KEY = "tskey-auth-k1234567890CNTRL-abcdefghijklmnop";
@@ -119,5 +121,89 @@ describe("startTailscaleForProfile state directory", () => {
 		).rejects.toThrow(/launcher failed/);
 		expect(failedDir).toBeTruthy();
 		expect(existsSync(failedDir!)).toBe(false);
+	});
+});
+
+describe("controlUrlFor (a non-Tailscale control server)", () => {
+	afterEach(() => {
+		delete process.env.AGX_TAILSCALE_CONTROL_URL;
+	});
+
+	it("null when nothing is set: Tailscale's own control plane", () => {
+		expect(controlUrlFor("default", effectiveProfile("default"))).toBeNull();
+	});
+
+	it("the profile's value when set", () => {
+		updateProfile("default", {
+			tailscale: {
+				...effectiveProfile("default").tailscale,
+				controlUrl: "https://headscale.internal",
+			},
+		});
+		expect(controlUrlFor("default", effectiveProfile("default"))).toBe(
+			"https://headscale.internal",
+		);
+	});
+
+	it("AGX_TAILSCALE_CONTROL_URL wins over the profile", () => {
+		updateProfile("default", {
+			tailscale: {
+				...effectiveProfile("default").tailscale,
+				controlUrl: "https://stored.example",
+			},
+		});
+		process.env.AGX_TAILSCALE_CONTROL_URL = "https://env.example ";
+		expect(controlUrlFor("default", effectiveProfile("default"))).toBe(
+			"https://env.example",
+		);
+	});
+
+	it("accepts https anywhere and http on loopback only", () => {
+		for (const good of [
+			"https://headscale.internal:443",
+			"http://localhost:8080",
+			"http://127.0.0.1:8080",
+			"http://[::1]:8080",
+			"http://headscale.localhost",
+		]) {
+			expect(validateControlUrl(good, "test")).toBe(good);
+		}
+		for (const bad of [
+			"http://headscale.internal",
+			"http://192.168.1.10",
+			"ftp://headscale.internal",
+			"headscale.internal",
+			"not a url",
+		]) {
+			expect(() => validateControlUrl(bad, "test")).toThrow(
+				/https, or http on a loopback host|not a valid URL/,
+			);
+		}
+	});
+
+	it("null for an empty or whitespace value, so '' clears a stored URL", () => {
+		expect(validateControlUrl("", "test")).toBeNull();
+		expect(validateControlUrl("   ", "test")).toBeNull();
+		expect(validateControlUrl(null, "test")).toBeNull();
+		expect(validateControlUrl(undefined, "test")).toBeNull();
+	});
+
+	it("an invalid env var is a config error naming AGX_TAILSCALE_CONTROL_URL", () => {
+		process.env.AGX_TAILSCALE_CONTROL_URL = "http://headscale.internal";
+		expect(() => controlUrlFor("default", effectiveProfile("default"))).toThrow(
+			/AGX_TAILSCALE_CONTROL_URL/,
+		);
+	});
+
+	it("an invalid stored value is a config error naming the profile", () => {
+		updateProfile("default", {
+			tailscale: {
+				...effectiveProfile("default").tailscale,
+				controlUrl: "http://headscale.internal",
+			},
+		});
+		expect(() => controlUrlFor("default", effectiveProfile("default"))).toThrow(
+			/profile "default"/,
+		);
 	});
 });

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `agx tailscale enable --control-url <url>` and `AGX_TAILSCALE_CONTROL_URL`: join a tailnet run by a non-Tailscale control server (Headscale or a custom one). The URL is stored in the profile, passed to the bundled tsnet launcher as its control server, and shown by `agx tailscale status` and the JSON output of `enable`/`up`. It must be `https:`, or `http:` on a loopback host for a control server on this machine; unset (the default), behaviour is unchanged and the node joins Tailscale's own control plane.
+
 ## 0.7.1
 
 Released with `@nostr-agx/core`, `@nostr-agx/nostr` and `@nostr-agx/tailscale` 0.7.1. Only `@nostr-agx/tailscale` changes; the others are released at the same version, as always.
