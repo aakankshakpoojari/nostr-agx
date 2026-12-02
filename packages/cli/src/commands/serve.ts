@@ -600,8 +600,9 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			logger,
 		}),
 	);
+	let spawnProvider: LocalSpawnProvider | null = null;
 	if (options.spawnNew) {
-		const provider = new LocalSpawnProvider({
+		spawnProvider = new LocalSpawnProvider({
 			cliPath: resolveCliEntry(),
 			parentProfile: profileName,
 			parentNpub: identity.npub,
@@ -635,9 +636,11 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 					}
 				: undefined,
 		});
-		activityHub.setSpawnProvider(provider);
-		// A serve that dies with a spawned agent still running reaps it here.
-		process.once("exit", () => provider.stopAll());
+		activityHub.setSpawnProvider(spawnProvider);
+		// A serve that dies reaps every spawned agent: shutdown() awaits the
+		// graceful reaper (children killed, their profiles deleted); this
+		// `exit` hook is the last resort for a death that skips shutdown.
+		process.once("exit", () => spawnProvider?.stopAll());
 	}
 
 	// A handler module turns this from a demo into an actual runtime binding: the
@@ -959,6 +962,10 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		// handlers keep their right to publish — but only if the process is
 		// still alive when they finish. The 10s timer above bounds the wait.
 		await client.tasksSettled().catch(() => undefined);
+		// Reap the spawned sub-agents: each is killed and its throwaway
+		// profile — private key included — is deleted, so nothing is left on
+		// disk after even a hard operator stop. Bounded by the kill grace.
+		await spawnProvider?.stopAllAsync().catch(() => undefined);
 		// `liveDispatch: false` means client.stop() does NOT own the transport:
 		// without this, the Tailscale launcher (unref'd, but holding stdio
 		// pipes) keeps the process alive, and its per-run state directory —
@@ -1007,6 +1014,9 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		await client.stop().catch(() => undefined);
 		// Same drain as Ctrl-C: publish what in-flight handlers produced.
 		await client.tasksSettled().catch(() => undefined);
+		// Same reaping as shutdown(): the one-shot serve's spawned agents die
+		// with it and their profiles are deleted.
+		await spawnProvider?.stopAllAsync().catch(() => undefined);
 		// Same reason as shutdown(): with `liveDispatch: false` only an explicit
 		// stop releases the transport, and the unref'd Tailscale launcher's
 		// stdio pipes keep this one-shot process alive until it happens.

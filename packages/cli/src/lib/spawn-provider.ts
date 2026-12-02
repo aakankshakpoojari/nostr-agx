@@ -77,6 +77,19 @@ export function spawnProfileName(capability: string, salt: string): string {
 	return `spawn-${slug}-${salt}`;
 }
 
+/** What one spawned agent is, for the reaper. */
+interface SpawnRecord {
+	child: ChildProcess;
+	profile: string;
+	lifetime: "task" | "long";
+	stopped: boolean;
+}
+
+/** Process-lifetime counter folded into the spawn profile's salt: two agents
+ * minted for the same capability within the same millisecond must still get
+ * distinct profiles (a shared directory would be two serves on one identity). */
+let spawnSaltCounter = 0;
+
 /** SIGTERM the child, wait for it to exit, SIGKILL if it ignores the grace. */
 async function killAndWait(child: ChildProcess, graceMs = 5_000): Promise<void> {
 	if (child.exitCode !== null || child.signalCode !== null) {
@@ -104,12 +117,16 @@ function removeSpawnedProfile(name: string): void {
 }
 
 export class LocalSpawnProvider implements SpawnProvider {
-	private readonly children: ChildProcess[] = [];
+	private readonly spawns: SpawnRecord[] = [];
 
 	constructor(private readonly options: LocalSpawnProviderOptions) {}
 
 	async start(spec: { capability: string; lifetime?: "task" | "long" }): Promise<SpawnedAgent> {
-		const name = spawnProfileName(spec.capability, Date.now().toString(36));
+		const lifetime = spec.lifetime ?? "task";
+		const name = spawnProfileName(
+			spec.capability,
+			`${Date.now().toString(36)}-${(++spawnSaltCounter).toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+		);
 		const cli = this.options.cliPath;
 		const agx = (args: string[]): void => {
 			const result = spawnSync(process.execPath, [cli, "--profile", name, ...args], {
@@ -168,8 +185,9 @@ export class LocalSpawnProvider implements SpawnProvider {
 						: ["--capability", spec.capability]),
 				],
 				{ stdio: ["ignore", "pipe", "pipe"] },
-			);
-			this.children.push(child);
+		);
+			const record: SpawnRecord = { child, profile: name, lifetime, stopped: false };
+			this.spawns.push(record);
 			// The spawned agent's output is echoed through THIS process, prefixed —
 			// the operator (and a demo that streams this process's stdout) sees the
 			// sub-agent work in real time, not only at teardown.
@@ -211,28 +229,18 @@ export class LocalSpawnProvider implements SpawnProvider {
 				await new Promise((resolve) => setTimeout(resolve, 200));
 			}
 
-			const lifetime = spec.lifetime ?? "task";
 			const spawnedChild = child;
-			let stopped = false;
 			return {
 				npub: identity.npub,
 				stop: async (): Promise<void> => {
-					if (stopped) {
+					if (record.stopped) {
 						return;
 					}
-					stopped = true;
-					spawnedChild.kill("SIGTERM");
-					await new Promise<void>((resolve) => {
-						if (spawnedChild.exitCode !== null) {
-							resolve();
-							return;
-						}
-						spawnedChild.once("close", () => resolve());
-						setTimeout(() => resolve(), 5_000);
-					});
+					record.stopped = true;
+					await killAndWait(spawnedChild);
 					// An ephemeral ("task") agent leaves nothing behind: its key and
 					// journal are removed with the process. A "long" agent stays.
-					if (lifetime === "task") {
+					if (record.lifetime === "task") {
 						removeSpawnedProfile(name);
 					}
 				},
@@ -250,11 +258,52 @@ export class LocalSpawnProvider implements SpawnProvider {
 		}
 	}
 
-	/** Best-effort reaping for serve shutdown: anything still running dies. */
+	/** Graceful reaping for serve shutdown: anything still running dies and
+	 * every `task`-lifetime agent's profile is deleted. Awaited by serve's
+	 * shutdown (bounded by the kill grace, so Ctrl-C always returns). */
+	async stopAllAsync(): Promise<void> {
+		const pending = this.spawns.filter((record) => !record.stopped);
+		for (const record of pending) {
+			record.stopped = true;
+			if (record.child.exitCode === null && record.child.signalCode === null) {
+				record.child.kill("SIGTERM");
+			}
+		}
+		// All children die in parallel; the whole reap is bounded by one grace.
+		await Promise.all(pending.map(async (record) => {
+			await new Promise<void>((resolve) => {
+				if (record.child.exitCode !== null || record.child.signalCode !== null) {
+					resolve();
+					return;
+				}
+				record.child.once("close", () => resolve());
+				const timer = setTimeout(resolve, 5_000);
+				timer.unref?.();
+			});
+			if (record.child.exitCode === null && record.child.signalCode === null) {
+				record.child.kill("SIGKILL");
+			}
+			if (record.lifetime === "task") {
+				removeSpawnedProfile(record.profile);
+			}
+		}));
+	}
+
+	/** Best-effort reaping for the `exit` event, which cannot await: anything
+	 * still running is SIGTERM'd and the ephemeral profiles are deleted. A
+	 * child that briefly writes after the delete fails its writes; its serve
+	 * never recreates the directory. */
 	stopAll(): void {
-		for (const child of this.children.splice(0)) {
-			if (child.exitCode === null) {
-				child.kill("SIGTERM");
+		for (const record of this.spawns) {
+			if (record.stopped) {
+				continue;
+			}
+			record.stopped = true;
+			if (record.child.exitCode === null && record.child.signalCode === null) {
+				record.child.kill("SIGTERM");
+			}
+			if (record.lifetime === "task") {
+				removeSpawnedProfile(record.profile);
 			}
 		}
 	}

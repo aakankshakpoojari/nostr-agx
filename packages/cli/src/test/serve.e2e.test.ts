@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -156,4 +156,86 @@ describe.skipIf(!existsSync(AGX))("serve Ctrl-C drain", () => {
 		expect(out.indexOf("stopping")).toBeGreaterThanOrEqual(0);
 		expect(out.indexOf('"slow":true')).toBeGreaterThan(out.indexOf("stopping"));
 	}, 30_000);
+});
+
+describe.skipIf(!existsSync(AGX))("serve spawn lifecycle", () => {
+	beforeAll(async () => {
+		home = mkdtempSync(join(tmpdir(), "agx-e2e-spawn-"));
+		relay = await startRelay({ port: 0 });
+	});
+
+	afterAll(async () => {
+		await relay?.close();
+		rmSync(home, { recursive: true, force: true });
+	});
+
+	/** A handler module whose `spawn.work` capability spawns a sub-agent. */
+	function spawnHandler(): string {
+		const handler = join(home, "spawn-handler.mjs");
+		writeFileSync(
+			handler,
+			[
+				"export default {",
+				"  'spawn.work': async (payload, task, ctx) => {",
+				"    const result = await ctx.spawn('invoice.review', payload, { mode: 'new' });",
+				"    return { handled: true, result };",
+				"  },",
+				"};",
+			].join("\n"),
+		);
+		return handler;
+	}
+
+	async function newAgentProfile(name: string): Promise<string> {
+		await agx("--profile", name, "identity", "new");
+		await agx("--profile", name, "config", "set", "relays", `ws://127.0.0.1:${relay.port}`);
+		const show = await agx("--profile", name, "identity", "show");
+		return /npub1[0-9a-z]+/.exec(show.stdout)?.[0] ?? "";
+	}
+
+	it("a task with ctx.spawn tears its sub-agent down: no process, no profile, no key", async () => {
+		const responder = await newAgentProfile("spawner");
+		await newAgentProfile("asker");
+
+		const serve = start(
+			"--profile",
+			"spawner",
+			"serve",
+			"--allow-all",
+			"--handler",
+			spawnHandler(),
+			"--spawn-new",
+			"--poll-interval",
+			"300",
+		);
+		await until(() => serve.output().includes("watching for messages"), 15_000);
+
+		const request = start(
+			"--profile",
+			"asker",
+			"request",
+			responder,
+			"spawn.work",
+			"--payload",
+			'{"n":1}',
+			"--timeout",
+			"60000",
+		);
+		await until(() => serve.output().includes("spawn:"), 20_000);
+		await until(() => serve.output().includes("released"), 45_000);
+		const requestRun = await request.done;
+
+		// The task succeeded, which means the sub-agent served it.
+		expect(requestRun.code, requestRun.stderr).toBe(0);
+		expect(requestRun.stdout).toContain('"handled": true');
+
+		// The teardown: the spawned profile is GONE — identity.json (the
+		// sub-agent's private key) with it.
+		const profiles = readdirSync(join(home, "profiles"));
+		expect(profiles.filter((name) => name.startsWith("spawn-"))).toEqual([]);
+
+		serve.child.kill("SIGINT");
+		const serveRun = await serve.done;
+		expect(serveRun.code, serveRun.stderr).toBe(0);
+	}, 90_000);
 });

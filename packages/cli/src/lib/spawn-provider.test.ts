@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ChildProcess } from "node:child_process";
 import { effectiveProfile, updateProfile } from "./config.js";
 import { sandbox } from "../test/helpers.js";
 import { inheritTailscaleProfile, LocalSpawnProvider, spawnProfileName } from "./spawn-provider.js";
@@ -84,6 +85,29 @@ function makeProvider(cliPath: string, options: Partial<ConstructorParameters<ty
 	});
 }
 
+/** The provider's spawn records, for asserting on the child processes. */
+function records(provider: LocalSpawnProvider): { child: ChildProcess; profile: string; lifetime: string }[] {
+	return (provider as unknown as {
+		spawns: { child: ChildProcess; profile: string; lifetime: string }[];
+	}).spawns;
+}
+
+/** A child killed by a signal reports `signalCode`, not `exitCode`. */
+function dead(child: ChildProcess): boolean {
+	return (child.exitCode !== null && child.exitCode !== undefined) || child.signalCode !== null;
+}
+
+/** Poll until `condition`, for the child's asynchronous death. */
+async function until(condition: () => boolean, timeoutMs = 5_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!condition()) {
+		if (Date.now() > deadline) {
+			throw new Error("condition not met in time");
+		}
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+}
+
 describe("inheritTailscaleProfile", () => {
 	it("copies the tailnet config and a COPY of the stored credentials", () => {
 		const base = effectiveProfile("default");
@@ -115,6 +139,53 @@ describe("spawnProfileName", () => {
 });
 
 describe("LocalSpawnProvider cleanup", () => {
+	it("deletes the spawned profile when the agent is stopped (task lifetime)", async () => {
+		const cli = fakeCli();
+		const provider = makeProvider(cli);
+		const agent = await provider.start({ capability: "invoice.review" });
+		expect(agent.npub).toBe("npub1spawnedagent");
+		expect(spawnedDirs()).toHaveLength(1);
+
+		await agent.stop();
+		await until(() => dead(records(provider)[0]!.child));
+		await until(() => spawnedDirs().length === 0);
+
+		expect(spawnedDirs()).toHaveLength(0);
+		rmSync(cli, { force: true });
+	}, 20_000);
+
+	it("a long-lifetime agent keeps its profile but its process is still reaped by stopAll", async () => {
+		const cli = fakeCli();
+		const provider = makeProvider(cli);
+		const agent = await provider.start({ capability: "long.work", lifetime: "long" });
+		const record = records(provider)[0]!;
+		expect(record.lifetime).toBe("long");
+
+		provider.stopAll();
+		await until(() => dead(record.child));
+		// The "long" agent's profile deliberately survives the reaping.
+		expect(spawnedDirs()).toHaveLength(1);
+		await agent.stop();
+		expect(spawnedDirs()).toHaveLength(1);
+		rmSync(join(box.home, "profiles"), { recursive: true, force: true });
+		rmSync(cli, { force: true });
+	}, 20_000);
+
+	it("stopAllAsync deletes every task-lifetime profile after the children exit", async () => {
+		const cli = fakeCli();
+		const provider = makeProvider(cli);
+		await provider.start({ capability: "invoice.review" });
+		await provider.start({ capability: "report.build" });
+		expect(spawnedDirs()).toHaveLength(2);
+
+		await provider.stopAllAsync();
+		expect(spawnedDirs()).toHaveLength(0);
+		for (const record of records(provider)) {
+			expect(dead(record.child)).toBe(true);
+		}
+		rmSync(cli, { force: true });
+	}, 20_000);
+
 	it("deletes the spawned profile and kills the child when the readiness check fails", async () => {
 		const cli = fakeCli();
 		const provider = makeProvider(cli, { readyMarker: "never-appears" });
