@@ -211,6 +211,39 @@ describe("BuzzClient subscribe", () => {
 		expect(socket.sent.some((f: unknown[]) => f[0] === "CLOSE" && f[1] === sub.id)).toBe(true);
 	});
 
+	it("drops events that fail signature verification instead of delivering them", async () => {
+		const { client, socket } = await connectedClient();
+		const events: Event[] = [];
+		const warnings: unknown[] = [];
+		const clientWithLogger = new BuzzClient({
+			url: "ws://buzz.test",
+			signer,
+			logger: { warn: (message: string, meta?: unknown) => warnings.push({ message, meta }) },
+		});
+		const done = clientWithLogger.connect();
+		sockets[sockets.length - 1]!.openAnd(["AUTH", "c"]);
+		await done;
+		const ws = sockets[sockets.length - 1]!;
+		const sub = clientWithLogger.subscribe({ kinds: [9], "#h": ["r"] }, { onevent: (e) => { events.push(e); } });
+
+		// A well-signed event reaches the handler…
+		const signed = finalizeEvent({ kind: 9, created_at: 5, tags: [["h", "r"]], content: "hi" }, SECRET);
+		ws.receive(["EVENT", sub.id, signed]);
+		// …and a FORGED one does not: the content was mutated after signing, so
+		// neither its id nor its signature matches what the frame claims.
+		const forged = finalizeEvent({ kind: 9, created_at: 6, tags: [["h", "r"]], content: "hi" }, SECRET);
+		const tampered = { ...forged, content: "forge any author you like", id: forged.id, sig: forged.sig };
+		ws.receive(["EVENT", sub.id, tampered]);
+		// Not an event at all — also dropped, not crashed on.
+		ws.receive(["EVENT", sub.id, { garbage: true }]);
+
+		await Promise.resolve();
+		expect(events.map((e) => e.id)).toEqual([signed.id]);
+		expect(warnings.some((w) => typeof w === "object" && w !== null && "message" in w && String((w as { message: unknown }).message).includes("failed signature verification"))).toBe(true);
+		clientWithLogger.close();
+		client.close();
+	});
+
 	it("re-issues a REQ closed with auth-required after the challenge is answered", async () => {
 		const client = new BuzzClient({ url: "ws://buzz.test", signer });
 		const done = client.connect();

@@ -134,6 +134,41 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
 	});
 }
 
+/** Verified-event ids, remembered so a relay that re-delivers the same event
+ * (EOSE history, then live, then after a reconnect) is checked once. Same
+ * pattern as the relay pool's cache, bounded for a long-lived serve. */
+const verifiedIds = new Set<string>();
+const MAX_VERIFIED_IDS = 10_000;
+
+/**
+ * Full NIP-01 validation of an event claimed by a relay: well-formedness
+ * (a malformed frame must be dropped, not crash the client), the id hash, and
+ * the Schnorr signature. A relay — or anyone on a plain ws:// link behind it —
+ * can deliver an event that claims any author; an unverified event must never
+ * reach a consumer.
+ */
+function verifiedEvent(event: Event): boolean {
+	try {
+		if (verifiedIds.has(event.id)) {
+			return true;
+		}
+		if (!verifyEvent(event)) {
+			return false;
+		}
+		verifiedIds.add(event.id);
+		if (verifiedIds.size > MAX_VERIFIED_IDS) {
+			const oldest = verifiedIds.values().next().value;
+			if (oldest !== undefined) {
+				verifiedIds.delete(oldest);
+			}
+		}
+		return true;
+	} catch {
+		// Not an event at all (missing fields, wrong types): as good as forged.
+		return false;
+	}
+}
+
 interface ActiveSubscription {
 	filter: Filter;
 	handlers: SubscribeHandlers;
@@ -303,8 +338,23 @@ export class BuzzClient {
 			if (type === "EVENT") {
 				// ["EVENT", <subId>, <event>]
 				const sub = this.subscriptions.get(typeof frame[1] === "string" ? frame[1] : "");
-				if (sub && frame[2] && typeof frame[2] === "object") {
-					void sub.handlers.onevent(frame[2] as Event);
+				const candidate = frame[2];
+				if (sub && candidate && typeof candidate === "object") {
+					const event = candidate as Event;
+					// The relay (or anyone on a plain ws:// link between it and us)
+					// can put any event on a subscription — including one that
+					// claims a forged author. Nothing from here reaches a handler
+					// without its signature and id checking out, whatever rule the
+					// consumer applies to WHO it reacts to.
+					if (!verifiedEvent(event)) {
+						this.logger?.warn?.("buzz: dropped an event that failed signature verification", {
+							relay: this.url,
+							id: typeof (event as { id?: unknown }).id === "string" ? (event as { id: string }).id : undefined,
+							kind: typeof (event as { kind?: unknown }).kind === "number" ? (event as { kind: number }).kind : undefined,
+						});
+						return;
+					}
+					void sub.handlers.onevent(event);
 				}
 				return;
 			}
