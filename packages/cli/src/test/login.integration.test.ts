@@ -178,7 +178,7 @@ describe("agx login", () => {
 		expect(codeCall?.headers["content-type"]).toBe("application/json");
 		expect(codeCall?.body).toMatchObject({
 			client_id: "agx",
-			scope: "listings:read listings:write domains:read domains:write",
+			scope: CONTRACT.deviceCode.request.scope,
 		});
 		for (const call of mock.calls("/api/auth/device/token")) {
 			expect(call.body).toEqual({

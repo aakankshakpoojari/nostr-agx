@@ -170,8 +170,20 @@ agx serve
 - **Credentials stay out of argv.** The client secret is piped on stdin (CLI)
   or read from the environment, never passed as a command-line argument.
 
-Once NOS-16 lands, `agx tailscale enable --ellaworx` will be the CLI shortcut
-for the `--oauth-url`/`--oauth-client-id` pair above.
+With the login key's `tailnets:mint` scope, the CLI also provisions the client
+itself: `agx tailscale enable --ellaworx` lists your organization's tailnet
+assignments, mints the OAuth client (`tailnetCredentials.create`, named
+`agx:<host>`), and stores the client id and secret for you — the
+`--oauth-url`/`--oauth-client-id` pair above, with nothing to copy by hand:
+
+```bash
+agx tailscale enable --ellaworx [--tailnet <name>]
+agx tailscale up
+```
+
+The scope comes with `agx login`; an older login without it (or a server that
+predates the mint endpoints) exits 4 with a re-login remedy, and an
+organization with no tailnet assigned exits 6.
 
 ## Routing scope
 

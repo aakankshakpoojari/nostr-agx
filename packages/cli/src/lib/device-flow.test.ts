@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { sandbox } from "../test/helpers.js";
 import { CONTRACT } from "../test/mock-index-server.js";
 import {
+	AGX_CORE_SCOPE_STRING,
 	AGX_SCOPE_STRING,
 	DEVICE_GRANT_TYPE,
 	type DeviceFlowDeps,
@@ -138,7 +139,7 @@ describe("requestDeviceCode", () => {
 		expect((call?.init.headers as Record<string, string>)["Content-Type"]).toBe("application/json");
 		expect(call?.body).toEqual({
 			client_id: "agx",
-			scope: "listings:read listings:write domains:read domains:write",
+			scope: AGX_SCOPE_STRING,
 			host_label: "alices-mbp",
 			org_hint: "acme-robotics",
 		});
@@ -159,6 +160,41 @@ describe("requestDeviceCode", () => {
 			h.deps,
 		);
 		expect(h.requests[0]?.body).toMatchObject({ new_org: true, new_org_name: "Acme", new_org_slug: "acme" });
+	});
+
+	it("retries without tailnets:mint when the server refuses the extended scope (400 invalid_scope)", async () => {
+		// LOGIN-CONTRACT.md §1.2: a server that predates §1.11 answers
+		// invalid_scope for the request with tailnets:mint; agx retries once
+		// with the four core scopes, so the login still succeeds.
+		const h = harness([
+			{ status: 400, body: { error: "invalid_scope" } },
+			{
+				status: 200,
+				body: { ...CONTRACT.deviceCode.response, scope: AGX_CORE_SCOPE_STRING },
+			},
+		]);
+		const result = await requestDeviceCode(BASE, request, h.deps);
+		expect(h.requests).toHaveLength(2);
+		expect(h.requests[0]?.body).toMatchObject({
+			scope: `${AGX_SCOPE_STRING}`,
+		});
+		expect((h.requests[1]?.body as { scope: string }).scope).not.toContain("tailnets:mint");
+		expect(result.scope).toBe(
+			"listings:read listings:write domains:read domains:write",
+		);
+	});
+
+	it("does not retry invalid_scope for a scope that never included tailnets:mint", async () => {
+		const h = harness([{ status: 400, body: { error: "invalid_scope" } }]);
+		const error = await exitOf(
+			requestDeviceCode(
+				BASE,
+				{ ...request, scope: "listings:read listings:write" },
+				h.deps,
+			),
+		);
+		expect(error.exitCode).toBe(EXIT.remote);
+		expect(h.requests).toHaveLength(1);
 	});
 
 	it("aborts before any code is shown when the server does not echo a scope", async () => {

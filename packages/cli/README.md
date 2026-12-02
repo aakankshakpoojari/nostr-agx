@@ -312,6 +312,34 @@ agx serve
 Once NOS-16 lands, `agx tailscale enable --ellaworx` will be the shortcut for
 the `--oauth-url`/`--oauth-client-id` pair above.
 
+### No secret to copy: `--ellaworx`
+
+When your org's tailnet is assigned in Ellaworx and you are logged in with
+`agx login`, the CLI provisions the OAuth client itself — you never handle a
+client secret:
+
+```bash
+agx tailscale enable --ellaworx
+agx tailscale up
+```
+
+`--ellaworx` lists the tailnet assignments of your organization
+(`tailnets.list`), asks which one to join if there is more than one (pick with
+`--tailnet <name>` when scripting), mints the OAuth client with the stored
+login key (`tailnetCredentials.create`), and stores the client id in the
+profile and the client secret in `tailscale.json` (mode `0600`) — the same
+place `agx tailscale status` reads, and never printed. `agx tailscale up`
+then joins the tailnet through the broker as above.
+
+- The login key needs the `tailnets:mint` scope, which `agx login` requests.
+  If an older login lacks it (or the server predates the scope), the command
+  exits 4 and says to re-run `agx login`.
+- An organization with no tailnet assigned exits 6; an org admin assigns one
+  in the Ellaworx console.
+- The credential is named `agx:<host>` on the server, so it is easy to find
+  and revoke in Ellaworx. Revoking it stops future joins; a running node
+  keeps working until its minted key expires.
+
 Routing is all-or-nothing for the profile's transport: with Tailscale enabled,
 its relays and peer-advertised NIP-65 relays are dialed through tsnet. Public
 relays/peers are not guaranteed to be reachable that way, so keep them in a

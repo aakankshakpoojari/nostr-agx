@@ -31,14 +31,22 @@ import { isWellFormedApiKey } from "./secrets.js";
 export const DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
 export const AGX_CLIENT_ID = "agx";
 /** Canonical order (LOGIN-CONTRACT.md §1.1). `:write` does not imply `:read`,
- * so all four. */
-export const AGX_SCOPES = [
+ * so all four. Every server that supports `agx login` accepts these. */
+export const AGX_CORE_SCOPES = [
 	"listings:read",
 	"listings:write",
 	"domains:read",
 	"domains:write",
 ] as const;
+/** The extra scope `agx tailscale enable --ellaworx` needs (LOGIN-CONTRACT.md
+ * §1.11). A server that predates it answers 400 `invalid_scope` for the
+ * extended request, and agx then retries the code request without it, so
+ * logins keep working everywhere (§1.2). */
+export const TAILNETS_MINT_SCOPE = "tailnets:mint";
+/** Canonical order (LOGIN-CONTRACT.md §1.1). */
+export const AGX_SCOPES = [...AGX_CORE_SCOPES, TAILNETS_MINT_SCOPE] as const;
 export const AGX_SCOPE_STRING = AGX_SCOPES.join(" ");
+export const AGX_CORE_SCOPE_STRING = AGX_CORE_SCOPES.join(" ");
 
 const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_BACKOFF_MS = 30_000;
@@ -54,6 +62,32 @@ export interface DeviceCodeRequest {
 	newOrg?: boolean;
 	newOrgName?: string | null;
 	newOrgSlug?: string | null;
+}
+
+/** The §1.2 body for one scope string; the fallback retry below changes only
+ * the scope. */
+function codeRequestBody(
+	request: DeviceCodeRequest,
+	scope: string,
+): Record<string, unknown> {
+	const body: Record<string, unknown> = {
+		client_id: request.clientId,
+		scope,
+		host_label: request.hostLabel,
+	};
+	if (request.orgHint) {
+		body.org_hint = request.orgHint;
+	}
+	if (request.newOrg) {
+		body.new_org = true;
+		if (request.newOrgName) {
+			body.new_org_name = request.newOrgName;
+		}
+		if (request.newOrgSlug) {
+			body.new_org_slug = request.newOrgSlug;
+		}
+	}
+	return body;
 }
 
 /** What `agx login` asked for, so a re-run resumes only the same request. */
@@ -265,36 +299,40 @@ export async function requestDeviceCode(
 	partialDeps?: Partial<DeviceFlowDeps>,
 ): Promise<PendingLogin> {
 	const deps = resolveDeps(partialDeps);
-	const body: Record<string, unknown> = {
-		client_id: request.clientId,
-		scope: request.scope,
-		host_label: request.hostLabel,
-	};
-	if (request.orgHint) {
-		body.org_hint = request.orgHint;
-	}
-	if (request.newOrg) {
-		body.new_org = true;
-		if (request.newOrgName) {
-			body.new_org_name = request.newOrgName;
-		}
-		if (request.newOrgSlug) {
-			body.new_org_slug = request.newOrgSlug;
-		}
-	}
 
 	const host = new URL(base).host;
+	// A server that predates `tailnets:mint` refuses the extended scope with
+	// 400 `invalid_scope` (LOGIN-CONTRACT.md §1.2); retry once without it, so
+	// a login against such a server still succeeds — with the four core
+	// scopes, and `agx tailscale enable --ellaworx` refuses until the next
+	// login on a server that grants it (§1.9).
+	let scope = request.scope;
 	let response: RawResponse;
-	try {
-		response = await postJson(deps, `${base}/api/auth/device/code`, body);
-	} catch (error) {
-		if (error instanceof AgxCliError) {
-			throw error;
+	for (;;) {
+		try {
+			response = await postJson(
+				deps,
+				`${base}/api/auth/device/code`,
+				codeRequestBody(request, scope),
+			);
+		} catch (error) {
+			if (error instanceof AgxCliError) {
+				throw error;
+			}
+			throw networkError(
+				`Cannot reach ${host} to start the login.`,
+				"Check your connection and the server address, then re-run:\n    agx login",
+			);
 		}
-		throw networkError(
-			`Cannot reach ${host} to start the login.`,
-			"Check your connection and the server address, then re-run:\n    agx login",
-		);
+		if (
+			response.status === 400 &&
+			response.body?.error === "invalid_scope" &&
+			scope.split(/\s+/).includes(TAILNETS_MINT_SCOPE)
+		) {
+			scope = AGX_CORE_SCOPE_STRING;
+			continue;
+		}
+		break;
 	}
 
 	if (response.status >= 300 && response.status < 400) {
