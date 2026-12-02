@@ -320,6 +320,11 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	};
 	let roomReporter: RoomStatusReporter | null = null;
 	let roomClient: BuzzClient | null = null;
+	// EVERY room relay connection this serve holds — the pinned `--room` one
+	// and each per-binding one. All of them are closed on shutdown and on the
+	// `--once` path: an open socket keeps the event loop alive, so a one-shot
+	// serve with room bindings would otherwise never exit.
+	const roomClients: BuzzClient[] = [];
 	const boundReporters: { capability?: string; room: string; reporter: RoomStatusReporter }[] = [];
 	if (options.room) {
 		const roomRelayUrl = resolveRoomRelayUrl(options.roomRelay, profile);
@@ -331,6 +336,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			// WebSocket the payload transport uses — one tsnet node, one route.
 			wsImpl: transport.webSocket,
 		});
+		roomClients.push(roomClient);
 		try {
 			await roomClient.connect();
 		} catch (error) {
@@ -369,6 +375,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 					ca: loadRoomCa(options.roomCa, profile),
 					wsImpl: transport.webSocket,
 				});
+				roomClients.push(bindingClient);
 				await bindingClient.connect();
 				const reporter = new RoomStatusReporter({
 					client: bindingClient,
@@ -983,7 +990,9 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		// pipes) keeps the process alive, and its per-run state directory —
 		// which holds the node's private key — is never removed.
 		await transport.stop().catch(() => undefined);
-		roomClient?.close();
+		for (const roomConnection of roomClients) {
+			roomConnection.close();
+		}
 		clearTimeout(timer);
 		persist();
 		releaseLock();
@@ -1077,7 +1086,12 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		// stop releases the transport, and the unref'd Tailscale launcher's
 		// stdio pipes keep this one-shot process alive until it happens.
 		await transport.stop().catch(() => undefined);
-		roomClient?.close();
+		// Every room connection — the pinned one and each per-binding one —
+		// must close here: an open relay socket keeps the event loop alive,
+		// which is exactly why `serve --once` with room bindings never exited.
+		for (const roomConnection of roomClients) {
+			roomConnection.close();
+		}
 		persist();
 		releaseLock();
 		cleanupEphemeralProfile();
