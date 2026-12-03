@@ -8,7 +8,7 @@
  * result). The Nostr binding lives in `@nostr-agx/nostr`.
  */
 
-export const AGX_CORE_VERSION = "0.7.1";
+export const AGX_CORE_VERSION = "0.8.0";
 
 export * from "./agent-card";
 export * from "./auto-reply-guard";

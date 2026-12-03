@@ -136,6 +136,15 @@ function assertEnableRoute(options: TailscaleEnableOptions): void {
 	if (!options.ellaworx) {
 		return;
 	}
+	// An Ellaworx tailnet is a Tailscale tailnet: its broker mints keys for
+	// Tailscale's own control plane, so another control server cannot apply.
+	// `--control-url ""` (reset to the default) is what --ellaworx does anyway.
+	if (options.controlUrl) {
+		throw usageError(
+			"--control-url does not apply to --ellaworx: an Ellaworx tailnet joins through Tailscale's own control plane.",
+			"agx tailscale enable --ellaworx   (drop --control-url)",
+		);
+	}
 	if (options.authKey !== undefined || options.authKeyStdin) {
 		throw usageError(
 			"Choose one Tailscale auth route: --ellaworx, or an auth key. Not both.",
@@ -291,6 +300,10 @@ async function enableViaEllaworx(
 					? profile.tailscale.stateDir
 					: options.stateDir || null,
 			ephemeral: profile.tailscale.ephemeral,
+			// The minted credential is for Tailscale's control plane, so a control
+			// server stored earlier (a Headscale, say) must not be kept: the node
+			// would try to join it with the Ellaworx-minted key.
+			controlUrl: null,
 			oauth: {
 				...profile.tailscale.oauth,
 				tokenUrl: credential.tokenUrl,
@@ -318,6 +331,11 @@ async function enableViaEllaworx(
 	kv("hostname", status.hostname);
 	kv("state dir", stateDirDescription(status));
 	kv("transport", "SOCKS5 relay proxy (bundled tsnet)");
+	if (profile.tailscale.controlUrl) {
+		info(
+			`Cleared the stored control server (${profile.tailscale.controlUrl}): an Ellaworx tailnet joins through Tailscale's own control plane.`,
+		);
+	}
 
 	if (options.up === false) {
 		info("Not starting the proxy yet (--no-up). Run `agx tailscale up` to check it.");

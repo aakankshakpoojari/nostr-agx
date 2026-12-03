@@ -119,7 +119,7 @@ agx tailscale up
 loopback host (`localhost`, `127.0.0.1`, `::1`) for a Headscale on this
 machine — a control URL carries the node's identity, so it never crosses a
 real network unencrypted. Reset to the default with `--control-url ""`.
-=## Joining an Ellaworx-managed tailnet
+## Joining an Ellaworx-managed tailnet
 
 An Ellaworx tailnet broker (Ellaworx epic EL-461) exposes OAuth client
 credentials at `POST https://<ellaworx>/api/tailnet/oauth/token` and answers

@@ -644,6 +644,47 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 			expect(mock.calls("/api/rpc/tailnets/list")).toHaveLength(0);
 		});
 
+		it("refuses --control-url with --ellaworx (exit 2), before any request", async () => {
+			await login([...CONTRACT.scopes]);
+			serveTailnets([{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }], CREDENTIAL);
+			const run = await agx(
+				"tailscale",
+				"enable",
+				"--ellaworx",
+				"--control-url",
+				"https://headscale.internal",
+				"--no-up",
+			);
+			expect(run.code).toBe(2);
+			expect(run.stderr).toMatch(/--control-url does not apply to --ellaworx/);
+			expect(mock.calls("/api/rpc/tailnets/list")).toHaveLength(0);
+			expect(getProfile("default").tailscale.enabled).toBe(false);
+		});
+
+		it("clears a control server stored earlier, so the minted key never goes to it", async () => {
+			delete process.env.AGX_TAILSCALE_CONTROL_URL;
+			fakeStarter();
+			const earlier = await withStdin(KEY, () =>
+				agx(
+					"tailscale",
+					"enable",
+					"--auth-key-stdin",
+					"--control-url",
+					"https://headscale.internal",
+					"--no-up",
+				),
+			);
+			expect(earlier.code, earlier.stderr).toBe(0);
+			expect(getProfile("default").tailscale.controlUrl).toBe("https://headscale.internal");
+
+			await login([...CONTRACT.scopes]);
+			serveTailnets([{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }], CREDENTIAL);
+			const run = await agx("tailscale", "enable", "--ellaworx", "--no-up");
+			expect(run.code, run.stderr).toBe(0);
+			expect(getProfile("default").tailscale.controlUrl).toBeNull();
+			expect(run.stderr + run.stdout).toMatch(/Cleared the stored control server \(https:\/\/headscale\.internal\)/);
+		});
+
 		it("refuses --tailnet without --ellaworx (exit 2)", async () => {
 			const run = await agx(
 				"tailscale",
