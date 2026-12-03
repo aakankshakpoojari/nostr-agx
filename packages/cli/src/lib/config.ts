@@ -104,6 +104,31 @@ export const profileSchema = z.object({
 	/** Hex pubkeys this agent will accept task requests from. Default-deny: an
 	 * empty list means nobody, which is the SPEC's required posture. */
 	allow: z.array(z.string()).default([]),
+	/** The Buzz relay room coordination goes to (NIP-29). Distinct from `relays`,
+	 * which carries the 1:1 payload transport: a task envelope never touches the
+	 * room relay. See lib/room-relay.ts. */
+	roomRelay: z.string().nullable().default(null),
+	/** PEM file to trust for a `wss://` room relay behind a TLS terminator with
+	 * a private CA. Empty for relays with publicly trusted certificates. */
+	roomRelayCa: z.string().nullable().default(null),
+	/** Emission filter for the room(s): `all` (the resolved default) posts
+	 * everything — lifecycle, handler lines and `debug` (an LLM's thinking
+	 * trace); `log` drops the debug trace; `status` is the lifecycle only.
+	 * The `rooms` bindings can override this per room. */
+	roomEvents: z.enum(["all", "log", "status"]).nullable().default(null),
+	/** Local room bindings: capability → Buzz room. Local-first policy — a
+	 * binding never crosses the wire; serve consults it per task when `--room`
+	 * is not given. All bindings use the profile's `roomRelay`. */
+	rooms: z
+		.array(
+			z.object({
+				capability: z.string().min(1),
+				room: z.string().min(1),
+				/** Emission filter for that room (default "log"). */
+				events: z.enum(["all", "log", "status"]).optional(),
+			}),
+		)
+		.default([]),
 	/** Opt-in Tailscale reachability. See tailscaleProfileSchema. */
 	tailscale: tailscaleProfileSchema.prefault({}),
 });
@@ -533,6 +558,10 @@ const SETTABLE = [
 	"apiKey",
 	"orgSlug",
 	"relays",
+	"roomRelay",
+	"roomRelayCa",
+	"roomEvents",
+	"rooms",
 	"org",
 	"nip05",
 ] as const;
@@ -560,6 +589,36 @@ export function coerceSettableValue(
 				.map((r) => r.trim())
 				.filter(Boolean),
 		};
+	}
+	if (key === "rooms") {
+		// A structured key: the value is JSON (or `null` to clear).
+		let raw: unknown;
+		try {
+			raw = JSON.parse(value);
+		} catch (error) {
+			throw usageError(
+				`--value is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+				'Expected e.g. [{"capability":"invoice.review","room":"<channelId>"}] — or null to clear',
+			);
+		}
+		if (raw === null) {
+			return { rooms: [] };
+		}
+		const parsed = profileSchema.shape.rooms.safeParse(raw);
+		if (!parsed.success) {
+			throw usageError(
+				`--value is not valid room bindings: ${parsed.error.issues[0]?.message ?? "schema mismatch"}`,
+				'Expected e.g. [{"capability":"invoice.review","room":"<channelId>"}] — or null to clear',
+			);
+		}
+		return { rooms: parsed.data };
+	}
+	if (key === "roomEvents") {
+		const parsed = profileSchema.shape.roomEvents.safeParse(value === "null" ? null : value);
+		if (!parsed.success) {
+			throw usageError(`"${value}" is not a room events filter.`, "Use all, log or status (null clears)");
+		}
+		return { roomEvents: parsed.data };
 	}
 	return { [key]: value } as Partial<Profile>;
 }

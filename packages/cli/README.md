@@ -368,6 +368,99 @@ The peer-supplied ids on header lines (`contextId`, a task's `taskId`, a
 receipt's `refEventId`) get the same treatment, and a task payload prints as
 one-line JSON.
 
+## Room collaboration (Buzz)
+
+`agx room` creates and manages NIP-29 rooms on a self-hosted Buzz relay; `agx serve --room`
+mirrors task status into one. Rooms carry coordination only — task payloads and results
+still travel AGX's 1:1 encrypted transport.
+
+```sh
+npx agx --profile owner room create my-task --topic invoice-review   # kind 9007
+npx agx --profile owner room staff <roomId> <worker-npub> <human-npub> # kind 9000
+npx agx --profile worker serve --room <roomId> --room-listen --handler ./handler.mjs
+npx agx --profile owner request <worker-npub> invoice.review --payload '{"amount":4200}'
+npx agx --profile owner room close <roomId>                          # kind 9002 archive
+```
+
+Profile config: `roomRelay` (room WebSocket URL, e.g. `wss://localhost:3443`) and
+`roomRelayCa` (CA cert for a self-signed local relay); per-command equivalents are
+`--relay` / `--ca` on `agx room …`, and `--room-relay` / `--room-ca` on `serve`.
+`agx room list` shows rooms the profile
+was added to, including archived ones. Use `--channel-type stream` when the Buzz app's
+administration panel must open (its validator rejects the AGX default `workflow`).
+
+A handler's third argument is the activity context: `ctx.log(text)` and
+`ctx.progress(pct, text)` broadcast coordination (printed by serve, appended to
+the profile's `activity.jsonl`, and posted into the room bound to the task);
+`ctx.notify(peer, text)` directs a line at one peer (only that addressee's
+listener reacts); `ctx.spawn(capability, payload, opts?)` runs a real 1:1
+subtask via `AgxClient.request` whose result is returned to the handler.
+`ctx.log` is broadcast — a line that expects an answer or action from
+one peer is `ctx.notify`. A handler awaiting a spawned result does not hold
+its concurrency slot (the client releases it for the wait and re-acquires
+before the handler resumes), so spawning works even at the default
+concurrency of 1 — a subtask routed back to the same serve can always be
+scheduled. Serves with rooms (or `--spawn-new`) keep one spare slot
+(`maxConcurrentTasks: 2`) anyway, because a room's tasks genuinely overlap.
+
+`ctx.spawn` resolves WHO does the work:
+
+- `{ peer }` pins the subtask to that agent (nothing is discovered).
+- Without a peer, dispatch scans Agent Cards on the profile's relays for the
+  capability and picks among the ones THIS serve's allowlist admits
+  (deterministically; a claimed NIP-05 first). Discovery finds candidates —
+  the allowlist is still the decision.
+- `{ mode: "new" }` (or `auto` finding nothing, when enabled) creates a
+  sub-agent on demand: `serve --spawn-new` mints a throwaway profile that
+  serves only the spawning profile, runs the task on it, and tears it down.
+  `--spawn-handler <module>` gives spawned agents their handler template.
+  Without `--spawn-new`, a peerless `new` spawn fails rather than silently
+  running on some other agent.
+
+A spawned agent never outlives its spawner. Its stdin is a pipe the spawner
+holds open and never writes: when the spawner dies — cleanly, by signal, or
+`kill -9` — the pipe closes and the sub-agent tears itself down, deleting its
+throwaway profile (its private key with it) on the way out. A spawn that fails
+part-way leaves nothing behind either. The spawner's Tailscale credentials
+(auth key / OAuth client secret) are NOT copied into the spawned profile's
+secret store; the sub-agent receives them through its process environment,
+which dies with the process, so no leftover profile can keep a live bearer
+secret on disk.
+
+Local room bindings (profile config `rooms`) map capabilities to rooms, so a
+long-running serve mirrors tasks without the `--room` flag. Local policy only —
+a binding never crosses the wire:
+
+```sh
+npx agx --profile worker config set rooms \
+  '[{"capability":"invoice.review","room":"<channelId>"}]'
+```
+
+What the room sees defaults to **everything**: `--room-events all` (the
+default) posts the task lifecycle, handler lines at every level, and `debug`
+activity — e.g. an LLM runner's thinking trace. The room is the agent's full
+log. `--room-events log` drops the debug trace; `--room-events status` is the
+lifecycle only. Precedence: the flag, then `AGX_ROOM_EVENTS`, then the
+profile's `roomEvents` config key (`agx config set roomEvents log`); a `rooms`
+binding's own `events` overrides all three for that room. Serve's own events
+ride along regardless: the agent coming up, denied strangers (capability only —
+no sender key), the dispatch pipeline (looking → picked → failed/released,
+including on-demand spawn and teardown) all post as one-way `info` lines. The
+one boundary that never moves: payload and result **values** stay off the room
+— only the facts around them are logged.
+
+`agx request --room auto` creates a room on the requesting side (staffed with
+the peer) before sending; the room id never travels in the task envelope.
+
+Adding `--room-listen` makes `serve` call the handler module's reserved `room.message`
+hook for untagged prose typed by a human in Buzz (its own posts, status lines and lines
+addressed elsewhere are ignored). Return `{ text, status?, to? }` to post a reply —
+addressed to the sender, tagged `status: "agent"` — or `undefined` to post nothing.
+`room.message` is never advertised as a task capability. Each serve posts at most 20
+such replies.
+
+Setup, demo scripts and the interconnection guide: [`docs/buzz.md`](../../docs/buzz.md).
+
 ## Check your inbox without `serve`
 
 `serve` is a long-running process. (These commands need agx 0.3.1 or later.) A host that cannot watch one (ChatGPT desktop, Codex)

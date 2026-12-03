@@ -64,6 +64,7 @@
 	},
 	"devDependencies": {
 		"@axe-core/playwright": "^4.13.0",
+		"@nostr-agx/buzz": "workspace:*",
 		"@nostr-agx/core": "workspace:*",
 		"@nostr-agx/nostr": "workspace:*",
 		"@nostr-agx/tailscale": "workspace:*",

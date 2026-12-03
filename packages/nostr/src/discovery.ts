@@ -266,7 +266,10 @@ export async function resolvePeerCardWithStatus(
 	return { card: parsePeerCard(events[0]), reachable: answered > 0 };
 }
 
-function parsePeerCard(latest: Event | undefined): PeerCard | null {
+/** Parse a card EVENT (kind 11337) into a {@link PeerCard}. Null when absent
+ * or malformed. Exported for the capability scan (dispatch by kind needs the
+ * same validated parsing a per-author lookup uses). */
+export function parsePeerCard(latest: Event | undefined): PeerCard | null {
 	if (!latest) {
 		return null;
 	}

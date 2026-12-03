@@ -1,7 +1,8 @@
 import { hexToBytes, localSigner, NostrTransport } from "@nostr-agx/nostr";
+import { BuzzClient } from "@nostr-agx/buzz";
 import kleur from "kleur";
 import WebSocket from "ws";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { updateProfile } from "../lib/config.js";
 import { createIdentity, type IdentityFile, saveIdentity } from "../lib/identity.js";
 import { profileDir } from "../lib/paths.js";
@@ -113,4 +114,40 @@ describe("agx serve without --allowed-only and a delivery receipt", () => {
 		expect(ackLines(out)).toHaveLength(1);
 		expect(ackLines(out)[0]).toMatch(/ref OBEY_ME!\s+delivered$/);
 	});
+});
+
+describe("agx serve --once with room bindings", () => {
+	it("closes EVERY room client after one poll — including each per-binding one", async () => {
+		// Two bindings → two per-binding BuzzClients. Before the fix only the
+		// pinned `--room` client was closed, so each open relay socket kept the
+		// event loop alive and `serve --once` never exited.
+		updateProfile("default", {
+			roomRelay: relayUrl(),
+			rooms: [
+				{ capability: "invoice.review", room: "room-1" },
+				{ capability: "other.work", room: "room-2" },
+			],
+		});
+		// The in-process run resolves even with sockets left open — the real
+		// symptom is the PROCESS never exiting. The observable, therefore, is
+		// that every room connection this serve opened gets closed.
+		const closeSpy = vi.spyOn(BuzzClient.prototype, "close");
+
+		const run = await agx("serve", "--once", "--no-reply", "--no-tasks");
+
+		expect(run.code, run.stderr).toBe(0);
+		expect(closeSpy).toHaveBeenCalledTimes(2);
+		closeSpy.mockRestore();
+	}, 30_000);
+
+	it("exits after one poll with a pinned --room too", async () => {
+		updateProfile("default", { roomRelay: relayUrl() });
+		const closeSpy = vi.spyOn(BuzzClient.prototype, "close");
+
+		const run = await agx("serve", "--once", "--no-reply", "--no-tasks", "--room", "room-pinned");
+
+		expect(run.code, run.stderr).toBe(0);
+		expect(closeSpy).toHaveBeenCalledTimes(1);
+		closeSpy.mockRestore();
+	}, 30_000);
 });

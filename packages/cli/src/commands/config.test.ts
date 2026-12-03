@@ -45,6 +45,42 @@ function storeKey(key = KEY): Promise<CliRun> {
 	return withStdin(key, () => agx("config", "set", "apiKey", "--stdin"));
 }
 
+describe("agx config set rooms", () => {
+	it("stores JSON room bindings on the profile, and null clears them", async () => {
+		const set = await agx(
+			"config", "set", "rooms",
+			'[{"capability":"invoice.review","room":"11111111-1111-1111-1111-111111111111"}]',
+		);
+		expect(set.code).toBe(0);
+		const show = await agx("config", "show");
+		expect(show.stdout).toContain("invoice.review");
+
+		const cleared = await agx("config", "set", "rooms", "null");
+		expect(cleared.code).toBe(0);
+		const after = await agx("config", "show");
+		expect(after.stdout).not.toContain("invoice.review");
+	});
+
+	it("rejects bindings that do not parse or do not validate (exit 2)", async () => {
+		const bad = await agx("config", "set", "rooms", "not json");
+		expect(bad.code).toBe(2);
+		const missing = await agx("config", "set", "rooms", '[{"room":"x"}]');
+		expect(missing.code).toBe(2);
+	});
+});
+
+describe("agx config set roomEvents", () => {
+	it("stores a filter, renders it in show, and rejects unknown filters (exit 2)", async () => {
+		const set = await agx("config", "set", "roomEvents", "all");
+		expect(set.code).toBe(0);
+		const show = await agx("config", "show");
+		expect(show.stdout).toContain("all");
+
+		const bad = await agx("config", "set", "roomEvents", "verbose");
+		expect(bad.code).toBe(2);
+	});
+});
+
 describe("agx config set apiKey", () => {
 	it("--stdin stores a manual key in credentials.json, bound to the effective origin", async () => {
 		const run = await withStdin(`${KEY}\n`, () => agx("config", "set", "apiKey", "--stdin", "--json"));

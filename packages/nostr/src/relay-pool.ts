@@ -427,6 +427,65 @@ export async function fetchByAuthorWithStatus(params: {
 	};
 }
 
+/** {@link fetchByFilterWithStatus}'s result. */
+export interface FetchByFilterResult {
+	/** Verified, deduped, newest-first. */
+	events: Event[];
+	/** How many relays completed the query (reached EOSE). Zero means NO relay
+	 * could be read — a connect timeout, a stalled or refused REQ — which is
+	 * NOT the same as "there are no such events". */
+	answered: number;
+}
+
+/**
+ * Fetch the latest events matching an arbitrary filter across relays — the
+ * capability scan behind Agent-Card dispatch (kinds, no author). Verified,
+ * deduped, newest-first. Best-effort. The caller owns enforcing every other
+ * filter dimension itself: the relay is untrusted and can answer with ANY
+ * validly-signed event.
+ */
+export async function fetchByFilterWithStatus(params: {
+	relays: string[];
+	/** REQ filter without `authors` (at least `kinds`). */
+	filter: { kinds: number[]; limit?: number };
+	ws?: WebSocketImpl;
+}): Promise<FetchByFilterResult> {
+	const byId = new Map<string, Event>();
+	let answered = 0;
+	await Promise.allSettled(
+		params.relays.map((url) =>
+			withRelay(
+				url,
+				async (relay) => {
+					const { events, complete } = await reqPage(relay, {
+						kinds: params.filter.kinds,
+						limit: params.filter.limit ?? 100,
+					});
+					if (complete) {
+						answered += 1;
+					}
+					for (const ev of events) {
+						if (!params.filter.kinds.includes(ev.kind)) {
+							continue;
+						}
+						if (!byId.has(ev.id) && verifyEvent(ev)) {
+							byId.set(ev.id, ev);
+						}
+					}
+				},
+				undefined,
+				params.ws,
+			),
+		),
+	);
+	return {
+		events: Array.from(byId.values()).sort(
+			(a, b) => b.created_at - a.created_at,
+		),
+		answered,
+	};
+}
+
 /** Publish an event to relays. ok:true if ≥1 relay accepted. */
 export async function publishToRelays(
 	relays: string[],

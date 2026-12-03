@@ -404,6 +404,15 @@ export class AgxClient {
 	private readonly requestedPeers = new Map<string, string>();
 	private readonly pendingTaskInputs = new Map<string, PendingTaskInput>();
 	private readonly activeInboundTasks = new Map<string, { canceled: boolean }>();
+	/** Per RUNNING inbound task, its concurrency-slot handles, keyed as
+	 * {@link activeInboundTaskKey}. A handler that awaits an outbound request
+	 * made from itself (`request`'s `spawnOf`) uses them to park — release the
+	 * slot for the wait, re-acquire before resuming. Registered in `runTask`
+	 * for exactly the handler's lifetime. */
+	private readonly taskSlots = new Map<
+		string,
+		{ release: () => void; acquire: () => Promise<void> }
+	>();
 	private readonly cancellationSends = new Set<Promise<void>>();
 	/** Durable-client request sends, from the first record write to the waiting write. */
 	private readonly requestSends = new Set<Promise<void>>();
@@ -620,8 +629,20 @@ export class AgxClient {
 			 * error or rejected promise is logged. */
 			onTaskStatus?: (update: TaskStatusUpdate) => void | Promise<void>;
 			storageKey?: string | null;
+			/** The inbound task of THIS client that the request is made from (a
+			 * handler spawning a subtask, `ctx.spawn` in serve). While the caller
+			 * awaits the subtask's result, that task's concurrency slot is
+			 * released and re-acquired when the result arrives: a parked parent
+			 * must not count against `maxConcurrentTasks`, or a subtask that
+			 * routes back to this same client could never be scheduled — the
+			 * parent holds a slot while it waits, and every spare slot fills
+			 * with parked parents under load. Ignored when no such task is
+			 * running (e.g. a spawn from outside any task handler). */
+			spawnOf?: { from: string; taskId: string };
 		},
 	): Promise<Output> {
+		// `spawnOf` is plumbing for this method's parking, never request state.
+		const { spawnOf, ...requestOpts } = opts ?? {};
 		// The request is not tracked until it is sent, so a stop() that runs while
 		// the preflight is awaited has to be noticed here.
 		const stopCount = this.stopCount;
@@ -634,12 +655,32 @@ export class AgxClient {
 			capability,
 			sent,
 			{
-				...opts,
+				...requestOpts,
 				supportsInput: false,
 				// Ask for working updates only when the caller can receive them.
 				supportsWorking: typeof opts?.onTaskStatus === "function",
 			},
 		);
+		if (spawnOf) {
+			const slot = this.taskSlots.get(
+				this.activeInboundTaskKey(
+					this.normalizeId(spawnOf.from),
+					spawnOf.taskId,
+				),
+			);
+			if (slot) {
+				slot.release();
+				try {
+					return await result;
+				} finally {
+					// Re-acquire BEFORE the handler resumes, so the rest of it still
+					// runs inside the concurrency limit. A stop that breaks this
+					// mid-task wait rejects here — the handler fails and its
+					// requester gets a `failed` result, never a silent timeout.
+					await slot.acquire();
+				}
+			}
+		}
 		return result;
 	}
 
@@ -1755,7 +1796,18 @@ export class AgxClient {
 				throw new Error("AGX client stopped before the task handler started");
 			}
 			if (this.maxConcurrentTasks === 1) {
-				await Promise.race([scheduled.completion, scheduled.inputRequired]);
+				// With the only slot held, what the handler waits on can only arrive
+				// through this same pump — so the pump must not wait for the handler
+				// to finish. It waits until the handler either completes or PARKS:
+				// asks for input, or releases its slot to await a spawned subtask
+				// (`request`'s `spawnOf`). A parked handler holds no slot, so the
+				// next message — the subtask, or the result it awaits — is
+				// schedulable instead of deadlocking the pump.
+				await Promise.race([
+					scheduled.completion,
+					scheduled.inputRequired,
+					scheduled.slotReleased,
+				]);
 			}
 		} catch (error) {
 			this.activeInboundTasks.delete(activeTaskKey);
@@ -1781,10 +1833,17 @@ export class AgxClient {
 		completion: Promise<void>;
 		inputRequired: Promise<void>;
 		started: Promise<boolean>;
+		slotReleased: Promise<void>;
 	} {
 		let resolveCompletion!: () => void;
 		let resolveInputRequired!: () => void;
 		let resolveStarted!: (started: boolean) => void;
+		/** Resolves the FIRST time the task's slot is released — completion, or
+		 * the handler parking (input-required, or a spawn it awaits). The
+		 * single-slot pump waits on this instead of only on completion, so a
+		 * parked handler never blocks the pump that must deliver what it is
+		 * waiting for. */
+		let resolveSlotReleased!: () => void;
 		const completion = new Promise<void>((resolve) => {
 			resolveCompletion = resolve;
 		});
@@ -1794,7 +1853,10 @@ export class AgxClient {
 		const started = new Promise<boolean>((resolve) => {
 			resolveStarted = resolve;
 		});
-		const scheduled = { completion, inputRequired, started };
+		const slotReleased = new Promise<void>((resolve) => {
+			resolveSlotReleased = resolve;
+		});
+		const scheduled = { completion, inputRequired, started, slotReleased };
 		this.runningTasks.add(completion);
 
 		let holdingSlot = false;
@@ -1802,6 +1864,7 @@ export class AgxClient {
 			if (!holdingSlot) return;
 			holdingSlot = false;
 			this.activeTaskCount -= 1;
+			resolveSlotReleased();
 			this.queuedTaskRuns.shift()?.start();
 		};
 		const acquireSlot = (): Promise<void> => {
@@ -1909,6 +1972,13 @@ export class AgxClient {
 			reportsClosed = true;
 			return reportsInFlight;
 		};
+		// Publish the slot handles for the handler's lifetime, so a spawn it
+		// makes from itself can park this task (see `request`'s `spawnOf`).
+		const slotKey = this.activeInboundTaskKey(
+			this.normalizeId(msg.from),
+			env.taskId,
+		);
+		this.taskSlots.set(slotKey, { release: releaseSlot, acquire: acquireSlot });
 		try {
 			if (active?.canceled) return;
 			const output = await registered.handler(task, {
@@ -2088,6 +2158,7 @@ export class AgxClient {
 					: "handler failed",
 			});
 		} finally {
+			this.taskSlots.delete(slotKey);
 			this.activeInboundTasks.delete(
 				this.activeInboundTaskKey(this.normalizeId(msg.from), env.taskId),
 			);
