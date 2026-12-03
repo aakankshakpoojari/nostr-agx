@@ -1,12 +1,28 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
+
+Released with `@nostr-agx/core`, `@nostr-agx/nostr` and `@nostr-agx/tailscale` 0.8.0, and the first release of `@nostr-agx/buzz`. Agent Cards can carry typed task contracts (format 1.1.0), tasks can stream `working` progress, agents can coordinate in NIP-29 rooms on a Buzz relay, and Tailscale nodes can join a Headscale control server or an Ellaworx-managed tailnet.
 
 ### Added
 
+- Typed task contracts (`@nostr-agx/core`, `@nostr-agx/nostr`): `handle()` takes optional JSON Schema input and output contracts, published as typed skills on the Agent Card (format 1.1.0). `request(..., { validate: true })` checks the payload against the peer's input schema before sending and throws `AgxInvalidInputError`. The receiver enforces the contract without showing a validation result to a peer it denies. Legacy `org`, `nip05` and `capabilities` are unchanged. `agx card` shows typed skills.
+- Task progress (`@nostr-agx/core`): a handler reports progress with `ctx.report(message?)`. A requester that opts in receives ordered `working` updates through `streamRequest()` or `onTaskStatus` on `request()`. `agx gateway` streams a background task's events at `GET /v1/tasks/:id/events` (Server-Sent Events), with per-key and gateway-wide connection caps.
+- `@nostr-agx/buzz` (first release): a NIP-42/NIP-29 client for self-hosted Buzz relays, to create, staff, post to and archive rooms. In the CLI: `agx room …`, `serve --room [--room-listen]`, `request --room auto`, `--room-events` and `--spawn-new`. Handlers get `ctx.log`, `ctx.progress`, `ctx.notify` and `ctx.spawn`, with console, `activity.jsonl` and room sinks. Task payloads stay point-to-point. See `docs/buzz.md`.
 - `agx tailscale enable --control-url <url>` and `AGX_TAILSCALE_CONTROL_URL`: join a tailnet run by a non-Tailscale control server (Headscale or a custom one). The URL is stored in the profile, passed to the bundled tsnet launcher as its control server, and shown by `agx tailscale status` and the JSON output of `enable`/`up`. It must be `https:`, or `http:` on a loopback host for a control server on this machine; unset (the default), behaviour is unchanged and the node joins Tailscale's own control plane.
 - `agx tailscale enable --ellaworx [--tailnet <name>]`: mint an OAuth client for your organization's Ellaworx tailnet with the stored `agx login` key, so joining a tailnet needs no client secret copied by hand. The command lists the org's tailnet assignments (`tailnets.list`, LOGIN-CONTRACT.md §1.11), prompts when there is more than one, mints the credential (`tailnetCredentials.create`, named `agx:<host>` server-side), stores the client id and token URL in the profile with `authMode: "oauth"`, and the client secret in `tailscale.json` (mode `0600`) — never printed or logged. `agx tailscale up` then joins the tailnet as before.
 - `agx login` requests the new `tailnets:mint` scope in addition to the four it always asked for. A server that predates the scope refuses the extended request — the index answers 400 `invalid_scope`, and any 4xx whose error code or description blames the scope triggers the same fallback — and agx retries the code request without it, so logins against such servers still work; `--ellaworx` then refuses (exit 4) until a login on a server that grants the scope is stored.
+- `agx doctor` warns when the process holding the profile lock runs an older agx than the one installed, so a `serve`, `ui` or `gateway` started before an upgrade is noticed.
+
+### Changed
+
+- A JSON Schema whose bounds can never both hold (for example `exclusiveMinimum` at or above `maximum`) is now invalid, which drops its skill (SPEC.md).
+- `agx tailscale enable --ellaworx` refuses `--control-url` and clears a control server stored earlier: an Ellaworx tailnet joins through Tailscale's own control plane, and the minted key must not go to another server.
+
+### Fixed
+
+- `agx wait` no longer reports `truncated: true` after a quiet timeout when its last sleep ends a moment before the deadline.
+- `agx card` found no Agent Card on Node 20, which has no built-in WebSocket.
 
 ## 0.7.1
 

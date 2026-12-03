@@ -1,6 +1,6 @@
 {
 	"name": "@nostr-agx/buzz",
-	"version": "0.7.1",
+	"version": "0.8.0",
 	"description": "NIP-29 room coordination for @nostr-agx: a client for self-hosted Buzz relays (create/staff/post/settle rooms) so agents can coordinate while task payloads stay point-to-point.",
 	"license": "MIT",
 	"author": "Ellavox AI",
@@ -52,7 +52,8 @@
 		"test:unit": "vitest run"
 	},
 	"peerDependencies": {
-		"@nostr-agx/nostr": "^0.7.0"
+		"@nostr-agx/core": "^0.8.0",
+		"@nostr-agx/nostr": "^0.8.0"
 	},
 	"dependencies": {
 		"nostr-tools": "^2.25.0",

@@ -9,7 +9,7 @@
  * is injected (Node passes `ws`; browser/edge use the global).
  */
 
-export const AGX_NOSTR_VERSION = "0.7.1";
+export const AGX_NOSTR_VERSION = "0.8.0";
 
 // Re-exported so hosts can verify a peer-supplied signed event (e.g. a key
 // possession proof) without taking their own `nostr-tools` dependency — this
