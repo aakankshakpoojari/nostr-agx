@@ -244,6 +244,29 @@ describe("BuzzClient subscribe", () => {
 		client.close();
 	});
 
+	it("rejects a relay-replayed id+sig over mutated content, even on a verify-cache hit", async () => {
+		const client = new BuzzClient({ url: "ws://buzz.test", signer });
+		const done = client.connect();
+		sockets[0]!.openAnd(["AUTH", "c"]);
+		await done;
+		const events: Event[] = [];
+		const sub = client.subscribe({ kinds: [9], "#h": ["r"] }, { onevent: (e) => { events.push(e); } });
+
+		// A genuinely signed event is verified once and cached by id…
+		const signed = finalizeEvent({ kind: 9, created_at: 7, tags: [["h", "r"]], content: "real" }, SECRET);
+		sockets[0]!.receive(["EVENT", sub.id, signed]);
+		// …then a relay that replays THAT id and signature with changed content
+		// must still be dropped: the cache vouches for the signature over the id,
+		// not for whatever content this frame carries.
+		const tampered = { ...signed, content: "forged while the id and sig ride along" };
+		expect(tampered.id).toBe(signed.id);
+		sockets[0]!.receive(["EVENT", sub.id, tampered]);
+
+		await Promise.resolve();
+		expect(events.map((e) => e.id)).toEqual([signed.id]);
+		client.close();
+	});
+
 	it("re-issues a REQ closed with auth-required after the challenge is answered", async () => {
 		const client = new BuzzClient({ url: "ws://buzz.test", signer });
 		const done = client.connect();

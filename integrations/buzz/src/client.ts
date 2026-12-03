@@ -1,6 +1,6 @@
 import type { AgxLogger } from "@nostr-agx/core";
 import { type AgxSigner } from "@nostr-agx/nostr";
-import { type Event, type EventTemplate, type Filter, verifyEvent } from "nostr-tools";
+import { type Event, type EventTemplate, type Filter, getEventHash, verifyEvent } from "nostr-tools";
 import WebSocket from "ws";
 
 /**
@@ -135,8 +135,11 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
 }
 
 /** Verified-event ids, remembered so a relay that re-delivers the same event
- * (EOSE history, then live, then after a reconnect) is checked once. Same
- * pattern as the relay pool's cache, bounded for a long-lived serve. */
+ * (EOSE history, then live, then after a reconnect) is checked once. A cached
+ * id still has to match the event's own hash, which binds its content and
+ * `created_at`: a relay that replays a real id with anything changed — its
+ * signature riding along unchanged — is caught by the re-hash. Same pattern
+ * as the relay pool's cache, bounded for a long-lived serve. */
 const verifiedIds = new Set<string>();
 const MAX_VERIFIED_IDS = 10_000;
 
@@ -150,7 +153,10 @@ const MAX_VERIFIED_IDS = 10_000;
 function verifiedEvent(event: Event): boolean {
 	try {
 		if (verifiedIds.has(event.id)) {
-			return true;
+			// The cache vouches for the SIGNATURE made over this id, not for
+			// whatever content this frame carries: re-hash so a relay that takes
+			// a real event's id+sig and mutates the content is still rejected.
+			return getEventHash(event) === event.id;
 		}
 		if (!verifyEvent(event)) {
 			return false;
