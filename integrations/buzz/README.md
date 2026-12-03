@@ -50,8 +50,11 @@ The `agx` CLI wires this in as `agx room create|staff|post|close|list` and `agx 
   posts a directed line; `ctx.spawn(capability, payload, { peer })` runs a real
   1:1 subtask via `AgxClient.request` and returns its result. Only the
   coordination around a spawn enters the room, never the payload.
-- Room serves use `maxConcurrentTasks: 2` so a handler awaiting a delegated result does
-  not block the task pump that must receive it.
+- A handler awaiting a spawned result does not hold its concurrency slot (the
+  client releases it for the wait and re-acquires before the handler resumes),
+  so a subtask routed back to the same serve can always be scheduled; room
+  serves keep one spare slot (`maxConcurrentTasks: 2`) for their overlapping
+  tasks.
 
 For the full interconnection guide (relay setup, TLS proxy, demo scripts and a manual CLI walkthrough), see [`docs/buzz.md`](../../docs/buzz.md).
 

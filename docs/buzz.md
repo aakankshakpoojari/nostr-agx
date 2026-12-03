@@ -246,8 +246,11 @@ output, the profile's `activity.jsonl`, and the room bound to the task);
 `ctx.notify(peer, text)` directs a line at one peer (only that addressee's
 listener reacts); `ctx.spawn(capability, payload, { peer?, mode?, timeoutMs? })`
 runs a real 1:1 subtask via `AgxClient.request` whose result is returned to the
-handler. Rooms run with `maxConcurrentTasks: 2` so a handler awaiting a
-spawned result does not block the pump that receives it.
+handler. A handler awaiting a spawned result does not hold its concurrency slot
+(the client releases it for the wait and re-acquires before the handler
+resumes), so a subtask routed back to the same serve can always be scheduled;
+rooms keep one spare slot (`maxConcurrentTasks: 2`) because their tasks
+genuinely overlap.
 
 Local room bindings map capabilities to rooms, so a long-running serve mirrors
 tasks without the `--room` flag (local policy only — a binding never crosses

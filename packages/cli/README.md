@@ -396,9 +396,12 @@ the profile's `activity.jsonl`, and posted into the room bound to the task);
 listener reacts); `ctx.spawn(capability, payload, opts?)` runs a real 1:1
 subtask via `AgxClient.request` whose result is returned to the handler.
 `ctx.log` is broadcast — a line that expects an answer or action from
-one peer is `ctx.notify`. Serves with rooms (or `--spawn-new`) enable
-`maxConcurrentTasks: 2` so a handler awaiting a spawned result does not block
-the pump that receives it.
+one peer is `ctx.notify`. A handler awaiting a spawned result does not hold
+its concurrency slot (the client releases it for the wait and re-acquires
+before the handler resumes), so spawning works even at the default
+concurrency of 1 — a subtask routed back to the same serve can always be
+scheduled. Serves with rooms (or `--spawn-new`) keep one spare slot
+(`maxConcurrentTasks: 2`) anyway, because a room's tasks genuinely overlap.
 
 `ctx.spawn` resolves WHO does the work:
 

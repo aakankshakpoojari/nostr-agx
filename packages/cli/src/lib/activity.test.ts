@@ -65,7 +65,14 @@ describe("ActivityHub", () => {
 		const dispatcher = vi.fn(async () => ({ ok: true }));
 		hub.setDispatcher(dispatcher);
 		await expect(ctx.spawn("invoice.audit", { ref: "x" }, { peer: "p" })).resolves.toEqual({ ok: true });
-		expect(dispatcher).toHaveBeenCalledWith("invoice.audit", { ref: "x" }, { peer: "p" });
+		// A task-context spawn names the task it parks: the client releases that
+		// task's concurrency slot for the wait.
+		expect(dispatcher).toHaveBeenCalledWith(
+			"invoice.audit",
+			{ ref: "x" },
+			{ peer: "p" },
+			{ from: "a".repeat(64), taskId: "t-1" },
+		);
 	});
 
 	it("dispatch resolves a peerless spawn through the capability resolver", async () => {
@@ -74,7 +81,21 @@ describe("ActivityHub", () => {
 		hub.setDispatcher(dispatcher);
 		hub.setDispatchResolver(async (capability) => (capability === "invoice.audit" ? "f".repeat(64) : null));
 		await expect(hub.dispatch("invoice.audit", {})).resolves.toBe("result");
-		expect(dispatcher).toHaveBeenCalledWith("invoice.audit", {}, { peer: "f".repeat(64) });
+		expect(dispatcher).toHaveBeenCalledWith("invoice.audit", {}, { peer: "f".repeat(64) }, undefined);
+	});
+
+	it("a spawn made inside a task tells the dispatcher which task it parks", async () => {
+		const hub = new ActivityHub([]);
+		const dispatcher = vi.fn(async () => "result");
+		hub.setDispatcher(dispatcher);
+		const ctx = createActivityContext({ hub, task: { taskId: "t-1", from: "a".repeat(64) } });
+		await expect(ctx.spawn("invoice.audit", { ref: "x" }, { peer: "p" })).resolves.toBe("result");
+		expect(dispatcher).toHaveBeenCalledWith(
+			"invoice.audit",
+			{ ref: "x" },
+			{ peer: "p" },
+			{ from: "a".repeat(64), taskId: "t-1" },
+		);
 	});
 
 	it("`existing` without a candidate is an error; `auto` falls back to the provider", async () => {
@@ -95,7 +116,7 @@ describe("ActivityHub", () => {
 		});
 		// auto: nothing existing → created on demand, task runs, teardown runs.
 		await expect(hub.dispatch("invoice.audit", {})).resolves.toBe("made");
-		expect(dispatcher).toHaveBeenLastCalledWith("invoice.audit", {}, { peer: "npub1spawned" });
+		expect(dispatcher).toHaveBeenLastCalledWith("invoice.audit", {}, { peer: "npub1spawned" }, undefined);
 		expect(stop).toHaveBeenCalled();
 	});
 

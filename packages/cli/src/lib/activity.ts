@@ -68,11 +68,15 @@ export interface SpawnOptions {
 	timeoutMs?: number;
 }
 
-/** How `ctx.spawn` executes a subtask — `AgxClient.request` in serve. */
+/** How `ctx.spawn` executes a subtask — `AgxClient.request` in serve. The
+ * fourth argument is the inbound task the spawn is made from (undefined for a
+ * spawn from outside any task, e.g. a `room.message` hook), so the client can
+ * park that task's concurrency slot for the wait. */
 export type ActivityDispatcher = (
 	capability: string,
 	payload: Record<string, unknown>,
 	opts?: SpawnOptions,
+	parent?: { from: string; taskId: string },
 ) => Promise<unknown>;
 
 /** Resolve a capability to a peer hex pubkey, or null when nothing serves it
@@ -138,20 +142,21 @@ export class ActivityHub {
 		payload: Record<string, unknown>,
 		opts?: SpawnOptions,
 		extra: ActivitySink[] = [],
+		parent?: { from: string; taskId: string },
 	): Promise<unknown> {
 		const mode: SpawnMode = opts?.mode ?? "auto";
 		// A pinned peer wins over every mode: the handler said WHO.
 		if (opts?.peer) {
-			return this.request(opts.peer, capability, payload, opts, extra);
+			return this.request(opts.peer, capability, payload, opts, extra, parent);
 		}
 		if (mode === "new") {
-			return this.spawnNew(capability, payload, opts, extra);
+			return this.spawnNew(capability, payload, opts, extra, parent);
 		}
 		await this.emit({ level: "info", text: `dispatch: looking for an agent serving "${capability}"` }, extra);
 		const peer = this.resolver ? await this.resolver(capability) : null;
 		if (peer) {
 			await this.emit({ level: "info", text: `dispatch: ${capability} → ${toDisplayNpub(peer)}` }, extra);
-			return this.request(peer, capability, payload, opts, extra);
+			return this.request(peer, capability, payload, opts, extra, parent);
 		}
 		if (mode === "existing") {
 			await this.emit({ level: "info", text: `dispatch: nothing serves "${capability}"` }, extra);
@@ -174,6 +179,7 @@ export class ActivityHub {
 		payload: Record<string, unknown>,
 		opts?: SpawnOptions,
 		extra: ActivitySink[] = [],
+		parent?: { from: string; taskId: string },
 	): Promise<unknown> {
 		if (!this.provider) {
 			throw new Error('ctx.spawn mode "new" needs a SpawnProvider (serve --spawn-new)');
@@ -194,7 +200,7 @@ export class ActivityHub {
 			extra,
 		);
 		try {
-			return await this.request(agent.npub, capability, payload, opts, extra);
+			return await this.request(agent.npub, capability, payload, opts, extra, parent);
 		} finally {
 			await this.emit({ level: "info", text: `dispatch: sub-agent for "${capability}" released` }, extra);
 			await agent.stop().catch(() => undefined);
@@ -207,12 +213,13 @@ export class ActivityHub {
 		payload: Record<string, unknown>,
 		opts?: SpawnOptions,
 		extra: ActivitySink[] = [],
+		parent?: { from: string; taskId: string },
 	): Promise<unknown> {
 		if (!this.dispatcher) {
 			throw new Error("ctx.spawn is unavailable: serve did not bind an AGX dispatcher");
 		}
 		try {
-			return await this.dispatcher(capability, payload, { ...opts, peer });
+			return await this.dispatcher(capability, payload, { ...opts, peer }, parent);
 		} catch (error) {
 			await this.emit(
 				{ level: "info", text: `dispatch: ${capability} subtask on ${toDisplayNpub(peer)} failed` },
@@ -244,7 +251,17 @@ export function createActivityContext(options: {
 			capability: string,
 			payload: Record<string, unknown>,
 			opts?: SpawnOptions,
-		): Promise<T> => (await hub.dispatch(capability, payload, opts, extra)) as T,
+		): Promise<T> =>
+			(await hub.dispatch(
+				capability,
+				payload,
+				opts,
+				extra,
+				// The task this spawn is made from, so the client can park its
+				// concurrency slot for the wait. Outside a task (a `room.message`
+				// hook) there is nothing to park.
+				taskId ? { from: options.task.from, taskId } : undefined,
+			)) as T,
 	};
 }
 

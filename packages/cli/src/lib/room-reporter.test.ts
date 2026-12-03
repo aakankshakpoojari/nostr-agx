@@ -143,7 +143,7 @@ describe("RoomStatusReporter", () => {
 		await expect(ctx.spawn("invoice.audit", { ref: "x" }, { peer: "p" })).resolves.toEqual({ ok: true });
 		expect(published[0]?.tags).toContainEqual(["status", "working"]);
 		expect(published[1]?.tags).toContainEqual(["status", "agent"]);
-		expect(dispatcher).toHaveBeenCalledWith("invoice.audit", { ref: "x" }, { peer: "p" });
+		expect(dispatcher).toHaveBeenCalledWith("invoice.audit", { ref: "x" }, { peer: "p" }, { from: task.from, taskId: task.taskId });
 	});
 
 	it("a handler's log line is coordination, not a task-state change", async () => {

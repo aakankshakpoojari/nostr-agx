@@ -445,10 +445,11 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		logger,
 		identity: { org: profile.org ?? undefined, nip05: profile.nip05 },
 		startCursor: state.cursor,
-		// A room handler can `ctx.delegate(...)` to a sub-agent and AWAIT its
-		// result. With the default concurrency of 1 this pump waits for the
-		// handler to finish, so it would never see the delegated result — a
-		// deadlock. Room serves get one spare slot; ordinary serves are unchanged.
+		// A handler that awaits a delegated result no longer holds its slot (the
+		// client parks it for the wait, see `AgxClient.request`'s `spawnOf`), so
+		// spawning works even at the default concurrency of 1. Room serves keep
+		// one spare slot anyway: a room's tasks genuinely overlap, and a second
+		// task should not queue behind a slow one.
 		maxConcurrentTasks: boundReporters.length > 0 || options.spawnNew ? 2 : undefined,
 		// The sentinel, never `() => true` — the SPEC treats open access as a
 		// deliberate opt-in, and the literal is what makes that legible.
@@ -601,8 +602,12 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	// normal 1:1 task uses — a pinned `{ peer }`, a capability resolved by the
 	// Agent-Card scan, or an agent created on demand (`--spawn-new`). Only the
 	// coordination around a spawn reaches the activity sinks, never the payload.
-	activityHub.setDispatcher(async (capability, payload, opts) =>
-		client.request(opts?.peer!, capability, payload, opts),
+	// The fourth argument names the task the spawn is made from, so the client
+	// releases that task's slot while its handler waits for the subtask — a
+	// subtask served by this same serve can then be scheduled, and parked
+	// parents never eat the pool under load.
+	activityHub.setDispatcher(async (capability, payload, opts, parent) =>
+		client.request(opts?.peer!, capability, payload, { ...opts, spawnOf: parent }),
 	);
 	// Dispatch (`existing`): the card scan runs on this profile's relays, and
 	// THIS serve's allowlist is the decision — discovery finds candidates,
