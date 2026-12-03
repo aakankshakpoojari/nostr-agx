@@ -37,12 +37,11 @@ This is not the NIP-AGX protocol. That is [`packages/core/SPEC.md`](../core/SPEC
 `listings:read`, `listings:write`, `domains:read`, `domains:write`, `tailnets:mint`
 
 - `:write` does not imply `:read`.
-- `tailnets:mint` covers the tailnet procedures of §1.11. agx 0.8 and later
-  request it with every login; a server that predates §1.11 answers 400
-  `invalid_scope` for the extended request, and agx then retries the code
-  request without it (§1.2), so the login proceeds with the four core scopes
-  and `agx tailscale enable --ellaworx` refuses until a login on a server
-  that grants the scope (§1.9).
+- `tailnets:mint` covers the tailnet procedures of §1.11. agx requests it with
+  every login; a server that predates §1.11 refuses the extended request with
+  `invalid_scope` (§1.2), and agx then retries the code request without it, so
+  the login proceeds with the four core scopes and `agx tailscale enable
+  --ellaworx` refuses until a login on a server that grants the scope (§1.9).
 - On the wire a scope string is space-delimited, in canonical order.
 
 **User code** format: `^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$`. Clients display it verbatim and do not validate it strictly.
