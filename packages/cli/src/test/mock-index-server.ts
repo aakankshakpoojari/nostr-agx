@@ -25,6 +25,7 @@ export const CONTRACT = JSON.parse(
 export interface ContractFixture {
 	scopes: string[];
 	deviceCode: {
+		request: Record<string, unknown>;
 		response: Record<string, unknown>;
 		legacyExpiresIn: number;
 		errors: Record<string, MockResponse>;

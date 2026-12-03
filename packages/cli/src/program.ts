@@ -867,6 +867,8 @@ export function buildProgram(): Command {
 			]),
 		)
 		.option("--oauth-api-base-url <url>", "Tailscale API base for minting a key")
+		.option("--ellaworx", "mint an OAuth client for this org's Ellaworx tailnet with the stored login key (no manual secret)")
+		.option("--tailnet <name>", "--ellaworx: which tailnet assignment to mint for (name or id; prompted when there are several)")
 		.option("--tag <tag...>", "tag for a minted key (repeatable, default tag:agx-agent)")
 		.option("--hostname <name>", "hostname to request from Tailscale")
 		.option("--state-dir <path>", "persistent tsnet state dir (default: fresh dir under AGX_HOME per run)")
