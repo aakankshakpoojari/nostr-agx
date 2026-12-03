@@ -91,7 +91,12 @@ What agx does with the answer:
 
 - It requires `device_code`, `user_code`, `verification_uri` and a positive `expires_in`. If `verification_uri_complete` is absent it builds `{verification_uri}?code={user_code}`. If `interval` is absent it uses 5.
 - **No `scope` in the answer: agx stops before showing a code (exit 6).** A server that does not echo the scope would issue an unscoped key that never expires.
-- **A 400 `invalid_scope` for the request that includes `tailnets:mint`: agx retries once without it** (§1.1), so a login against a server that predates §1.11 still succeeds with the four core scopes. Any other `invalid_scope` ends the run.
+- **A refusal that blames the requested scope for the request that includes
+  `tailnets:mint`: agx retries once without it** (§1.1), so the login proceeds
+  with the four core scopes. That is any 4xx whose `error` is `invalid_scope`
+  or `unsupported_scope`, or whose `error_description` names a scope: the
+  index answers 400 `invalid_scope`, and a non-standard shape must not fail
+  every login. Any other refusal ends the run.
 - **A `verification_uri` or `verification_uri_complete` on another origin than base: agx stops before showing a code (exit 6).** A login code is only ever entered on the server being logged in to.
 - 429 is exit 6, and the message quotes `Retry-After` (seconds or an HTTP date). A 5xx or an unreachable server is exit 5. Any other non-200 answer, or a body that is not a JSON object, is exit 6; agx prints `error` and `error_description` with control characters removed and cut to 200 characters.
 
@@ -416,7 +421,7 @@ Only one agx process polls a code at a time (a lock file beside `pending-login.j
 - A successful login removes the profile's 0.3 key from `config.json` and says so on stderr. It does not revoke that key.
 - `AGX_API_KEY`, when set, still takes precedence over a login for every other command. `agx login` and `agx logout` print a reminder.
 
-**A server that predates `tailnets:mint` (before §1.11).** The code request that includes it gets 400 `invalid_scope`; agx retries once without the scope (§1.2), so the login still succeeds with the four core scopes. `agx tailscale enable --ellaworx` refuses (exit 4) and says to re-run `agx login` until a login on a server that grants the scope is stored.
+**A server that predates `tailnets:mint` (before §1.11).** The code request that includes it gets refused; whatever shape the refusal takes, agx retries once without the scope (§1.2), so the login still succeeds with the four core scopes. `agx tailscale enable --ellaworx` refuses (exit 4) and says to re-run `agx login` until a login on a server that grants the scope is stored.
 
 ### 1.10 Contract fixture
 

@@ -39,9 +39,10 @@ export const AGX_CORE_SCOPES = [
 	"domains:write",
 ] as const;
 /** The extra scope `agx tailscale enable --ellaworx` needs (LOGIN-CONTRACT.md
- * §1.11). A server that predates it answers 400 `invalid_scope` for the
- * extended request, and agx then retries the code request without it, so
- * logins keep working everywhere (§1.2). */
+ * §1.11). A server that predates it refuses the extended request — per the
+ * contract with 400 `invalid_scope`, and the index answers exactly that — and
+ * agx then retries the code request without it, so logins keep working
+ * everywhere (§1.2). */
 export const TAILNETS_MINT_SCOPE = "tailnets:mint";
 /** Canonical order (LOGIN-CONTRACT.md §1.1). */
 export const AGX_SCOPES = [...AGX_CORE_SCOPES, TAILNETS_MINT_SCOPE] as const;
@@ -285,6 +286,24 @@ export function retryAfterSeconds(
 		: null;
 }
 
+/** Does this answer refuse the request because of its scope? The contract
+ * names 400 `invalid_scope` (LOGIN-CONTRACT.md §1.2) and the index answers
+ * exactly that; anything else that blames the scope — a non-standard error
+ * code, another 4xx status, or an error description that names a scope —
+ * means the same thing, and one such server must not break every login.
+ * Non-JSON answers and non-4xx statuses blame nothing. */
+function scopeRefusal(response: RawResponse): boolean {
+	if (response.status < 400 || response.status > 499) {
+		return false;
+	}
+	const error = response.body?.error;
+	if (error === "invalid_scope" || error === "unsupported_scope") {
+		return true;
+	}
+	const description = sanitizeServerText(response.body?.error_description);
+	return description !== null && /\bscopes?\b/i.test(description);
+}
+
 /**
  * `POST {base}/api/auth/device/code` (LOGIN-CONTRACT.md §1.2).
  *
@@ -301,11 +320,14 @@ export async function requestDeviceCode(
 	const deps = resolveDeps(partialDeps);
 
 	const host = new URL(base).host;
-	// A server that predates `tailnets:mint` refuses the extended scope with
-	// 400 `invalid_scope` (LOGIN-CONTRACT.md §1.2); retry once without it, so
-	// a login against such a server still succeeds — with the four core
-	// scopes, and `agx tailscale enable --ellaworx` refuses until the next
-	// login on a server that grants it (§1.9).
+	// A server that predates `tailnets:mint` refuses the extended request
+	// (LOGIN-CONTRACT.md §1.2). The contract calls it 400 `invalid_scope`, and
+	// the index answers exactly that, but any refusal that blames the scope
+	// means the same: retry once without it, so a server's non-standard shape
+	// (another status, another error code, a description naming the scope)
+	// cannot fail every login. A refusal that does not blame the scope —
+	// an unknown client, a bad org hint — is an error as before (§1.2), and
+	// one that names the scopes agx always asks for ends the run too.
 	let scope = request.scope;
 	let response: RawResponse;
 	for (;;) {
@@ -325,9 +347,8 @@ export async function requestDeviceCode(
 			);
 		}
 		if (
-			response.status === 400 &&
-			response.body?.error === "invalid_scope" &&
-			scope.split(/\s+/).includes(TAILNETS_MINT_SCOPE)
+			scope.split(/\s+/).includes(TAILNETS_MINT_SCOPE) &&
+			scopeRefusal(response)
 		) {
 			scope = AGX_CORE_SCOPE_STRING;
 			continue;

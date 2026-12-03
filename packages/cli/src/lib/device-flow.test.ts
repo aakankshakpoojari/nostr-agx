@@ -125,6 +125,17 @@ describe("requestDeviceCode", () => {
 		hostLabel: "alices-mbp",
 	};
 
+	it("requests the §1.1 scope string on the wire, tailnets:mint included", () => {
+		// Pinned as a literal, not compared against the constants, so a change
+		// to what `agx login` asks for cannot slip through unnoticed.
+		expect(AGX_SCOPE_STRING).toBe(
+			"listings:read listings:write domains:read domains:write tailnets:mint",
+		);
+		expect(AGX_CORE_SCOPE_STRING).toBe(
+			"listings:read listings:write domains:read domains:write",
+		);
+	});
+
 	it("posts the LOGIN-CONTRACT.md §1.2 fields as JSON, without following redirects", async () => {
 		const h = harness([{ status: 200, body: CONTRACT.deviceCode.response }]);
 		const result = await requestDeviceCode(
@@ -182,6 +193,68 @@ describe("requestDeviceCode", () => {
 		expect(result.scope).toBe(
 			"listings:read listings:write domains:read domains:write",
 		);
+	});
+
+	it.each([
+		[
+			"invalid_scope on a status other than 400",
+			{ status: 403, body: { error: "invalid_scope" } },
+		],
+		[
+			"a non-standard error code whose description names the scope",
+			{
+				status: 422,
+				body: {
+					error: "unsupported_scope_request",
+					error_description: "Unknown scope tailnets:mint",
+				},
+			},
+		],
+		[
+			"invalid_request whose description blames the scope",
+			{
+				status: 400,
+				body: {
+					error: "invalid_request",
+					error_description: "the tailnets:mint scope is not supported here",
+				},
+			},
+		],
+	])("retries without tailnets:mint when the refusal blames the scope with %s", async (_label, refusal) => {
+		// LOGIN-CONTRACT.md §1.2: the contract's shape is 400 invalid_scope,
+		// but any refusal that blames the scope means the same thing, so one
+		// server's dialect must not fail every login. One retry only: the
+		// core scopes, and any refusal of those ends the run as before.
+		const h = harness([
+			refusal as Scripted,
+			{
+				status: 200,
+				body: { ...CONTRACT.deviceCode.response, scope: AGX_CORE_SCOPE_STRING },
+			},
+		]);
+		const result = await requestDeviceCode(BASE, request, h.deps);
+		expect(h.requests).toHaveLength(2);
+		expect(h.requests[0]?.body).toMatchObject({ scope: `${AGX_SCOPE_STRING}` });
+		expect((h.requests[1]?.body as { scope: string }).scope).toBe(AGX_CORE_SCOPE_STRING);
+		expect(result.scope).toBe(AGX_CORE_SCOPE_STRING);
+	});
+
+	it("does not retry a refusal that does not blame the scope", async () => {
+		for (const refusal of [
+			{ status: 401, body: { error: "invalid_client" }, exit: EXIT.remote },
+			{
+				status: 400,
+				body: { error: "invalid_request", error_description: "org_hint is not a well-formed slug" },
+				exit: EXIT.remote,
+			},
+			{ status: 500, body: { error: "invalid_scope" }, exit: EXIT.network },
+			{ status: 400, raw: "<html>refused</html>", exit: EXIT.remote },
+		]) {
+			const h = harness([refusal]);
+			const error = await exitOf(requestDeviceCode(BASE, request, h.deps));
+			expect(error.exitCode).toBe(refusal.exit);
+			expect(h.requests).toHaveLength(1);
+		}
 	});
 
 	it("does not retry invalid_scope for a scope that never included tailnets:mint", async () => {
