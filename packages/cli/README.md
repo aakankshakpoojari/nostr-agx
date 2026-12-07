@@ -704,9 +704,9 @@ becomes `failed` with `outcome_not_retained`.
 
 The gateway records an operation before publishing it, then keeps its task ID, original peer and
 absolute deadline while it waits. After a planned restart, a stored background or idempotent operation
-can accept the genuine result before that deadline without publishing another task. Results received
-while the gateway was fully down are not guaranteed: the requester does not yet have its own durable
-cursor. An operation interrupted during its publish boundary, or a legacy operation without waiting
+can accept the genuine result before that deadline without publishing another task. The requester
+also keeps its own durable poll cursor and replay store, so results received while the gateway was
+down are recovered on restart as long as they are still within relay retention. An operation interrupted during its publish boundary, or a legacy operation without waiting
 correlation, gets `409 result_unknown` instead of executing possibly duplicate work. Check the remote
 agent's effects before using a different key. Validation and card-resolution failures that prove no
 task was sent are not retained for synchronous callers, so the same key can retry after the cause is

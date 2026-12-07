@@ -3,8 +3,8 @@ import { dirname } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sandbox } from "../test/helpers.js";
 import { AgxCliError, EXIT } from "./errors.js";
-import { seenPath, statePath } from "./paths.js";
-import { FileSeenStore, loadState, updateState } from "./state.js";
+import { gatewayRequesterSeenPath, gatewayRequesterStatePath, seenPath, statePath } from "./paths.js";
+import { FileSeenStore, loadRequesterState, loadState, updateState } from "./state.js";
 
 const DAY = 24 * 60 * 60;
 
@@ -240,6 +240,47 @@ describe("a state file the CLI cannot read", () => {
 				statePath("odd name"),
 			);
 			expect(stateError.remediation).toContain("--profile 'odd name' --json inbox");
+		});
+	});
+
+	describe("loadRequesterState", () => {
+		it("starts at cursor 0 when no file exists and loads a valid file", () => {
+			expect(loadRequesterState("default")).toEqual({ version: 1, cursor: 0 });
+			plant(
+				gatewayRequesterStatePath("default"),
+				JSON.stringify({ version: 1, cursor: 12345 }),
+			);
+			expect(loadRequesterState("default")).toEqual({ version: 1, cursor: 12345 });
+		});
+
+		it("refuses invalid JSON or a newer version without overwriting", () => {
+			plant(gatewayRequesterStatePath("default"), "{");
+			refusal(() => loadRequesterState("default"), gatewayRequesterStatePath("default"));
+
+			const future = JSON.stringify({ version: 2, cursor: 999 });
+			plant(gatewayRequesterStatePath("default"), future);
+			refusal(() => loadRequesterState("default"), gatewayRequesterStatePath("default"));
+			expect(readFileSync(gatewayRequesterStatePath("default"), "utf8")).toBe(future);
+		});
+
+		it("supports an isolated FileSeenStore path for the gateway requester", () => {
+			const requesterSeenPath = gatewayRequesterSeenPath("default");
+			const now = Math.floor(Date.now() / 1000);
+			plant(
+				requesterSeenPath,
+				JSON.stringify({
+					version: 2,
+					entries: [{ id: "req-event-1", seenAt: now }],
+					failures: {},
+				}),
+			);
+			const inboxSeen = new FileSeenStore("default");
+			const requesterSeen = new FileSeenStore("default", {
+				path: requesterSeenPath,
+				cursor: now,
+			});
+			expect(inboxSeen.has("req-event-1")).toBe(false);
+			expect(requesterSeen.has("req-event-1")).toBe(true);
 		});
 	});
 });

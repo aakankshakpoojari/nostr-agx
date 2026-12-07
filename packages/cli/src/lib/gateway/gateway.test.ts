@@ -857,6 +857,43 @@ describe("agx gateway: outbound", () => {
 		expect(pendingRuns).toBe(1);
 	}, 45_000);
 
+	it("recovers a task result published while the gateway was down", async () => {
+		const reviewer = await peer({ authorize: "accept-all", maxConcurrentTasks: 2 });
+		let runs = 0;
+		let release: () => void = () => undefined;
+		reviewer.client.handle("invoice.offline-result", async () => {
+			runs += 1;
+			await new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			return { run: runs, offline: true };
+		});
+		const body = JSON.stringify({ peer: reviewer.npub, capability: "invoice.offline-result", timeoutSec: 30 });
+		const pending = api("/v1/tasks", {
+			method: "POST",
+			headers: { "idempotency-key": "restart-offline-result" },
+			body,
+		});
+		pending.catch(() => undefined);
+		await waitForPeer(() => runs === 1, reviewer.client);
+		await gateway.close();
+		await pending.catch(() => undefined);
+
+		// Peer completes and publishes the result while the gateway is completely offline.
+		release();
+		await reviewer.client.tasksSettled();
+
+		gateway = await startGateway(gatewayOptions());
+		const retry = await api("/v1/tasks", {
+			method: "POST",
+			headers: { "idempotency-key": "restart-offline-result" },
+			body,
+		});
+		expect(retry.status).toBe(200);
+		expect(await json(retry)).toMatchObject({ status: "completed", output: { run: 1, offline: true } });
+		expect(runs).toBe(1);
+	}, 45_000);
+
 	it("keeps the idempotency key when a recovered task's peer failure text reads like a local error", async () => {
 		// The recovered path's twin of the live-path test: read as this gateway's
 		// "payload exceeds" error, the peer's words would give a retryable 413, free

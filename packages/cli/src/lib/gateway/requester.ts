@@ -5,6 +5,7 @@ import {
 	type AgxTransport,
 	type PendingRequestStore,
 	type RecoveredPendingRequest,
+	type SeenStore,
 	type TaskStatusUpdate,
 } from "@nostr-agx/core";
 import { MAX_WRAP_BACKDATE_SEC } from "@nostr-agx/nostr";
@@ -17,6 +18,21 @@ function nowSec(): number {
 	return Math.floor(Date.now() / 1000);
 }
 
+export interface RequesterCursorStore {
+	load(): number;
+	save(cursor: number): void;
+}
+
+export interface RequesterSeenStore extends SeenStore {
+	holdFor?(cursor: number): void;
+	flush?(): void;
+}
+
+export interface RequesterOptions {
+	seen?: RequesterSeenStore;
+	cursorStore?: RequesterCursorStore;
+}
+
 /**
  * The client the gateway sends task requests through.
  *
@@ -24,14 +40,15 @@ function nowSec(): number {
  * inbox, because that one waits for a webhook while it runs a task: a workflow
  * answering a task that itself requests another agent's task through this
  * gateway would otherwise wait on a result that inbox cannot read until the
- * workflow returns. Stored operations use durable correlation; recovery still
- * starts from now, so results received while the gateway was fully down are not
- * guaranteed until the requester gets its own durable cursor (S-14b).
+ * workflow returns. Stored operations use durable correlation with a dedicated
+ * durable requester cursor and replay store so results arriving while the
+ * gateway was down can be recovered on restart.
  */
 export class Requester {
 	private waiting = 0;
 	private polling = false;
 	private client: AgxClient;
+	private cursor: number;
 	private lastPolledSec = nowSec();
 	private stopped = false;
 
@@ -40,15 +57,18 @@ export class Requester {
 		private readonly logger?: AgxLogger,
 		private readonly pendingRequests?: PendingRequestStore,
 		private readonly maxRestoredRequests = MAX_TASK_OPERATIONS_IN_FLIGHT + MAX_BACKGROUND_TASKS_IN_FLIGHT,
+		private readonly options: RequesterOptions = {},
 	) {
+		this.cursor = this.options.cursorStore?.load() ?? 0;
 		this.client = this.newClient();
 	}
 
 	private newClient(): AgxClient {
 		return new AgxClient({
 			transport: this.transport,
+			seen: this.options.seen,
 			logger: this.logger,
-			startCursor: nowSec(),
+			startCursor: this.cursor > 0 ? this.cursor : nowSec(),
 			pendingRequests: this.pendingRequests,
 			maxRestoredRequests: this.maxRestoredRequests,
 		});
@@ -81,6 +101,9 @@ export class Requester {
 		onTaskStatus?: (update: TaskStatusUpdate) => void | Promise<void>,
 	): Promise<unknown> {
 		if (this.waiting === 0 && nowSec() - this.lastPolledSec > MAX_WRAP_BACKDATE_SEC) {
+			this.cursor = nowSec();
+			this.options.seen?.holdFor?.(this.cursor);
+			this.persistCursor(true);
 			this.client = this.newClient();
 			this.lastPolledSec = nowSec();
 		}
@@ -127,6 +150,20 @@ export class Requester {
 	async stop(): Promise<void> {
 		this.stopped = true;
 		await this.client.stop({ preservePending: true });
+		this.persistCursor(true);
+	}
+
+	private persistCursor(saveCursor: boolean): void {
+		try {
+			this.options.seen?.flush?.();
+			if (saveCursor && this.cursor > 0) {
+				this.options.cursorStore?.save(this.cursor);
+			}
+		} catch (error) {
+			this.logger?.warn?.("AGX gateway: requester state could not be saved", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
 	}
 
 	private poll(): void {
@@ -138,11 +175,19 @@ export class Requester {
 			try {
 				while (this.waiting > 0 && !this.stopped) {
 					await new Promise((resolve) => setTimeout(resolve, RESULT_POLL_MS));
-					await this.client.pump().catch((error: unknown) =>
+					const res = await this.client.pump().catch((error: unknown) => {
 						this.logger?.warn?.("AGX gateway: result poll failed; retrying", {
 							error: error instanceof Error ? error.message : String(error),
-						}),
-					);
+						});
+						return null;
+					});
+					if (res?.complete) {
+						this.cursor = res.cursor;
+						this.options.seen?.holdFor?.(this.cursor);
+					}
+					if (res) {
+						this.persistCursor(Boolean(res.complete));
+					}
 					this.lastPolledSec = nowSec();
 				}
 			} finally {

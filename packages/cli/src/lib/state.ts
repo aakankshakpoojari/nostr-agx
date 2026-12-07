@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { DEFAULT_SEEN_RETENTION_SEC, type SeenStore } from "@nostr-agx/core";
 import { z } from "zod";
 import { AgxCliError, EXIT } from "./errors.js";
-import { seenPath, statePath, writePrivateJson, writePrivateText } from "./paths.js";
+import { seenPath, statePath, gatewayRequesterStatePath, writePrivateJson, writePrivateText } from "./paths.js";
 
 /**
  * Durable poll state for `agx serve`.
@@ -33,6 +33,14 @@ const stateSchema = z.object({
 });
 
 export type AgxState = z.infer<typeof stateSchema>;
+
+const requesterStateSchema = z.object({
+	version: z.literal(1).default(1),
+	/** Unix seconds. 0 means "no prior requester poll". */
+	cursor: z.number().default(0),
+});
+
+export type AgxRequesterState = z.infer<typeof requesterStateSchema>;
 
 type StateFileKind = "state" | "seen";
 
@@ -142,6 +150,33 @@ export function updateState(
 	return next;
 }
 
+export function loadRequesterState(profile: string): AgxRequesterState {
+	const path = gatewayRequesterStatePath(profile);
+	if (!existsSync(path)) {
+		return requesterStateSchema.parse({});
+	}
+	const parsed = requesterStateSchema
+		.extend({ version: z.literal(1) })
+		.safeParse(readJsonFile(profile, path, "state"));
+	if (!parsed.success) {
+		throw new AgxCliError(
+			`${path} could not be used (unexpected contents or a newer version), so agx will not use or replace it.`,
+			{
+				exitCode: EXIT.config,
+				remediation: `If a newer agx wrote it, use that agx. If it is damaged, move it aside so the gateway requester starts from a fresh cursor:\n    mv ${shellQuote(path)} ${shellQuote(`${path}.bad`)}`,
+			},
+		);
+	}
+	return parsed.data;
+}
+
+export function saveRequesterState(
+	profile: string,
+	state: AgxRequesterState,
+): void {
+	writePrivateJson(gatewayRequesterStatePath(profile), state);
+}
+
 const seenEntrySchema = z.object({ id: z.string(), seenAt: z.number() });
 
 /** v2: each id with the time it was recorded, so retention is by age. */
@@ -190,9 +225,12 @@ export class FileSeenStore implements SeenStore {
 	/** The host's poll cursor (unix seconds); see {@link holdFor}. */
 	private cursor: number;
 
-	constructor(profile: string) {
-		this.path = seenPath(profile);
-		this.cursor = loadState(profile).cursor;
+	constructor(
+		profile: string,
+		options?: { path?: string; cursor?: number },
+	) {
+		this.path = options?.path ?? seenPath(profile);
+		this.cursor = options?.cursor ?? loadState(profile).cursor;
 		if (!existsSync(this.path)) {
 			this.seenAt = new Map();
 			this.failures = {};
