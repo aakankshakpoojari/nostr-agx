@@ -18,7 +18,6 @@ const ESCAPE_REASON = "blocked: \u001b[31mred\u001b]0;title\u0007";
 /** The same reason as it should be printed: each control character replaced by U+FFFD. */
 const PRINTED_REASON = "blocked: \uFFFD[31mred\uFFFD]0;title\uFFFD";
 const PLAIN_REASON = "blocked: rate-limited, try again later";
-const REMEMBERED_SECRET = "ela_SERVERELAYREFUSALCANARY";
 
 // biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point.
 const CONTROL_CHARACTER = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/;
@@ -128,12 +127,13 @@ describe("agx serve, when the relay refuses its reply", () => {
 	});
 
 	it.each(["environment", "stored credential"])("redacts a secret from the %s without dropping the rest of the refusal", async (source) => {
+		const secret = source === "environment" ? "ela_SERVEENVRELAYREFUSALCANARY" : "ela_SERVESTOREDRELAYREFUSALCANARY";
 		if (source === "environment") {
-			process.env.AGX_API_KEY = REMEMBERED_SECRET;
+			process.env.AGX_API_KEY = secret;
 		} else {
 			setCredential("default", {
 				apiBaseUrl: "https://app.ellaworks.ai",
-				apiKey: REMEMBERED_SECRET,
+				apiKey: secret,
 				apiKeyId: null,
 				source: "login",
 				clientId: "agx",
@@ -144,7 +144,7 @@ describe("agx serve, when the relay refuses its reply", () => {
 				createdAt: new Date(0).toISOString(),
 			});
 		}
-		(await startRelayHoldingOneMessage()).refuseWith(`blocked: ${REMEMBERED_SECRET}\nRECV forged; try again later`);
+		(await startRelayHoldingOneMessage()).refuseWith(`blocked: ${secret}\nRECV forged; try again later`);
 
 		const run = await agx("serve", "--once", "--no-tasks");
 
@@ -152,7 +152,7 @@ describe("agx serve, when the relay refuses its reply", () => {
 		expect(replyFailedLines(run.stdout)).toEqual([
 			`REPLY failed: ${relay?.url}: blocked: [redacted]\uFFFDRECV forged; try again later`,
 		]);
-		expect(run.stdout).not.toContain(REMEMBERED_SECRET);
+		expect(run.stdout).not.toContain(secret);
 		expect(run.stdout).not.toMatch(/^RECV forged/m);
 	});
 

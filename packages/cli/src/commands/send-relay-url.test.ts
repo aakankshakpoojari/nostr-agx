@@ -189,15 +189,16 @@ describe("agx send, when no relay took the message", () => {
 	});
 
 	it("keeps the central secret redaction on the failure line", async () => {
-		process.env.AGX_API_KEY = REMEMBERED_SECRET;
+		const secret = "ela_SENDENVRELAYREFUSALCANARY";
+		process.env.AGX_API_KEY = secret;
 		publishMessage.mockResolvedValue(
 			transportResult({
 				ok: false,
 				accepted: 0,
 				total: 1,
 				rejected: [{
-					relay: `wss://1.1.1.1/${REMEMBERED_SECRET}`,
-					error: `blocked: ${REMEMBERED_SECRET}\nforged; try again later`,
+					relay: `wss://1.1.1.1/${secret}`,
+					error: `blocked: ${secret}\nforged; try again later`,
 					kind: "refused",
 				}],
 			}),
@@ -207,7 +208,7 @@ describe("agx send, when no relay took the message", () => {
 
 		expect(run.code).toBe(5);
 		expect(run.stderr).toContain("Could not publish to any relay: wss://1.1.1.1/[redacted] (blocked: [redacted]\uFFFDforged; try again later)");
-		expect(run.stderr).not.toContain(REMEMBERED_SECRET);
+		expect(run.stderr).not.toContain(secret);
 		expect(run.stderr).not.toMatch(/^forged/m);
 	});
 });
