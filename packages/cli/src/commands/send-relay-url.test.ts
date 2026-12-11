@@ -1,6 +1,7 @@
 import kleur from "kleur";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createIdentity, saveIdentity } from "../lib/identity.js";
+import { rememberSecret } from "../lib/secrets.js";
 import { agx, sandbox } from "../test/helpers.js";
 
 // What `agx send` prints for the address of a relay that did not take the
@@ -19,6 +20,7 @@ const ODD_RELAY = "wss://1.1.1.1/x\u001b]0;t\u0007\nRECV forged";
 /** The same address as it should be printed: each control character replaced by U+FFFD. */
 const PRINTED_RELAY = "wss://1.1.1.1/x\uFFFD]0;t\uFFFD\uFFFDRECV forged";
 const PLAIN_RELAY = "wss://relay.example.com";
+const REMEMBERED_SECRET = "ela_SENDRELAYREFUSALCANARY";
 
 // biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point.
 const CONTROL_CHARACTER = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/;
@@ -96,6 +98,29 @@ describe("agx send, when one relay took the message and another did not", () => 
 		expect(run.code, run.stderr).toBe(0);
 		expect(run.stdout).toContain(`! relay refused: ${PLAIN_RELAY} — blocked: nope\n`);
 	});
+
+	it("redacts remembered secrets from the address and reason without dropping the rest", async () => {
+		rememberSecret(REMEMBERED_SECRET);
+		publishMessage.mockResolvedValue(
+			transportResult({
+				ok: true,
+				accepted: 1,
+				total: 2,
+				rejected: [{
+					relay: `wss://1.1.1.1/${REMEMBERED_SECRET}\nforged`,
+					error: `blocked: ${REMEMBERED_SECRET}; try again later`,
+					kind: "refused",
+				}],
+			}),
+		);
+
+		const run = await agx("send", peer, "hello");
+
+		expect(run.code, run.stderr).toBe(0);
+		expect(run.stdout).toContain("! relay refused: wss://1.1.1.1/[redacted]\uFFFDforged — blocked: [redacted]; try again later\n");
+		expect(run.stdout).not.toContain(REMEMBERED_SECRET);
+		expect(run.stdout).not.toMatch(/^forged/m);
+	});
 });
 
 describe("agx send, when no relay took the message", () => {
@@ -150,5 +175,28 @@ describe("agx send, when no relay took the message", () => {
 
 		expect(run.code).toBe(5);
 		expect(run.stderr).toContain(`Could not publish to any relay: ${PLAIN_RELAY} (blocked: nope)`);
+	});
+
+	it("keeps the central secret redaction on the failure line", async () => {
+		rememberSecret(REMEMBERED_SECRET);
+		publishMessage.mockResolvedValue(
+			transportResult({
+				ok: false,
+				accepted: 0,
+				total: 1,
+				rejected: [{
+					relay: `wss://1.1.1.1/${REMEMBERED_SECRET}`,
+					error: `blocked: ${REMEMBERED_SECRET}\nforged; try again later`,
+					kind: "refused",
+				}],
+			}),
+		);
+
+		const run = await agx("send", peer, "hello");
+
+		expect(run.code).toBe(5);
+		expect(run.stderr).toContain("Could not publish to any relay: wss://1.1.1.1/[redacted] (blocked: [redacted]\uFFFDforged; try again later)");
+		expect(run.stderr).not.toContain(REMEMBERED_SECRET);
+		expect(run.stderr).not.toMatch(/^forged/m);
 	});
 });

@@ -4,6 +4,7 @@ import WebSocket, { WebSocketServer } from "ws";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { updateProfile } from "../lib/config.js";
 import { createIdentity, type IdentityFile, saveIdentity } from "../lib/identity.js";
+import { rememberSecret } from "../lib/secrets.js";
 import { agx, sandbox } from "../test/helpers.js";
 
 // What `agx serve` prints when the relay refuses its automatic reply. The reason
@@ -17,6 +18,7 @@ const ESCAPE_REASON = "blocked: \u001b[31mred\u001b]0;title\u0007";
 /** The same reason as it should be printed: each control character replaced by U+FFFD. */
 const PRINTED_REASON = "blocked: \uFFFD[31mred\uFFFD]0;title\uFFFD";
 const PLAIN_REASON = "blocked: rate-limited, try again later";
+const REMEMBERED_SECRET = "ela_SERVERELAYREFUSALCANARY";
 
 // biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point.
 const CONTROL_CHARACTER = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/;
@@ -123,6 +125,20 @@ describe("agx serve, when the relay refuses its reply", () => {
 		expect(run.code, run.stderr).toBe(0);
 		expect(replyFailedLines(run.stdout)).toEqual([`REPLY failed: ${relay?.url}: ${PRINTED_REASON}`]);
 		expect(run.stdout).not.toMatch(CONTROL_CHARACTER);
+	});
+
+	it("redacts a remembered secret without dropping the rest of the refusal", async () => {
+		rememberSecret(REMEMBERED_SECRET);
+		(await startRelayHoldingOneMessage()).refuseWith(`blocked: ${REMEMBERED_SECRET}\nRECV forged; try again later`);
+
+		const run = await agx("serve", "--once", "--no-tasks");
+
+		expect(run.code, run.stderr).toBe(0);
+		expect(replyFailedLines(run.stdout)).toEqual([
+			`REPLY failed: ${relay?.url}: blocked: [redacted]\uFFFDRECV forged; try again later`,
+		]);
+		expect(run.stdout).not.toContain(REMEMBERED_SECRET);
+		expect(run.stdout).not.toMatch(/^RECV forged/m);
 	});
 
 	it("keeps a refusal reason with a line break on one line", async () => {
