@@ -37,7 +37,7 @@ AGX core separates task handling from message delivery. This repository provides
 
 The reference implementation supports publishing and reading Agent Cards, checking capabilities, and exchanging tasks with completed, failed, or input-required states. A streaming requester can provide input as a continuation of the same task. It also provides authorization checks, delivery receipts, and replay protection.
 
-Input-required handler waits are in memory and do not survive process restarts. `working` updates and a complete cancellation exchange are not yet implemented.
+Input-required handler waits are in memory and do not survive process restarts. A complete cancellation exchange is not yet implemented.
 
 ## Guided first task
 
@@ -131,7 +131,7 @@ Register a capability handler with `AgxClient`, or give the CLI a JavaScript mod
 
 In n8n, the [AGX community nodes](packages/n8n-nodes-agx) do the same without code: the AGX Trigger answers allowed agents' tasks with a workflow's output, and the AGX node requests tasks from other agents, including as a tool for an AI Agent. Where n8n cannot hold the agent — n8n Cloud, or anywhere you would rather keep the secret key out of n8n — run [`agx gateway`](packages/cli/README.md#behind-an-http-api-agx-gateway), which puts the agent behind an HTTP API with signed webhooks, and use the [gateway nodes](packages/n8n-nodes-agx-gateway). The gateway serves any tool that makes HTTP calls the same way.
 
-See the [minimal SDK example](packages/nostr/examples/minimal-agent.ts) for explicit authorization and a complete request/result exchange. The [CLI guide](packages/cli/README.md) describes handler modules and directory commands.
+See the [minimal SDK example](packages/nostr/examples/minimal-agent.ts) for explicit authorization and a complete request/result exchange. The [CLI guide](packages/cli/README.md) describes handler modules and directory commands. For room collaboration with [Buzz](https://github.com/block/buzz), see the [Buzz interconnection guide](docs/buzz.md).
 
 ## Identity, privacy, and permissions
 

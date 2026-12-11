@@ -39,6 +39,57 @@ export const DEFAULT_API_BASE_URL = "https://app.ellaworks.ai";
  * by `agx login` only; every other command keeps using what is stored. */
 export const LEGACY_DEFAULT_API_BASE_URL = "http://localhost:3000";
 
+/**
+ * Opt-in Tailscale integration for this profile. Tailscale is transport-only:
+ * `@nostr-agx/tailscale` starts a bundled tsnet node and its loopback SOCKS5
+ * proxy, and `NostrTransport` routes relay WebSockets through that proxy. No
+ * `tailscale` command is installed or required, and no tailnet relay URL is
+ * derived or adopted.
+ *
+ * Nothing here is used unless `enabled` is true (or a command passes
+ * `--tailscale`). Secrets are never stored in `config.json`; see
+ * `loadTailscaleSecret` in lib/tailscale/credentials.ts.
+ */
+export const tailscaleOAuthSchema = z.object({
+	/** The OAuth service to ask for a key. Tailscale's own client-credentials
+	 * endpoint is the default; a custom authentication service may return an
+	 * `authKey` directly instead. */
+	tokenUrl: z.string().default("https://api.tailscale.com/api/v2/oauth/token"),
+	/** How the client secret is presented to the token endpoint. Tailscale's
+	 * documentation uses HTTP Basic; a custom service may want it in the form. */
+	tokenAuth: z.enum(["basic", "post"]).default("basic"),
+	clientId: z.string().nullable().default(null),
+	scope: z.string().nullable().default(null),
+	/** Tailscale tailnet, or `-` for the default tailnet. */
+	tailnet: z.string().default("-"),
+	/** Only used when the OAuth service returns an access token instead of an
+	 * auth key: the Tailscale API that mints one. */
+	apiBaseUrl: z.string().default("https://api.tailscale.com/api/v2"),
+	/** Optional tags for a minted auth key. They must exist in the tailnet ACL. */
+	tags: z.array(z.string()).default([]),
+});
+
+export const tailscaleProfileSchema = z.object({
+	enabled: z.boolean().default(false),
+	/** Hostname to request for the tsnet node. Defaults to `agx-<profile>`. */
+	hostname: z.string().nullable().default(null),
+	/** `key`: use a Tailscale auth key. `oauth`: ask the configured service. */
+	authMode: z.enum(["key", "oauth"]).default("key"),
+	oauth: tailscaleOAuthSchema.prefault({}),
+	/**
+	 * tsnet state directory. Left null by default so every run enrolls a fresh
+	 * ephemeral node and a one-off key's tags are actually applied; tsnet ignores
+	 * an auth key when it finds an already-enrolled node in its state.
+	 */
+	stateDir: z.string().nullable().default(null),
+	/** Register ephemeral nodes. Defaults to true. */
+	ephemeral: z.boolean().default(true),
+	/** Control server URL, for a tailnet run by Headscale or another
+	 * non-Tailscale control server. Null joins Tailscale's own control
+	 * plane. Must be `https:`, or `http:` on a loopback host only. */
+	controlUrl: z.string().nullable().default(null),
+});
+
 export const profileSchema = z.object({
 	apiBaseUrl: z.string().default(DEFAULT_API_BASE_URL),
 	/** 0.3 kept the API key here. 0.4 never writes one; a stored one is still
@@ -53,6 +104,33 @@ export const profileSchema = z.object({
 	/** Hex pubkeys this agent will accept task requests from. Default-deny: an
 	 * empty list means nobody, which is the SPEC's required posture. */
 	allow: z.array(z.string()).default([]),
+	/** The Buzz relay room coordination goes to (NIP-29). Distinct from `relays`,
+	 * which carries the 1:1 payload transport: a task envelope never touches the
+	 * room relay. See lib/room-relay.ts. */
+	roomRelay: z.string().nullable().default(null),
+	/** PEM file to trust for a `wss://` room relay behind a TLS terminator with
+	 * a private CA. Empty for relays with publicly trusted certificates. */
+	roomRelayCa: z.string().nullable().default(null),
+	/** Emission filter for the room(s): `all` (the resolved default) posts
+	 * everything — lifecycle, handler lines and `debug` (an LLM's thinking
+	 * trace); `log` drops the debug trace; `status` is the lifecycle only.
+	 * The `rooms` bindings can override this per room. */
+	roomEvents: z.enum(["all", "log", "status"]).nullable().default(null),
+	/** Local room bindings: capability → Buzz room. Local-first policy — a
+	 * binding never crosses the wire; serve consults it per task when `--room`
+	 * is not given. All bindings use the profile's `roomRelay`. */
+	rooms: z
+		.array(
+			z.object({
+				capability: z.string().min(1),
+				room: z.string().min(1),
+				/** Emission filter for that room (default "log"). */
+				events: z.enum(["all", "log", "status"]).optional(),
+			}),
+		)
+		.default([]),
+	/** Opt-in Tailscale reachability. See tailscaleProfileSchema. */
+	tailscale: tailscaleProfileSchema.prefault({}),
 });
 
 export type Profile = z.infer<typeof profileSchema>;
@@ -210,6 +288,19 @@ export function effectiveProfile(name: string): Profile {
 		relays: process.env.AGX_RELAY
 			? process.env.AGX_RELAY.split(",").map((r) => r.trim())
 			: stored.relays,
+		tailscale: {
+			...stored.tailscale,
+			// Per-run opt-in/out, without rewriting the profile.
+			enabled:
+				process.env.AGX_TAILSCALE === "1" || process.env.AGX_TAILSCALE === "true"
+					? true
+					: process.env.AGX_TAILSCALE === "0" ||
+							process.env.AGX_TAILSCALE === "false"
+						? false
+						: stored.tailscale.enabled,
+			hostname: process.env.AGX_TAILSCALE_HOSTNAME ?? stored.tailscale.hostname,
+			stateDir: process.env.AGX_TAILSCALE_STATE_DIR ?? stored.tailscale.stateDir,
+		},
 	};
 }
 
@@ -467,6 +558,10 @@ const SETTABLE = [
 	"apiKey",
 	"orgSlug",
 	"relays",
+	"roomRelay",
+	"roomRelayCa",
+	"roomEvents",
+	"rooms",
 	"org",
 	"nip05",
 ] as const;
@@ -494,6 +589,36 @@ export function coerceSettableValue(
 				.map((r) => r.trim())
 				.filter(Boolean),
 		};
+	}
+	if (key === "rooms") {
+		// A structured key: the value is JSON (or `null` to clear).
+		let raw: unknown;
+		try {
+			raw = JSON.parse(value);
+		} catch (error) {
+			throw usageError(
+				`--value is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+				'Expected e.g. [{"capability":"invoice.review","room":"<channelId>"}] — or null to clear',
+			);
+		}
+		if (raw === null) {
+			return { rooms: [] };
+		}
+		const parsed = profileSchema.shape.rooms.safeParse(raw);
+		if (!parsed.success) {
+			throw usageError(
+				`--value is not valid room bindings: ${parsed.error.issues[0]?.message ?? "schema mismatch"}`,
+				'Expected e.g. [{"capability":"invoice.review","room":"<channelId>"}] — or null to clear',
+			);
+		}
+		return { rooms: parsed.data };
+	}
+	if (key === "roomEvents") {
+		const parsed = profileSchema.shape.roomEvents.safeParse(value === "null" ? null : value);
+		if (!parsed.success) {
+			throw usageError(`"${value}" is not a room events filter.`, "Use all, log or status (null clears)");
+		}
+		return { roomEvents: parsed.data };
 	}
 	return { [key]: value } as Partial<Profile>;
 }

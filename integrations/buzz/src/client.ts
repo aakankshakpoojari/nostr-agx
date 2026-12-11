@@ -1,0 +1,618 @@
+import type { AgxLogger } from "@nostr-agx/core";
+import { type AgxSigner } from "@nostr-agx/nostr";
+import { type Event, type EventTemplate, type Filter, getEventHash, verifyEvent } from "nostr-tools";
+import WebSocket from "ws";
+
+/**
+ * A WebSocket client for a self-hosted Buzz relay.
+ *
+ * Buzz is used AS-IS: this speaks standard NIP-42 (auth challenge/response) and
+ * NIP-01 (EVENT/REQ/OK/EOSE/CLOSED) to it — nothing Buzz-specific. Room
+ * semantics live in `room.ts`; this file only knows how to hold a connection:
+ *
+ * - respond to the relay's NIP-42 challenge with a signed kind:22242 event;
+ * - publish an event and resolve (or reject) with the relay's `OK` reply,
+ *   including the relay's message and any extra OK tags;
+ * - subscribe with `#h`-scoped REQ filters and deliver live events;
+ * - reconnect on close with bounded backoff and re-issue every subscription.
+ *
+ * Buzz sends its AUTH challenge immediately after the socket opens and closes
+ * the connection if it is not answered within 5 s, so the challenge is answered
+ * before `connect()` resolves. Relays that never challenge are supported too:
+ * `connect()` stops waiting after a short grace period.
+ */
+
+/** NIP-42 auth event kind. */
+export const AUTH_KIND = 22242;
+
+/** How long a connect (socket open + challenge round-trip or grace) may take. */
+export const CONNECT_TIMEOUT_MS = 8_000;
+/** How long a publish may wait for its `OK`. */
+export const OP_TIMEOUT_MS = 8_000;
+/** Buzz closes an unanswered challenge after 5 s (`AUTH_TIMEOUT`); answer well
+ * inside that. Also bounds how long `connect()` waits for a challenge from a
+ * relay that does not send one up front. */
+export const AUTH_GRACE_MS = 3_000;
+/** Backoff between reconnect attempts: doubles from this to the cap. */
+export const RECONNECT_BASE_DELAY_MS = 1_000;
+export const RECONNECT_MAX_DELAY_MS = 10_000;
+
+/** One `["OK", id, ok, message, ...tags]` reply from the relay. */
+export interface RelayOk {
+	/** The event id the reply answers. */
+	eventId: string;
+	/** Whether the relay accepted and stored the event. */
+	ok: boolean;
+	/** The relay's message — for Buzz's kind:9000, `members: {…}` JSON. */
+	message: string;
+	/** Extra tags the relay attached to the OK, if any. */
+	tags: string[][];
+}
+
+export interface SubscribeHandlers {
+	/** Every event the relay matches to this subscription, live ones included. */
+	onevent(event: Event): void | Promise<void>;
+	/** The first EOSE: the stored history is handed over. */
+	oneose?(): void;
+	/** The relay CLOSED the subscription (a standing refusal, or the socket died;
+	 * a dead socket also triggers a reconnect, which re-issues the REQ). */
+	onclosed?(reason: string): void;
+}
+
+export interface Subscription {
+	/** The subscription id (client-generated, `buzz-` prefixed). */
+	id: string;
+	/** Tell the relay to stop sending; forget the subscription. */
+	close(): void;
+}
+
+export interface BuzzClientOptions {
+	/** The relay WebSocket URL, e.g. `wss://localhost:3000`. */
+	url: string;
+	/** Signs the NIP-42 AUTH event and every published event. */
+	signer: AgxSigner;
+	logger?: AgxLogger;
+	/** A WHATWG-compatible WebSocket constructor. Defaults to the `ws` package;
+	 * tests inject a fake. */
+	wsImpl?: unknown;
+	/** CA certificate(s) to trust for a `wss://` relay (a self-hosted relay
+	 * behind a TLS terminator with a private CA). Ignored for plain `ws://`. */
+	ca?: TlsCa;
+	/** Reconnect on close (default true). */
+	reconnect?: boolean;
+}
+
+type SocketLike = {
+	send(data: string): void;
+	close(code?: number, reason?: string): void;
+	onopen: ((event?: unknown) => void) | null;
+	onmessage: ((event: { data: unknown }) => void) | null;
+	onclose: ((event?: unknown) => void) | null;
+	onerror: ((event?: unknown) => void) | null;
+};
+
+/** TLS trust material for a `wss://` relay. A string is PEM (or a filesystem
+ * path is resolved by the caller); Buffers and arrays pass straight to `ws`. */
+export type TlsCa = string | Buffer | (string | Buffer)[];
+
+type IncomingFrame = unknown[];
+
+/** Parse one relay→client frame. Returns null for anything that is not an array. */
+function parseFrame(data: unknown): IncomingFrame | null {
+	let text: string;
+	if (typeof data === "string") {
+		text = data;
+	} else if (data instanceof Buffer || data instanceof Uint8Array) {
+		text = Buffer.from(data as Uint8Array).toString("utf8");
+	} else if (data instanceof ArrayBuffer) {
+		text = Buffer.from(new Uint8Array(data)).toString("utf8");
+	} else {
+		return null;
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		return null;
+	}
+	return Array.isArray(parsed) ? (parsed as IncomingFrame) : null;
+}
+
+function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+	return new Promise<T>((resolve, reject) => {
+		const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+		p.then(
+			(v) => {
+				clearTimeout(timer);
+				resolve(v);
+			},
+			(e) => {
+				clearTimeout(timer);
+				reject(e);
+			},
+		);
+	});
+}
+
+/** Verified-event ids, remembered so a relay that re-delivers the same event
+ * (EOSE history, then live, then after a reconnect) is checked once. A cached
+ * id still has to match the event's own hash, which binds its content and
+ * `created_at`: a relay that replays a real id with anything changed — its
+ * signature riding along unchanged — is caught by the re-hash. Same pattern
+ * as the relay pool's cache, bounded for a long-lived serve. */
+const verifiedIds = new Set<string>();
+const MAX_VERIFIED_IDS = 10_000;
+
+/**
+ * Full NIP-01 validation of an event claimed by a relay: well-formedness
+ * (a malformed frame must be dropped, not crash the client), the id hash, and
+ * the Schnorr signature. A relay — or anyone on a plain ws:// link behind it —
+ * can deliver an event that claims any author; an unverified event must never
+ * reach a consumer.
+ */
+function verifiedEvent(event: Event): boolean {
+	try {
+		if (verifiedIds.has(event.id)) {
+			// The cache vouches for the SIGNATURE made over this id, not for
+			// whatever content this frame carries: re-hash so a relay that takes
+			// a real event's id+sig and mutates the content is still rejected.
+			return getEventHash(event) === event.id;
+		}
+		if (!verifyEvent(event)) {
+			return false;
+		}
+		verifiedIds.add(event.id);
+		if (verifiedIds.size > MAX_VERIFIED_IDS) {
+			const oldest = verifiedIds.values().next().value;
+			if (oldest !== undefined) {
+				verifiedIds.delete(oldest);
+			}
+		}
+		return true;
+	} catch {
+		// Not an event at all (missing fields, wrong types): as good as forged.
+		return false;
+	}
+}
+
+interface ActiveSubscription {
+	filter: Filter;
+	handlers: SubscribeHandlers;
+	/** Re-issued after the challenge is answered, when the first REQ was closed
+	 * with `auth-required:` before the relay had seen our AUTH response. */
+	awaitingAuth?: boolean;
+}
+
+/**
+ * The connection to one Buzz relay. Not safe for concurrent `connect()` calls;
+ * create one client per relay per process and reuse it (`agx serve` holds it
+ * for the process lifetime, CLI one-shots connect and close).
+ */
+export class BuzzClient {
+	readonly url: string;
+	private readonly signer: AgxSigner;
+	private readonly logger: AgxLogger | undefined;
+	private readonly wsImpl: unknown;
+	private readonly ca: TlsCa | undefined;
+	private readonly reconnectEnabled: boolean;
+
+	private socket: SocketLike | null = null;
+	/** The in-flight `connect()`, so concurrent callers await one dial. */
+	private connectPromise: Promise<void> | null = null;
+	/** Resolves the in-flight `connect()`. */
+	private connectWaiter: { resolve: () => void; reject: (e: unknown) => void } | null = null;
+	/** Set once the AUTH response has been sent for the current connection. */
+	private authed = false;
+	/** A challenge received but not yet answered (the signer is async). */
+	private pendingChallenge: string | null = null;
+
+	/** Pending publishes, by event id, waiting on the relay's OK. */
+	private readonly pendingPublishes = new Map<
+		string,
+		{ resolve: (ok: RelayOk) => void; reject: (e: unknown) => void; timer: NodeJS.Timeout }
+	>();
+	private readonly subscriptions = new Map<string, ActiveSubscription>();
+	private subCounter = 0;
+
+	private closedByUser = false;
+	private reconnectAttempts = 0;
+	private reconnectTimer: NodeJS.Timeout | null = null;
+
+	constructor(options: BuzzClientOptions) {
+		this.url = options.url;
+		this.signer = options.signer;
+		this.logger = options.logger;
+		this.wsImpl = options.wsImpl ?? WebSocket;
+		this.ca = options.ca;
+		this.reconnectEnabled = options.reconnect !== false;
+	}
+
+	/** Whether the current connection has answered the relay's challenge. */
+	get isAuthenticated(): boolean {
+		return this.authed;
+	}
+
+	/** Whether a socket is currently open (or being opened) and usable. */
+	get isOpen(): boolean {
+		return this.socket !== null;
+	}
+
+	// ------------------------------------------------------------- connect
+
+	/** Open the socket, answer the relay's NIP-42 challenge, and resolve. A relay
+	 * that does not challenge up front resolves after {@link AUTH_GRACE_MS}.
+	 * Safe to call when already connected or while a connect is in flight. */
+	connect(): Promise<void> {
+		if (this.socket !== null) {
+			return this.connectPromise ?? Promise.resolve();
+		}
+		this.closedByUser = false;
+		this.connectPromise = withTimeout(
+			new Promise<void>((resolve, reject) => {
+				this.openSocket(resolve, reject);
+			}),
+			CONNECT_TIMEOUT_MS,
+			"relay connect",
+		).catch((error) => {
+			// The dial failed (socket error, close before auth, or the timeout):
+			// tear the half-open socket down so a later connect() dials afresh.
+			// The stray onclose this fires is a no-op (the socket is already null).
+			const socket = this.socket;
+			this.socket = null;
+			this.connectPromise = null;
+			this.connectWaiter = null;
+			socket?.close();
+			throw error;
+		});
+		return this.connectPromise;
+	}
+
+	private openSocket(resolve: () => void, reject: (e: unknown) => void): void {
+		let Impl: new (url: string) => SocketLike;
+		try {
+			Impl = this.wsImpl as new (url: string) => SocketLike;
+		} catch {
+			reject(new Error("invalid WebSocket implementation"));
+			return;
+		}
+		let socket: SocketLike;
+		try {
+			socket = this.ca !== undefined
+				? new (Impl as unknown as new (url: string, options: { ca: TlsCa }) => SocketLike)(this.url, { ca: this.ca })
+				: new Impl(this.url);
+		} catch (error) {
+			reject(error instanceof Error ? error : new Error(String(error)));
+			return;
+		}
+		this.socket = socket;
+		this.authed = false;
+		this.pendingChallenge = null;
+		this.connectWaiter = { resolve, reject };
+
+		let settled = false;
+		const settleOpen = () => {
+			if (settled || this.connectWaiter === null) {
+				return;
+			}
+			settled = true;
+			const waiter = this.connectWaiter;
+			this.connectWaiter = null;
+			waiter.resolve();
+		};
+		const settleError = (message: string) => {
+			if (settled) {
+				return;
+			}
+			settled = true;
+			const waiter = this.connectWaiter;
+			this.connectWaiter = null;
+			waiter?.reject(new Error(message));
+		};
+
+		// A relay that does not challenge up front: stop waiting after the grace
+		// period so callers can publish (and get `auth-required:` back if the
+		// relay does require auth, which triggers the challenge round-trip).
+		const grace = setTimeout(() => {
+			if (!this.authed) {
+				settleOpen();
+			}
+		}, AUTH_GRACE_MS);
+
+		socket.onopen = () => {
+			this.logger?.debug?.("buzz: socket open", { relay: this.url });
+			// Nothing to do here: settleOpen happens when the challenge is
+			// answered, or the grace timer fires.
+		};
+		socket.onmessage = (event) => {
+			const frame = parseFrame(event.data);
+			if (!frame) {
+				return;
+			}
+			const type = frame[0];
+			if (type === "AUTH") {
+				// ["AUTH", <challenge-string>]
+				clearTimeout(grace);
+				void this.answerChallenge(typeof frame[1] === "string" ? frame[1] : String(frame[1] ?? ""))
+					.then(() => settleOpen())
+					.catch((error) => settleError(`NIP-42 auth failed: ${error instanceof Error ? error.message : String(error)}`));
+				return;
+			}
+			if (type === "OK") {
+				this.handleOk(frame);
+				return;
+			}
+			if (type === "EVENT") {
+				// ["EVENT", <subId>, <event>]
+				const sub = this.subscriptions.get(typeof frame[1] === "string" ? frame[1] : "");
+				const candidate = frame[2];
+				if (sub && candidate && typeof candidate === "object") {
+					const event = candidate as Event;
+					// The relay (or anyone on a plain ws:// link between it and us)
+					// can put any event on a subscription — including one that
+					// claims a forged author. Nothing from here reaches a handler
+					// without its signature and id checking out, whatever rule the
+					// consumer applies to WHO it reacts to.
+					if (!verifiedEvent(event)) {
+						this.logger?.warn?.("buzz: dropped an event that failed signature verification", {
+							relay: this.url,
+							id: typeof (event as { id?: unknown }).id === "string" ? (event as { id: string }).id : undefined,
+							kind: typeof (event as { kind?: unknown }).kind === "number" ? (event as { kind: number }).kind : undefined,
+						});
+						return;
+					}
+					void sub.handlers.onevent(event);
+				}
+				return;
+			}
+			if (type === "EOSE") {
+				const sub = this.subscriptions.get(typeof frame[1] === "string" ? frame[1] : "");
+				if (sub) {
+					sub.handlers.oneose?.();
+				}
+				return;
+			}
+			if (type === "CLOSED") {
+				const subId = typeof frame[1] === "string" ? frame[1] : "";
+				const reason = typeof frame[2] === "string" ? frame[2] : "";
+				const sub = this.subscriptions.get(subId);
+				if (sub) {
+					if (reason.startsWith("auth-required:") && this.authed) {
+						// The relay closed the REQ before it had processed our AUTH
+						// response. Ask again, once, now that it is answered.
+						sub.awaitingAuth = true;
+						this.send(["REQ", subId, sub.filter]);
+						return;
+					}
+					sub.handlers.onclosed?.(reason);
+				}
+				return;
+			}
+			if (type === "NOTICE") {
+				this.logger?.warn?.("buzz: relay notice", { relay: this.url, notice: String(frame[1] ?? "") });
+			}
+		};
+		socket.onerror = () => {
+			clearTimeout(grace);
+			settleError(`could not connect to ${this.url}`);
+		};
+		socket.onclose = () => {
+			clearTimeout(grace);
+			settleError(`connection to ${this.url} closed before auth completed`);
+			this.handleSocketClosed();
+		};
+
+		if (typeof grace === "object" && typeof grace.unref === "function") {
+			grace.unref();
+		}
+	}
+
+	// ---------------------------------------------------------------- auth
+
+	private async answerChallenge(challenge: string): Promise<void> {
+		const template: EventTemplate = {
+			kind: AUTH_KIND,
+			created_at: Math.floor(Date.now() / 1000),
+			tags: [
+				["relay", this.url],
+				["challenge", challenge],
+			],
+			content: "",
+		};
+		const signed = await this.signer.signEvent(template);
+		if (!verifyEvent(signed)) {
+			throw new Error("signer returned an invalid AUTH event");
+		}
+		this.send(["AUTH", signed]);
+		this.authed = true;
+		// Subscriptions issued before the challenge was answered are re-issued
+		// now; the relay has the AUTH response and will accept the REQs.
+		for (const [id, sub] of this.subscriptions) {
+			if (sub.awaitingAuth) {
+				sub.awaitingAuth = false;
+				this.send(["REQ", id, sub.filter]);
+			}
+		}
+	}
+
+	// ------------------------------------------------------------- publish
+
+	/**
+	 * Sign `template` with the client's signer, send it, and resolve with the
+	 * relay's OK reply (which carries the relay's message and extra tags — the
+	 * kind:9000 members report arrives this way). Rejects on `OK false`, a
+	 * timeout, or a socket that dies with the publish pending.
+	 */
+	async publish(template: EventTemplate): Promise<RelayOk> {
+		const signed = await this.signer.signEvent(template);
+		return withTimeout(
+			new Promise<RelayOk>((resolve, reject) => {
+				const timer = setTimeout(() => {
+					this.pendingPublishes.delete(signed.id);
+					reject(new Error(`relay publish timed out after ${OP_TIMEOUT_MS}ms`));
+				}, OP_TIMEOUT_MS);
+				timer.unref?.();
+				this.pendingPublishes.set(signed.id, { resolve, reject, timer });
+				if (!this.send(["EVENT", signed])) {
+					clearTimeout(timer);
+					this.pendingPublishes.delete(signed.id);
+					reject(new Error(`not connected to ${this.url}`));
+				}
+			}),
+			OP_TIMEOUT_MS + CONNECT_TIMEOUT_MS,
+			"relay publish",
+		);
+	}
+
+	private handleOk(frame: IncomingFrame): void {
+		const eventId = typeof frame[1] === "string" ? frame[1] : "";
+		const pending = this.pendingPublishes.get(eventId);
+		if (!pending) {
+			return;
+		}
+		this.pendingPublishes.delete(eventId);
+		clearTimeout(pending.timer);
+		const ok = typeof frame[2] === "boolean" ? frame[2] : false;
+		const message = typeof frame[3] === "string" ? frame[3] : "";
+		const tags = frame.slice(4).filter((t): t is string[] => Array.isArray(t));
+		pending.resolve({ eventId, ok, message, tags });
+	}
+
+	// ---------------------------------------------------------- subscribe
+
+	/**
+	 * Subscribe with a REQ filter (for rooms: `{"kinds": [9], "#h": [id]}`) and
+	 * keep it open for live events. The subscription survives a reconnect — it
+	 * is re-issued when the new socket is up.
+	 */
+	subscribe(filter: Filter, handlers: SubscribeHandlers): Subscription {
+		const id = `buzz-${++this.subCounter}-${Math.random().toString(36).slice(2, 8)}`;
+		this.subscriptions.set(id, { filter, handlers });
+		this.send(["REQ", id, filter]);
+		return {
+			id,
+			close: () => {
+				this.subscriptions.delete(id);
+				this.send(["CLOSE", id]);
+			},
+		};
+	}
+
+	/**
+	 * One REQ→EOSE round: collect the stored events matching `filter`, then
+	 * close the subscription. For reading a room's history or its members.
+	 */
+	async query(filter: Filter, timeoutMs = OP_TIMEOUT_MS): Promise<Event[]> {
+		const events: Event[] = [];
+		return withTimeout(
+			new Promise<Event[]>((resolve, reject) => {
+				const sub = this.subscribe(filter, {
+					onevent: (event) => {
+						events.push(event);
+					},
+					oneose: () => {
+						resolve(events);
+						// `subscribe`'s close is a no-op after an unsubscribe; call it
+						// to forget the sub and CLOSE it relay-side.
+						sub.close();
+					},
+					onclosed: (reason) => reject(new Error(`relay closed the subscription: ${reason}`)),
+				});
+			}),
+			timeoutMs,
+			"relay query",
+		).catch((error) => {
+			throw error;
+		});
+	}
+
+	// -------------------------------------------------------------- socket
+
+	private send(frame: IncomingFrame): boolean {
+		const socket = this.socket;
+		if (!socket) {
+			return false;
+		}
+		try {
+			socket.send(JSON.stringify(frame));
+			return true;
+		} catch (error) {
+			this.logger?.warn?.("buzz: send failed", { relay: this.url, error: error instanceof Error ? error.message : String(error) });
+			return false;
+		}
+	}
+
+	private handleSocketClosed(): void {
+		const socket = this.socket;
+		this.socket = null;
+		this.authed = false;
+		this.connectPromise = null;
+		// Every pending publish fails: the relay never answered, so the caller
+		// must decide whether to retry (a CLI one-shot reports the failure).
+		for (const [, pending] of this.pendingPublishes) {
+			clearTimeout(pending.timer);
+			pending.reject(new Error(`connection to ${this.url} closed with the publish pending`));
+		}
+		this.pendingPublishes.clear();
+		// `socket === null` means a duplicate close event or a dial that failed
+		// before its socket was torn down — the reconnect timer (if any) already
+		// runs, so scheduling again here would double-dial.
+		if (this.closedByUser || !this.reconnectEnabled || socket === null) {
+			return;
+		}
+		this.scheduleReconnect();
+	}
+
+	private scheduleReconnect(): void {
+		if (this.reconnectTimer !== null) {
+			return;
+		}
+		// Reconnect with bounded backoff; re-issue every subscription after the
+		// challenge is answered again.
+		const delay = Math.min(RECONNECT_BASE_DELAY_MS * 2 ** this.reconnectAttempts, RECONNECT_MAX_DELAY_MS);
+		this.reconnectAttempts += 1;
+		this.reconnectTimer = setTimeout(() => {
+			this.reconnectTimer = null;
+			if (this.closedByUser || this.socket !== null) {
+				return;
+			}
+			this.logger?.info?.("buzz: reconnecting", { relay: this.url, attempt: this.reconnectAttempts });
+			this.connect()
+				.then(() => {
+					this.reconnectAttempts = 0;
+					for (const [id, sub] of this.subscriptions) {
+						sub.awaitingAuth = false;
+						this.send(["REQ", id, sub.filter]);
+					}
+				})
+				.catch((error) => {
+					this.logger?.warn?.("buzz: reconnect failed", {
+						relay: this.url,
+						error: error instanceof Error ? error.message : String(error),
+					});
+					this.scheduleReconnect();
+				});
+		}, delay);
+		this.reconnectTimer?.unref?.();
+	}
+
+	/** Close the socket and stop reconnecting. Subscriptions are forgotten. */
+	close(): void {
+		this.closedByUser = true;
+		if (this.reconnectTimer) {
+			clearTimeout(this.reconnectTimer);
+			this.reconnectTimer = null;
+		}
+		for (const id of [...this.subscriptions.keys()]) {
+			this.send(["CLOSE", id]);
+		}
+		this.subscriptions.clear();
+		const waiter = this.connectWaiter;
+		this.connectWaiter = null;
+		this.connectPromise = null;
+		waiter?.reject(new Error("client closed while connecting"));
+		const socket = this.socket;
+		this.socket = null;
+		this.authed = false;
+		socket?.close();
+	}
+}

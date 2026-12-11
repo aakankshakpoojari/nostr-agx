@@ -23,6 +23,7 @@ import {
 	resolvePeerCard,
 	resolvePeerCardWithStatus,
 	resolvePeerRelays,
+	resolvePeerRelaysWithPins,
 } from "./discovery";
 import { CARD_KIND, RELAY_LIST_KIND } from "./kinds";
 
@@ -55,7 +56,10 @@ function cardEvent(content: unknown): Event {
 
 beforeEach(() => {
 	vi.clearAllMocks();
-	mockAssertPublicUrl.mockResolvedValue({ ok: true });
+	mockAssertPublicUrl.mockResolvedValue({
+		ok: true,
+		addresses: ["1.1.1.1"],
+	});
 });
 
 describe("resolvePeerCard — attacker-controlled card validation", () => {
@@ -85,6 +89,46 @@ describe("resolvePeerCard — attacker-controlled card validation", () => {
 			capabilities: ["invoice.review"],
 			nip05: "acme@example.com",
 		});
+	});
+
+	it("returns validated typed metadata alongside legacy capabilities", async () => {
+		mockFetchByAuthor.mockResolvedValue([
+			cardEvent({
+				org: "Acme",
+				capabilities: ["invoice.review"],
+				skills: [{ id: "invoice.review", description: "Review an invoice" }],
+				extensions: [{ uri: "agx.task-status.v1", required: false }],
+			}),
+		]);
+		expect(await resolvePeerCard(PUBKEY, ["wss://r"])).toEqual({
+			displayName: "Acme",
+			capabilities: ["invoice.review"],
+			nip05: null,
+			skills: [{ id: "invoice.review", description: "Review an invoice" }],
+			extensions: [{ uri: "agx.task-status.v1", required: false }],
+		});
+	});
+
+	it("preserves legacy discovery and warns when typed metadata is invalid", async () => {
+		mockFetchByAuthor.mockResolvedValue([
+			cardEvent({
+				org: "Acme",
+				nip05: "acme@example.com",
+				capabilities: ["invoice.review"],
+				skills: [
+					{ id: "invoice.review", description: "one" },
+					{ id: "invoice.review", description: "duplicate" },
+				],
+			}),
+		]);
+		const card = await resolvePeerCard(PUBKEY, ["wss://r"]);
+		expect(card).toMatchObject({
+			displayName: "Acme",
+			capabilities: ["invoice.review"],
+			nip05: "acme@example.com",
+			typedMetadataWarnings: [{ code: "invalid_typed_skill" }],
+		});
+		expect(card).not.toHaveProperty("skills");
 	});
 });
 
@@ -165,6 +209,21 @@ describe("resolvePeerRelays — SSRF fan-out caps", () => {
 		]);
 		await resolvePeerRelays(PUBKEY, ["wss://seed"]);
 		expect(mockAssertPublicUrl).toHaveBeenCalledTimes(1);
+	});
+
+	it("returns the vetted addresses for each peer relay host", async () => {
+		mockFetchByAuthor.mockResolvedValue([
+			relayListEvent(["wss://r1.example", "wss://r2.example"]),
+		]);
+		mockAssertPublicUrl.mockImplementation(async (url: string) => ({
+			ok: true,
+			addresses: [url.includes("r1") ? "1.1.1.1" : "8.8.8.8"],
+		}));
+
+		const resolved = await resolvePeerRelaysWithPins(PUBKEY, ["wss://seed"]);
+		expect(resolved.relays).toEqual(["wss://r1.example", "wss://r2.example"]);
+		expect(resolved.pins.get("r1.example")).toEqual(["1.1.1.1"]);
+		expect(resolved.pins.get("r2.example")).toEqual(["8.8.8.8"]);
 	});
 });
 
