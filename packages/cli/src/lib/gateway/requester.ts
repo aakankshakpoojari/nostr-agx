@@ -10,9 +10,13 @@ import {
 } from "@nostr-agx/core";
 import { MAX_WRAP_BACKDATE_SEC } from "@nostr-agx/nostr";
 import { MAX_BACKGROUND_TASKS_IN_FLIGHT, MAX_TASK_OPERATIONS_IN_FLIGHT } from "./idempotency.js";
+import { MAX_TASK_TIMEOUT_SEC } from "./operations.js";
 
 /** How often the inbox is polled for results while requests are waiting. */
 const RESULT_POLL_MS = 1_000;
+/** Oldest saved requester cursor worth restoring on startup: tasks cannot
+ * outlive `MAX_TASK_TIMEOUT_SEC` (1h), so a small margin covers clock skew. */
+const MAX_RESTORE_CURSOR_AGE_SEC = MAX_TASK_TIMEOUT_SEC + 120;
 
 function nowSec(): number {
 	return Math.floor(Date.now() / 1000);
@@ -59,7 +63,10 @@ export class Requester {
 		private readonly maxRestoredRequests = MAX_TASK_OPERATIONS_IN_FLIGHT + MAX_BACKGROUND_TASKS_IN_FLIGHT,
 		private readonly options: RequesterOptions = {},
 	) {
-		this.cursor = this.options.cursorStore?.load() ?? 0;
+		const saved = this.options.cursorStore?.load() ?? 0;
+		const floor = nowSec() - MAX_RESTORE_CURSOR_AGE_SEC;
+		this.cursor = saved > 0 ? Math.max(saved, floor) : 0;
+		this.lastPolledSec = this.cursor > 0 ? this.cursor : nowSec();
 		this.client = this.newClient();
 	}
 
@@ -84,6 +91,14 @@ export class Requester {
 				});
 			}
 			this.poll();
+		} else if (this.cursor > 0) {
+			// Nothing pending to recover: start fresh from now instead of
+			// re-scanning history since the previous run.
+			this.cursor = nowSec();
+			this.options.seen?.holdFor?.(this.cursor);
+			this.persistCursor(true);
+			this.client = this.newClient();
+			this.lastPolledSec = this.cursor;
 		}
 		return recovered;
 	}

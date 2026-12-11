@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { readdirSync, statSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { AgxClient, AgxPublicError, DEFAULT_CONTENT_TYPE, TASK_CONTENT_TYPE } from "@nostr-agx/core";
-import { generateKeypair, localSigner, NostrTransport, toNpub } from "@nostr-agx/nostr";
+import { generateKeypair, localSigner, MAX_WRAP_BACKDATE_SEC, NostrTransport, toNpub } from "@nostr-agx/nostr";
 import { nip19 } from "nostr-tools";
 import { encrypt } from "nostr-tools/nip49";
 import WebSocket from "ws";
@@ -14,7 +14,7 @@ import { type RunningRelay, startRelay } from "../../relay/server.js";
 import { agx, sandbox } from "../../test/helpers.js";
 import { resolveProfileName } from "../config.js";
 import { loadIdentity } from "../identity.js";
-import { gatewayTaskOperationsPath, profileDir, seenPath } from "../paths.js";
+import { gatewayRequesterSeenPath, gatewayRequesterStatePath, gatewayTaskOperationsPath, profileDir, seenPath } from "../paths.js";
 import { MESSAGES_FILE } from "../store/message-store.js";
 import { AGX_CLI_VERSION } from "../version.js";
 import { type RunningGateway, startGateway } from "./gateway.js";
@@ -883,15 +883,40 @@ describe("agx gateway: outbound", () => {
 		release();
 		await reviewer.client.tasksSettled();
 
-		gateway = await startGateway(gatewayOptions());
-		const retry = await api("/v1/tasks", {
-			method: "POST",
-			headers: { "idempotency-key": "restart-offline-result" },
-			body,
+		// Simulate a 30-minute outage before restart: main's `startCursor: nowSec()`
+		// would poll from `now - MAX_WRAP_BACKDATE_SEC - 120`, missing wraps backdated
+		// relative to the pre-outage cursor.
+		const savedCursor = Math.floor(Date.now() / 1000) - 1800;
+		writeFileSync(
+			gatewayRequesterStatePath(profile),
+			JSON.stringify({ version: 1, cursor: savedCursor }),
+			"utf8",
+		);
+		const pollSinces: number[] = [];
+		const origPoll = NostrTransport.prototype.poll;
+		const pollSpy = vi.spyOn(NostrTransport.prototype, "poll").mockImplementation(function (
+			this: NostrTransport,
+			opts,
+		) {
+			pollSinces.push(opts.since);
+			return origPoll.call(this, opts);
 		});
-		expect(retry.status).toBe(200);
-		expect(await json(retry)).toMatchObject({ status: "completed", output: { run: 1, offline: true } });
-		expect(runs).toBe(1);
+		try {
+			gateway = await startGateway(gatewayOptions());
+			const retry = await api("/v1/tasks", {
+				method: "POST",
+				headers: { "idempotency-key": "restart-offline-result" },
+				body,
+			});
+			expect(retry.status).toBe(200);
+			expect(await json(retry)).toMatchObject({ status: "completed", output: { run: 1, offline: true } });
+			expect(runs).toBe(1);
+			expect(pollSinces.some((since) => since <= savedCursor - MAX_WRAP_BACKDATE_SEC - 120)).toBe(true);
+			expect(existsSync(gatewayRequesterStatePath(profile))).toBe(true);
+			expect(existsSync(gatewayRequesterSeenPath(profile))).toBe(true);
+		} finally {
+			pollSpy.mockRestore();
+		}
 	}, 45_000);
 
 	it("keeps the idempotency key when a recovered task's peer failure text reads like a local error", async () => {

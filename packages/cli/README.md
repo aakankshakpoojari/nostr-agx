@@ -706,7 +706,8 @@ The gateway records an operation before publishing it, then keeps its task ID, o
 absolute deadline while it waits. After a planned restart, a stored background or idempotent operation
 can accept the genuine result before that deadline without publishing another task. The requester
 also keeps its own durable poll cursor and replay store, so results received while the gateway was
-down are recovered on restart as long as they are still within relay retention. An operation interrupted during its publish boundary, or a legacy operation without waiting
+down are recovered on restart when their deadline (up to one hour) has not passed, even if the gift
+wrap's random backdate placed it before the restart lookback window. An operation interrupted during its publish boundary, or a legacy operation without waiting
 correlation, gets `409 result_unknown` instead of executing possibly duplicate work. Check the remote
 agent's effects before using a different key. Validation and card-resolution failures that prove no
 task was sent are not retained for synchronous callers, so the same key can retry after the cause is
