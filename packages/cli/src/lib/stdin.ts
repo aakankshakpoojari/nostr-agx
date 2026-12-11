@@ -1,4 +1,5 @@
 import { Readable } from "node:stream";
+import { createInterface } from "node:readline";
 import { usageError } from "./errors.js";
 
 let override: { stream: Readable; isTTY: boolean } | null = null;
@@ -14,13 +15,21 @@ export function stdinIsTTY(): boolean {
 }
 
 /** Tests only: feed `input` as stdin (or a terminal with nothing piped when
- * `input` is null). Returns a function that restores the real stdin. */
-export function setStdinForTests(input: string | null): () => void {
+ * `input` is null). `options.tty` decides whether that stream counts as a
+ * terminal; piped input with `tty: true` stands in for a person typing at
+ * one. Returns a function that restores the real stdin. */
+export function setStdinForTests(
+	input: string | null,
+	options?: { tty?: boolean },
+): () => void {
 	const previous = override;
 	override =
 		input === null
-			? { stream: Readable.from([]), isTTY: true }
-			: { stream: Readable.from([Buffer.from(input)]), isTTY: false };
+			? { stream: Readable.from([]), isTTY: options?.tty ?? true }
+			: {
+					stream: Readable.from([Buffer.from(input)]),
+					isTTY: options?.tty ?? false,
+				};
 	return () => {
 		override = previous;
 	};
@@ -35,6 +44,24 @@ export async function readStdin(
 		chunks.push(Buffer.from(chunk));
 	}
 	return Buffer.concat(chunks).toString("utf8");
+}
+
+/**
+ * Read one line as an answer to a prompt: a newline on the terminal, or the
+ * first line of piped input, trimmed. Unlike `readSecretLine` this works on a
+ * real terminal, where the stream does not end until the person presses
+ * Ctrl-D.
+ */
+export async function readPromptLine(): Promise<string> {
+	const rl = createInterface({ input: stdinStream(), terminal: stdinIsTTY() });
+	try {
+		return await new Promise<string>((resolve, reject) => {
+			rl.once("line", (line: string) => resolve(line.trim()));
+			rl.once("close", () => reject(usageError("No answer on stdin.")));
+		});
+	} finally {
+		rl.close();
+	}
 }
 
 /**

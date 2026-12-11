@@ -247,6 +247,99 @@ and the key reaches the launcher through its environment, never argv.
 Each run uses a fresh ephemeral tsnet state dir so a one-off key's tags are
 applied. Use `--state-dir <path>` to keep state across runs.
 
+### Joining a tailnet on a non-Tailscale control server
+
+For a tailnet run by Headscale or another control server, point the node's
+`tsnet` at it once and for all:
+
+```bash
+printf %s "$KEY" | agx tailscale enable --auth-key-stdin \
+  --control-url https://headscale.internal
+agx tailscale status  # control: https://headscale.internal
+agx serve
+```
+
+The URL must be `https:`, or `http:` on a loopback host (`localhost`,
+`127.0.0.1`, `::1`) for a control server on this machine — a control URL
+carries the node's identity, so it never crosses a real network unencrypted.
+`AGX_TAILSCALE_CONTROL_URL` overrides the profile for one run; unset (the
+default), the node joins Tailscale's own control plane exactly as before.
+Reset with `--control-url ""`. See
+[integrations/tailscale/docs/tailscale.md](../../integrations/tailscale/docs/tailscale.md).
+### Joining an Ellaworx-managed tailnet
+
+If your org runs an Ellaworx tailnet, its OAuth broker (Ellaworx epic EL-461)
+mints the auth key for you: `POST https://<ellaworx>/api/tailnet/oauth/token`
+answers `{ "authKey": "tskey-…" }`, which the OAuth route above already
+understands — no extra configuration:
+
+```bash
+printf '%s' "$SECRET" | agx tailscale enable \
+  --oauth-url https://<ellaworx>/api/tailnet/oauth/token \
+  --oauth-client-id etc_… \
+  --oauth-client-secret-stdin
+agx tailscale up      # verify: joins an ephemeral node, then stops it
+agx tailscale status  # readiness without printing any secret
+```
+
+To supply the broker credentials per run instead of keeping the client secret
+on disk, use the environment (the profile's auth mode must be OAuth, which the
+`enable` above sets once and for all):
+
+```bash
+AGX_TAILSCALE=1 \
+AGX_TAILSCALE_OAUTH_URL=https://<ellaworx>/api/tailnet/oauth/token \
+AGX_TAILSCALE_OAUTH_CLIENT_ID=etc_… \
+AGX_TAILSCALE_OAUTH_CLIENT_SECRET="$SECRET" \
+agx serve
+```
+
+- **Tags are the broker's job.** Ellaworx assigns the ACL tags when it mints
+  the key, so `--tag` and `AGX_TAILSCALE_TAGS` are not sent to the broker and
+  are ignored. Make sure the tag it assigns is allowed to reach your relay in
+  the tailnet policy (see the ACL notes in
+  [integrations/tailscale/docs/tailscale.md](../../integrations/tailscale/docs/tailscale.md)).
+- **A fresh key every run.** Each run mints a new single-use ephemeral key, so
+  every join is a new node. Revoking the client (or its secret) in Ellaworx
+  stops future joins; a node already running keeps working until its key
+  expires.
+- **`invalid_client`** means the broker rejected the credentials: re-check the
+  client id and the secret, and confirm the client has not been revoked in
+  Ellaworx. `printf '%s' "$SECRET"` keeps a stray trailing newline out of the
+  value. If the node joins but cannot reach the relay, the assigned tag is
+  likely missing an ACL grant to the relay.
+
+Once NOS-16 lands, `agx tailscale enable --ellaworx` will be the shortcut for
+the `--oauth-url`/`--oauth-client-id` pair above.
+
+### No secret to copy: `--ellaworx`
+
+When your org's tailnet is assigned in Ellaworx and you are logged in with
+`agx login`, the CLI provisions the OAuth client itself — you never handle a
+client secret:
+
+```bash
+agx tailscale enable --ellaworx
+agx tailscale up
+```
+
+`--ellaworx` lists the tailnet assignments of your organization
+(`tailnets.list`), asks which one to join if there is more than one (pick with
+`--tailnet <name>` when scripting), mints the OAuth client with the stored
+login key (`tailnetCredentials.create`), and stores the client id in the
+profile and the client secret in `tailscale.json` (mode `0600`) — the same
+place `agx tailscale status` reads, and never printed. `agx tailscale up`
+then joins the tailnet through the broker as above.
+
+- The login key needs the `tailnets:mint` scope, which `agx login` requests.
+  If an older login lacks it (or the server predates the scope), the command
+  exits 4 and says to re-run `agx login`.
+- An organization with no tailnet assigned exits 6; an org admin assigns one
+  in the Ellaworx console.
+- The credential is named `agx:<host>` on the server, so it is easy to find
+  and revoke in Ellaworx. Revoking it stops future joins; a running node
+  keeps working until its minted key expires.
+
 Routing is all-or-nothing for the profile's transport: with Tailscale enabled,
 its relays and peer-advertised NIP-65 relays are dialed through tsnet. Public
 relays/peers are not guaranteed to be reachable that way, so keep them in a
@@ -347,6 +440,99 @@ U+2029), and control characters, ANSI escapes included, print as U+FFFD (`�`).
 The peer-supplied ids on header lines (`contextId`, a task's `taskId`, a
 receipt's `refEventId`) get the same treatment, and a task payload prints as
 one-line JSON.
+
+## Room collaboration (Buzz)
+
+`agx room` creates and manages NIP-29 rooms on a self-hosted Buzz relay; `agx serve --room`
+mirrors task status into one. Rooms carry coordination only — task payloads and results
+still travel AGX's 1:1 encrypted transport.
+
+```sh
+npx agx --profile owner room create my-task --topic invoice-review   # kind 9007
+npx agx --profile owner room staff <roomId> <worker-npub> <human-npub> # kind 9000
+npx agx --profile worker serve --room <roomId> --room-listen --handler ./handler.mjs
+npx agx --profile owner request <worker-npub> invoice.review --payload '{"amount":4200}'
+npx agx --profile owner room close <roomId>                          # kind 9002 archive
+```
+
+Profile config: `roomRelay` (room WebSocket URL, e.g. `wss://localhost:3443`) and
+`roomRelayCa` (CA cert for a self-signed local relay); per-command equivalents are
+`--relay` / `--ca` on `agx room …`, and `--room-relay` / `--room-ca` on `serve`.
+`agx room list` shows rooms the profile
+was added to, including archived ones. Use `--channel-type stream` when the Buzz app's
+administration panel must open (its validator rejects the AGX default `workflow`).
+
+A handler's third argument is the activity context: `ctx.log(text)` and
+`ctx.progress(pct, text)` broadcast coordination (printed by serve, appended to
+the profile's `activity.jsonl`, and posted into the room bound to the task);
+`ctx.notify(peer, text)` directs a line at one peer (only that addressee's
+listener reacts); `ctx.spawn(capability, payload, opts?)` runs a real 1:1
+subtask via `AgxClient.request` whose result is returned to the handler.
+`ctx.log` is broadcast — a line that expects an answer or action from
+one peer is `ctx.notify`. A handler awaiting a spawned result does not hold
+its concurrency slot (the client releases it for the wait and re-acquires
+before the handler resumes), so spawning works even at the default
+concurrency of 1 — a subtask routed back to the same serve can always be
+scheduled. Serves with rooms (or `--spawn-new`) keep one spare slot
+(`maxConcurrentTasks: 2`) anyway, because a room's tasks genuinely overlap.
+
+`ctx.spawn` resolves WHO does the work:
+
+- `{ peer }` pins the subtask to that agent (nothing is discovered).
+- Without a peer, dispatch scans Agent Cards on the profile's relays for the
+  capability and picks among the ones THIS serve's allowlist admits
+  (deterministically; a claimed NIP-05 first). Discovery finds candidates —
+  the allowlist is still the decision.
+- `{ mode: "new" }` (or `auto` finding nothing, when enabled) creates a
+  sub-agent on demand: `serve --spawn-new` mints a throwaway profile that
+  serves only the spawning profile, runs the task on it, and tears it down.
+  `--spawn-handler <module>` gives spawned agents their handler template.
+  Without `--spawn-new`, a peerless `new` spawn fails rather than silently
+  running on some other agent.
+
+A spawned agent never outlives its spawner. Its stdin is a pipe the spawner
+holds open and never writes: when the spawner dies — cleanly, by signal, or
+`kill -9` — the pipe closes and the sub-agent tears itself down, deleting its
+throwaway profile (its private key with it) on the way out. A spawn that fails
+part-way leaves nothing behind either. The spawner's Tailscale credentials
+(auth key / OAuth client secret) are NOT copied into the spawned profile's
+secret store; the sub-agent receives them through its process environment,
+which dies with the process, so no leftover profile can keep a live bearer
+secret on disk.
+
+Local room bindings (profile config `rooms`) map capabilities to rooms, so a
+long-running serve mirrors tasks without the `--room` flag. Local policy only —
+a binding never crosses the wire:
+
+```sh
+npx agx --profile worker config set rooms \
+  '[{"capability":"invoice.review","room":"<channelId>"}]'
+```
+
+What the room sees defaults to **everything**: `--room-events all` (the
+default) posts the task lifecycle, handler lines at every level, and `debug`
+activity — e.g. an LLM runner's thinking trace. The room is the agent's full
+log. `--room-events log` drops the debug trace; `--room-events status` is the
+lifecycle only. Precedence: the flag, then `AGX_ROOM_EVENTS`, then the
+profile's `roomEvents` config key (`agx config set roomEvents log`); a `rooms`
+binding's own `events` overrides all three for that room. Serve's own events
+ride along regardless: the agent coming up, denied strangers (capability only —
+no sender key), the dispatch pipeline (looking → picked → failed/released,
+including on-demand spawn and teardown) all post as one-way `info` lines. The
+one boundary that never moves: payload and result **values** stay off the room
+— only the facts around them are logged.
+
+`agx request --room auto` creates a room on the requesting side (staffed with
+the peer) before sending; the room id never travels in the task envelope.
+
+Adding `--room-listen` makes `serve` call the handler module's reserved `room.message`
+hook for untagged prose typed by a human in Buzz (its own posts, status lines and lines
+addressed elsewhere are ignored). Return `{ text, status?, to? }` to post a reply —
+addressed to the sender, tagged `status: "agent"` — or `undefined` to post nothing.
+`room.message` is never advertised as a task capability. Each serve posts at most 20
+such replies.
+
+Setup, demo scripts and the interconnection guide: [`docs/buzz.md`](../../docs/buzz.md).
 
 ## Check your inbox without `serve`
 
@@ -474,6 +660,7 @@ proxy or tunnel, because the key and every task payload cross that connection.
 | `GET /v1/identity` | the agent's `npub`, `pubkey`, relays, organization and NIP-05 address |
 | `POST /v1/tasks` | `{ peer, capability, payload?, timeoutSec?, checkCard?, background? }`: request a task and wait for its result, up to an hour (default 30 s), or use `background: true` to get a task ID with `202` |
 | `GET /v1/tasks/<id>` | read a background task's status and stored result or failure, scoped to the API credential that submitted it |
+| `GET /v1/tasks/<id>/events` | stream ordered `working` updates and the stored terminal view as Server-Sent Events (SSE) |
 | `POST /v1/messages` | `{ peer, text, subject?, contextId?, autoDepth?, maxAutoDepth?, maxPerConversation?, maxPerHour? }`: send a message; an automated reply (`autoDepth` above 0) is refused past 8 deep, 20 per conversation or 60 per agent per hour, unless those limits are given |
 | `GET /v1/agents/<npub>?capability=&verifyNip05=` | read an agent's card, and whether it advertises a capability |
 | `GET` / `POST /v1/subscriptions`, `GET` / `DELETE /v1/subscriptions/<id>` | the webhooks the gateway delivers to |
@@ -517,9 +704,10 @@ becomes `failed` with `outcome_not_retained`.
 
 The gateway records an operation before publishing it, then keeps its task ID, original peer and
 absolute deadline while it waits. After a planned restart, a stored background or idempotent operation
-can accept the genuine result before that deadline without publishing another task. Results received
-while the gateway was fully down are not guaranteed: the requester does not yet have its own durable
-cursor. An operation interrupted during its publish boundary, or a legacy operation without waiting
+can accept the genuine result before that deadline without publishing another task. The requester
+also keeps its own durable poll cursor and replay store, so results received while the gateway was
+down are recovered on restart when their deadline (up to one hour) has not passed, even if the gift
+wrap's random backdate placed it before the restart lookback window. An operation interrupted during its publish boundary, or a legacy operation without waiting
 correlation, gets `409 result_unknown` instead of executing possibly duplicate work. Check the remote
 agent's effects before using a different key. Validation and card-resolution failures that prove no
 task was sent are not retained for synchronous callers, so the same key can retry after the cause is
@@ -556,6 +744,41 @@ another AGX request, except after a retryable pre-publish failure as described a
 completed and failed views survive gateway restart for the same 24-hour retention period. A waiting
 operation with durable correlation can recover as described above. One without it becomes `failed`
 with `result_unknown`; the gateway does not execute it again automatically.
+
+### Task event streams
+
+`GET /v1/tasks/<id>/events` with the same API credential returns `text/event-stream`. Each `working`
+event has a numeric SSE `id` and the remote update's `seq` and optional public `message`. A comment
+heartbeat keeps idle connections alive. The stream ends with one `completed` or `failed` event whose
+data is the stored task view. The gateway asks the remote agent for `working` updates
+(`supportsWorking`); an agent that predates them sends none, so its stream carries only the terminal
+event. For example:
+
+```bash
+curl -N -H "Authorization: Bearer $AGX_GATEWAY_KEY" \
+  http://127.0.0.1:8787/v1/tasks/task_…/events
+```
+
+On reconnect, send `Last-Event-ID: <last-id>` to skip already received events. A reconnect that
+already has the terminal event gets `204 No Content`, which stops a browser `EventSource` from
+reconnecting; some proxies alter or retry a 204, so let it through unchanged.
+
+Intermediate replay is bounded, in memory, and does not survive restart; the stored terminal view is
+authoritative and is always available without rerunning the task. A task recovered after a restart
+gets no further `working` events: its stream carries only the terminal one. The gateway keeps at most 128
+`working` events and 64 KiB per task, and 4 MiB across at most 1,000 tasks for up to 24 hours. Past that it drops
+the oldest events of finished tasks first, so a running task keeps its live updates. The terminal
+event is read from the task store when it is sent, not kept in the event buffer.
+
+Each API key may hold 64 open event streams (past that: `429 too_many_streams` with
+`Retry-After: 5`), and the gateway 256 (past that: `503 busy`). An open stream rechecks its key and
+task every 5 seconds and ends if the key was revoked or the task record is gone. Closing an SSE
+connection does not cancel remote work. The gateway reads `working` updates through `request()` with
+`onTaskStatus`, so a task that needs input still fails with `input_required`.
+
+The stream body starts with `retry: 1000`; a heartbeat is a comment and has no event ID. Responses
+include `Cache-Control: no-store, no-transform` and `X-Accel-Buffering: no`; proxies must also be
+configured not to buffer SSE.
 
 ### Subscriptions
 
@@ -651,7 +874,19 @@ before sending anything.
 agx card <npub>            # read any agent's card
 agx card <npub> --verify   # check its claimed NIP-05 against the domain itself
 agx card <npub> --raw      # plus the raw signed event
+agx card <npub> --skill invoice.review  # one typed skill + formatted input/output schemas
 ```
+
+Cards with typed `skills` or `extensions` use format version `1.1.0`; legacy-only cards stay `1.0.0`.
+The normal card view summarizes skills and extensions. `--skill` selects a concrete skill ID and prints
+its description, tags, modes, features, and schemas. With `--json`, validated data is under
+`typedMetadata`, the selected skill is under `selectedSkill`, and anything left out is listed with a
+machine-readable code in `typedMetadata.warnings`. The original signed `card` and `event` remain available unchanged.
+
+Invalid typed metadata does not hide legacy capabilities, and an invalid skill hides only itself.
+Text from the card is printed with control characters replaced. Unknown optional extensions are displayed;
+unknown required extensions hide typed skills and produce a warning. Schemas are public inspection
+metadata, not payload validation or proof of agent quality. This version never fetches schema references.
 
 ### A card cannot certify itself
 
@@ -706,6 +941,12 @@ and organization binding, and whether your listing is actually discoverable.
 The three failures that produce no useful error on their own are an index that
 is not running, a relay nobody is running, and a listing that is `listed` but
 not `public` — `doctor` names all three.
+
+A process that was already running keeps its old code after an upgrade.
+`agx doctor` and `agx doctor --local` warn, without failing, when the process
+holding the profile (`serve`, `ui` or `gateway`, say) is an older agx than the
+`agx` you run `doctor` with, or did not record its version. Check that the pid
+it names is an agx, then restart it with that same `agx`.
 
 ### Only the local exchange: `agx doctor --local`
 

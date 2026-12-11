@@ -1,4 +1,5 @@
 import { chmodSync, existsSync } from "node:fs";
+import { hostname } from "node:os";
 import { GIFT_WRAP_KIND, normalizePubkey } from "@nostr-agx/nostr";
 import kleur from "kleur";
 import WebSocket from "ws";
@@ -12,6 +13,7 @@ import {
 import { inspectLock, loadPendingLogin } from "../lib/device-flow.js";
 import { AgxCliError, EXIT } from "../lib/errors.js";
 import { loadIdentityFile } from "../lib/identity.js";
+import { liveLockHolder } from "../lib/lock.js";
 import { heading, json, say } from "../lib/output.js";
 import {
 	agxHome,
@@ -25,6 +27,7 @@ import {
 } from "../lib/paths.js";
 import { runtime } from "../lib/runtime.js";
 import { FileSeenStore, loadState } from "../lib/state.js";
+import { AGX_CLI_VERSION, isOlderRelease } from "../lib/version.js";
 
 /** A login closer to expiry than this is worth a warning. */
 const EXPIRY_WARNING_MS = 7 * 24 * 60 * 60 * 1000;
@@ -320,6 +323,33 @@ function probeRelay(url: string, timeoutMs = 4000): Promise<RelayProbe> {
 	});
 }
 
+/** The lock file's host is printed only when it looks like a host name. */
+const PLAIN_HOST_NAME = /^[A-Za-z0-9._-]{1,253}$/;
+
+/**
+ * A running process keeps the code it started with, so an upgrade does not reach
+ * a `serve`, `ui` or `gateway` until it is restarted. Only ever a warning.
+ */
+function runningAgxCheck(profileName: string): Check | null {
+	const holder = liveLockHolder(profileName);
+	if (!holder || (holder.version && !isOlderRelease(holder.version, AGX_CLI_VERSION))) {
+		return null;
+	}
+	let where = "";
+	if (holder.host && holder.host !== hostname()) {
+		where = PLAIN_HOST_NAME.test(holder.host) ? ` on ${holder.host}` : " on another host";
+	}
+	const runs = holder.version
+		? `runs agx ${holder.version}`
+		: "did not record its version in a form this agx can read";
+	return {
+		name: "running agx",
+		verdict: "warn",
+		detail: `pid ${holder.pid}${where} holds profile "${profileName}" and ${runs}; the installed agx is ${AGX_CLI_VERSION}`,
+		remediation: `Check that pid ${holder.pid} is an agx. Restart it with the same agx you ran doctor with.`,
+	};
+}
+
 export async function doctorCommand(options: DoctorOptions): Promise<void> {
 	const profileName = resolveProfileName(options.profile);
 	const profile = effectiveProfile(profileName);
@@ -396,6 +426,11 @@ export async function doctorCommand(options: DoctorOptions): Promise<void> {
 					? "agx relay\n(run it in another terminal and leave it running)"
 					: undefined,
 		});
+	}
+
+	const running = runningAgxCheck(profileName);
+	if (running) {
+		checks.push(running);
 	}
 
 	// `--local` stops after the relays, with one check of its own. Everything

@@ -40,6 +40,10 @@ import { dirname, join } from "node:path";
  *                                         with their signing secrets
  *     profiles/<name>/gateway-task-operations.json
  *                                         idempotent and background task operations and outcomes
+ *     profiles/<name>/gateway-requester-state.json
+ *                                         `agx gateway` outbound requester poll cursor
+ *     profiles/<name>/gateway-requester-seen.json
+ *                                         `agx gateway` outbound requester replay-protection ids
  *     profiles/<name>/tailscale.json       opt-in Tailscale auth key / OAuth client secret
  *                                         (only when `agx tailscale enable` stored one)
  */
@@ -97,6 +101,16 @@ export function gatewaySubscriptionsPath(profile: string): string {
 /** Idempotent task submissions and their retained outcomes. */
 export function gatewayTaskOperationsPath(profile: string): string {
 	return join(profileDir(profile), "gateway-task-operations.json");
+}
+
+/** `agx gateway`'s outbound requester poll cursor. */
+export function gatewayRequesterStatePath(profile: string): string {
+	return join(profileDir(profile), "gateway-requester-state.json");
+}
+
+/** `agx gateway`'s outbound requester replay-protection ids. */
+export function gatewayRequesterSeenPath(profile: string): string {
+	return join(profileDir(profile), "gateway-requester-seen.json");
 }
 
 /** Tailscale auth material for this profile, kept out of `config.json`. */

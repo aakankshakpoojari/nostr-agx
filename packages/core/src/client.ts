@@ -1,5 +1,20 @@
-import { AgxPublicError, AgxTaskDeclined, AgxTaskFailedError } from "./errors";
+import {
+	AGX_AGENT_CARD_LIMITS,
+	agxEncodedJsonBytes,
+	parseAgxAgentSkill,
+} from "./agent-card";
+import {
+	AgxInvalidInputError,
+	AgxPublicError,
+	AgxTaskDeclined,
+	AgxTaskFailedError,
+} from "./errors";
 import { randomId } from "./id";
+import {
+	agxWireJson,
+	validateAgxJsonPayload,
+	validateAgxJsonSchema,
+} from "./json-schema";
 import { type AgxLogger, noopLogger } from "./logger";
 import { InMemorySeenStore, type SeenStore } from "./seen-store";
 import {
@@ -19,10 +34,14 @@ import {
 	type TaskResultEnvelope,
 	type InputRequirement,
 	type InputRequiredUpdate,
+	type TaskStatusUpdate,
+	type TaskWorkingUpdate,
 } from "./task";
 import type {
+	AgxAgentSkill,
 	AgxIncomingMessage,
 	AgxIncomingReceipt,
+	AgxPeerCard,
 	AgxTransportListenerOptions,
 	AgxTransport,
 	Unsubscribe,
@@ -49,6 +68,23 @@ export type TaskHandler<Payload = unknown, Output = unknown> = (
 	ctx: HandlerContext,
 ) => Output | Promise<Output>;
 
+export type AgxTaskContract = Omit<AgxAgentSkill, "id">;
+
+const taskContractFields = new Set([
+	"description",
+	"tags",
+	"inputModes",
+	"outputModes",
+	"inputSchema",
+	"outputSchema",
+	"features",
+]);
+
+interface RegisteredTaskHandler {
+	handler: TaskHandler;
+	contract?: AgxTaskContract;
+}
+
 export type HandlerContext = {
 	/** The peer that sent the task request. */
 	from: string;
@@ -58,6 +94,12 @@ export type HandlerContext = {
 	eventId: string;
 	/** Ask the task requester for input and resume when it replies. */
 	requestInput(requirement: InputRequirement): Promise<unknown>;
+	/** Publish a best-effort public `working` update (at most 2000 characters; never
+	 * raw reasoning or internal error detail). Sends nothing unless the request
+	 * opted in with `supportsWorking`, nothing from the moment an input request
+	 * starts sending until the handler resumes with the answer, and nothing once the task has finished or been canceled. A
+	 * failed or oversized publish is logged and dropped; it never fails the task. */
+	report(message?: string): Promise<void>;
 };
 
 /** Context for the trust/authorization hook, evaluated before a task runs. */
@@ -144,6 +186,8 @@ interface Pending {
 	 * if its sender matches — correlation by `taskId` alone is forgeable, since the
 	 * responder legitimately knows the `taskId`. */
 	peer: string;
+	onTaskStatus?: (update: TaskStatusUpdate) => void | Promise<void>;
+	lastStatusSeq: number;
 	durableKey?: string;
 	deadlineAt?: number | null;
 	timeoutMs?: number;
@@ -170,15 +214,21 @@ interface SendRequestOptions {
 	/** Local storage key. Null disables persistence for this request. */
 	storageKey?: string | null;
 	supportsInput?: boolean;
+	supportsWorking?: boolean;
+	onTaskStatus?: (update: TaskStatusUpdate) => void | Promise<void>;
 	onUpdate?: (update: TaskResultEnvelope) => void;
 	onError?: (error: Error) => void;
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const MAX_WORKING_MESSAGE_CHARS = 2000;
 const DEFAULT_MAX_RESTORED_REQUESTS = 256;
 const DEFAULT_MAX_PENDING_TASK_INPUTS = 32;
 const DEFAULT_MAX_INPUT_TIMEOUT_MS = 5 * 60_000;
 const MAX_QUEUED_TASK_RUNS = 100;
+/** How many requests' peers are remembered after the requests finish, to
+ * recognise a late `working` update (oldest forgotten first). */
+const MAX_REMEMBERED_REQUESTS = 1024;
 const INPUT_UNSUPPORTED_ERROR =
 	"AGX task requires input; this request does not support interactive input";
 const INPUT_CANCELLED_ERROR = "AGX task was canceled by its requester";
@@ -220,6 +270,30 @@ function fitPublicMessage(message: string): string {
 	const last = message.charCodeAt(MAX_RESULT_ERROR - 1);
 	const splitsPair = last >= 0xd800 && last <= 0xdbff;
 	return message.slice(0, splitsPair ? MAX_RESULT_ERROR - 1 : MAX_RESULT_ERROR);
+}
+
+/** Where a task message ranks among the messages sent in the same second:
+ * `working` updates by `seq`, then an input request, then a result. Everything
+ * else ranks 0 and, among itself, keeps the transport's order. Read only for
+ * messages labelled as task traffic, like `dispatchMessage`, and used for ORDER
+ * alone: a lookalike label or a made-up `seq` can move a message among the ones
+ * sent in the same second, never decide whether or how it is handled. */
+function taskStep(msg: AgxIncomingMessage): [rank: number, seq: number] {
+	if (msg.contentType !== TASK_CONTENT_TYPE) {
+		return [0, 0];
+	}
+	const env = parseTaskEnvelope(msg.text);
+	if (env?.t !== "res") {
+		return [0, 0];
+	}
+	switch (env.status) {
+		case "working":
+			return [0, env.seq];
+		case "input-required":
+			return [1, 0];
+		default:
+			return [2, 0];
+	}
 }
 
 interface TransportLifecycle {
@@ -324,10 +398,21 @@ export class AgxClient {
 	private readonly receiptListeners = new Set<
 		(receipt: AgxIncomingReceipt) => void
 	>();
-	private readonly handlers = new Map<string, TaskHandler>();
+	private readonly handlers = new Map<string, RegisteredTaskHandler>();
 	private readonly pending = new Map<string, Pending>();
+	/** The peer each recent request went to, kept after the request finishes. */
+	private readonly requestedPeers = new Map<string, string>();
 	private readonly pendingTaskInputs = new Map<string, PendingTaskInput>();
 	private readonly activeInboundTasks = new Map<string, { canceled: boolean }>();
+	/** Per RUNNING inbound task, its concurrency-slot handles, keyed as
+	 * {@link activeInboundTaskKey}. A handler that awaits an outbound request
+	 * made from itself (`request`'s `spawnOf`) uses them to park — release the
+	 * slot for the wait, re-acquire before resuming. Registered in `runTask`
+	 * for exactly the handler's lifetime. */
+	private readonly taskSlots = new Map<
+		string,
+		{ release: () => void; acquire: () => Promise<void> }
+	>();
 	private readonly cancellationSends = new Set<Promise<void>>();
 	/** Durable-client request sends, from the first record write to the waiting write. */
 	private readonly requestSends = new Set<Promise<void>>();
@@ -418,13 +503,57 @@ export class AgxClient {
 		return new TextEncoder().encode(text).length <= MAX_BODY_BYTES;
 	}
 
-	/** Register a capability handler. The set of registered keys is what `start()`
-	 * advertises on the Agent Card (discovery + capability matching are automatic). */
+	/** Register a capability handler and, optionally, its public typed contract.
+	 * The contract must pass the same rules the Agent Card applies to a typed
+	 * skill, so a contract accepted here can always be published. The client
+	 * keeps its own copy: changing `contract` afterwards has no effect. */
 	handle<Payload = unknown, Output = unknown>(
 		capability: string,
 		handler: TaskHandler<Payload, Output>,
+		contract?: AgxTaskContract,
 	): this {
-		this.handlers.set(capability, handler as TaskHandler);
+		let registered: AgxTaskContract | undefined;
+		if (contract) {
+			// Stricter than a card reader, which ignores unknown fields: here an
+			// unknown field is most likely a typo such as `inputschema`.
+			const unknownField = Object.keys(contract).find(
+				(field) => !taskContractFields.has(field),
+			);
+			if (unknownField !== undefined) {
+				throw new Error(
+					`AGX handler ${capability} contract: unknown field ${unknownField.slice(0, 120)}`,
+				);
+			}
+			const parsed = parseAgxAgentSkill({ ...contract, id: capability });
+			if ("problem" in parsed) {
+				throw new Error(
+					`AGX handler ${capability} contract: ${parsed.problem}`,
+				);
+			}
+			// The card carries every typed skill, so check the set this one
+			// would join (replacing any earlier contract for the capability).
+			const skills = [
+				...this.typedSkills().filter((skill) => skill.id !== capability),
+				parsed.skill,
+			];
+			if (skills.length > AGX_AGENT_CARD_LIMITS.skills) {
+				throw new Error(
+					`AGX handler ${capability} contract: more than ${AGX_AGENT_CARD_LIMITS.skills} typed skills`,
+				);
+			}
+			const bytes = agxEncodedJsonBytes({ skills });
+			if (bytes === null || bytes > AGX_AGENT_CARD_LIMITS.metadataBytes) {
+				throw new Error(
+					`AGX handler ${capability} contract: typed skills would exceed ${AGX_AGENT_CARD_LIMITS.metadataBytes} bytes as encoded in the Agent Card event`,
+				);
+			}
+			const { id: _id, ...copy } = parsed.skill;
+			registered = copy;
+		}
+		this.handlers.set(capability, {
+			handler: handler as TaskHandler,
+			contract: registered,
+		});
 		return this;
 	}
 
@@ -433,34 +562,143 @@ export class AgxClient {
 		return [...this.handlers.keys()];
 	}
 
-	/**
-	 * Send a task and return progress events plus its final `result` promise.
-	 * Live updates and final results use the pending-request dispatch path, so
-	 * polling-only transports work as well.
-	 */
+	private typedSkills(): AgxAgentSkill[] {
+		return [...this.handlers].flatMap(([id, registered]) => {
+			if (!registered.contract) {
+				return [];
+			}
+			// Features are the contract author's to declare; add none here.
+			return [{ ...registered.contract, id }];
+		});
+	}
+
+	/** Check the payload against the peer's typed skill before anything is
+	 * published or registered, throwing {@link AgxInvalidInputError} on a
+	 * failure. It checks only when the peer's card has a valid input schema
+	 * for exactly this capability; with no card, no such skill or schema, an
+	 * invalid schema, or a failed lookup, the payload is sent unchecked.
+	 * Callers await this only when `validate` is set, so a plain request still
+	 * publishes in the same tick. The peer lookup runs before the request's
+	 * `timeoutMs` deadline starts, so that deadline does not cover it. */
+	private async preflightInput(
+		peer: string,
+		capability: string,
+		payload: unknown,
+	): Promise<unknown> {
+		this.assertRestored();
+		let card: AgxPeerCard | null = null;
+		try {
+			card = (await this.transport.resolvePeer(peer)).card;
+		} catch (error) {
+			this.log.debug?.("AGX: peer card lookup failed; sending unchecked", {
+				peer,
+				capability,
+				error: String(error),
+			});
+		}
+		const schema = card?.skills?.find(
+			(candidate) => candidate.id === capability,
+		)?.inputSchema;
+		// A transport need not run the card reader's checks, so make sure the
+		// schema is one this client can apply before trusting its verdict.
+		if (!schema || validateAgxJsonSchema(schema)) return payload;
+		const wire = agxWireJson(payload);
+		if (!wire.ok) {
+			throw new AgxInvalidInputError(`$: ${wire.problem}`);
+		}
+		const problem = validateAgxJsonPayload(schema, wire.value);
+		if (problem) {
+			throw new AgxInvalidInputError(problem);
+		}
+		// Send the value that was checked, so a toJSON that answers differently
+		// on a second call cannot put something else on the wire.
+		return wire.value;
+	}
+
+	/** Send a task to a peer and await its correlated result. Rejects on a `failed`
+	 * result, an unsupported capability, timeout, or opted-in schema preflight. */
 	async request<Output = unknown>(
 		peer: string,
 		capability: string,
 		payload: unknown,
-		opts?: { timeoutMs?: number; storageKey?: string | null },
+		opts?: {
+			timeoutMs?: number;
+			validate?: boolean;
+			/** Receives the responder's `working` updates, in `seq` order. It is
+			 * called without being awaited and never delays dispatch; a thrown
+			 * error or rejected promise is logged. */
+			onTaskStatus?: (update: TaskStatusUpdate) => void | Promise<void>;
+			storageKey?: string | null;
+			/** The inbound task of THIS client that the request is made from (a
+			 * handler spawning a subtask, `ctx.spawn` in serve). While the caller
+			 * awaits the subtask's result, that task's concurrency slot is
+			 * released and re-acquired when the result arrives: a parked parent
+			 * must not count against `maxConcurrentTasks`, or a subtask that
+			 * routes back to this same client could never be scheduled — the
+			 * parent holds a slot while it waits, and every spare slot fills
+			 * with parked parents under load. Ignored when no such task is
+			 * running (e.g. a spawn from outside any task handler). */
+			spawnOf?: { from: string; taskId: string };
+		},
 	): Promise<Output> {
+		// `spawnOf` is plumbing for this method's parking, never request state.
+		const { spawnOf, ...requestOpts } = opts ?? {};
+		// The request is not tracked until it is sent, so a stop() that runs while
+		// the preflight is awaited has to be noticed here.
+		const stopCount = this.stopCount;
+		const sent = opts?.validate
+			? await this.preflightInput(peer, capability, payload)
+			: payload;
+		if (this.stopCount !== stopCount) throw new Error("AGX client stopped");
 		const { result } = await this.sendRequest<Output>(
 			peer,
 			capability,
-			payload,
-			{ ...opts, supportsInput: false },
+			sent,
+			{
+				...requestOpts,
+				supportsInput: false,
+				// Ask for working updates only when the caller can receive them.
+				supportsWorking: typeof opts?.onTaskStatus === "function",
+			},
 		);
+		if (spawnOf) {
+			const slot = this.taskSlots.get(
+				this.activeInboundTaskKey(
+					this.normalizeId(spawnOf.from),
+					spawnOf.taskId,
+				),
+			);
+			if (slot) {
+				slot.release();
+				try {
+					return await result;
+				} finally {
+					// Re-acquire BEFORE the handler resumes, so the rest of it still
+					// runs inside the concurrency limit. A stop that breaks this
+					// mid-task wait rejects here — the handler fails and its
+					// requester gets a `failed` result, never a silent timeout.
+					await slot.acquire();
+				}
+			}
+		}
 		return result;
 	}
 
 	/** Send a task to a peer and await its correlated result. Rejects on a `failed`
-	 * result, an unsupported capability, or timeout. */
+	 * result, an unsupported capability, timeout, or opted-in schema preflight. */
 	async streamRequest<Output = unknown>(
 		peer: string,
 		capability: string,
 		payload: unknown,
-		opts?: { timeoutMs?: number },
+		opts?: { timeoutMs?: number; validate?: boolean },
 	): Promise<StreamResponse<Output>> {
+		// The request is not tracked until it is sent, so a stop() that runs while
+		// the preflight is awaited has to be noticed here.
+		const stopCount = this.stopCount;
+		const sent = opts?.validate
+			? await this.preflightInput(peer, capability, payload)
+			: payload;
+		if (this.stopCount !== stopCount) throw new Error("AGX client stopped");
 		const taskId = randomId();
 		let resolveResult!: (output: Output) => void;
 		let rejectResult!: (error: Error) => void;
@@ -481,10 +719,11 @@ export class AgxClient {
 			this.log,
 		);
 		try {
-			const { result } = await this.sendRequest<Output>(peer, capability, payload, {
+			const { result } = await this.sendRequest<Output>(peer, capability, sent, {
 				...opts,
 				taskId,
 				supportsInput: true,
+				supportsWorking: true,
 				onUpdate: (update) => stream[STREAM_HANDLE_UPDATE](update),
 				onError: (error) => stream[STREAM_HANDLE_ERROR](error),
 			});
@@ -516,6 +755,7 @@ export class AgxClient {
 		timeoutMs?: number;
 		restored?: boolean;
 		published?: boolean;
+		onTaskStatus?: (update: TaskStatusUpdate) => void | Promise<void>;
 		onUpdate?: (update: TaskResultEnvelope) => void;
 		onError?: (error: Error) => void;
 	}): { pending: Pending; result: Promise<unknown> } {
@@ -530,13 +770,18 @@ export class AgxClient {
 				timeoutMs: options.timeoutMs,
 				restored: options.restored,
 				published: options.published,
+				onTaskStatus: options.onTaskStatus,
+				lastStatusSeq: 0,
 				onUpdate: options.onUpdate,
 				onError: options.onError,
 			};
 			this.armDeadline(options.taskId, pending);
 			this.pending.set(options.taskId, pending);
 		});
+		// The deadline or a stop() can settle it before any caller holds it:
+		// handled here, that is not an unhandled rejection.
 		result.catch(() => undefined);
+		this.rememberRequest(options.taskId, options.peer);
 		return { pending, result };
 	}
 
@@ -603,7 +848,8 @@ export class AgxClient {
 
 	/** Re-register stored waiting requests without publishing them again. Concurrent
 	 * calls share one restore and later calls return []: attach the returned handles
-	 * exactly once. A stop() during the restore rejects it with nothing registered. */
+	 * exactly once. A stop() during the restore rejects it with nothing registered.
+	 * `onTaskStatus` is not stored: a restored request delivers only its result. */
 	async restorePendingRequests(): Promise<RecoveredPendingRequest[]> {
 		if (!this.pendingRequests) {
 			this.needsRestore = false;
@@ -649,6 +895,9 @@ export class AgxClient {
 
 			const recovered: RecoveredPendingRequest[] = [];
 			for (const record of records as PendingRequestRecord[]) {
+				// A record dropped below is still a finished request of ours: the
+				// peer's late `working` updates are not for `onMessage`.
+				this.rememberRequest(record.taskId, record.peer);
 				if (record.phase === "publishing") {
 					await store.remove(record.key);
 					assertNotStopped();
@@ -726,6 +975,9 @@ export class AgxClient {
 			capability,
 			payload,
 			supportsInput: opts?.supportsInput === true,
+			// Omitted unless true, so a request that does not opt in is byte-for-byte
+			// what a requester that predates `working` sends.
+			...(opts?.supportsWorking === true ? { supportsWorking: true } : {}),
 			timeoutMs: timeoutMs > 0 ? timeoutMs : 0,
 		};
 		const text = encodeTaskEnvelope(envelope);
@@ -745,6 +997,7 @@ export class AgxClient {
 			deadlineAt,
 			durableKey,
 			timeoutMs,
+			onTaskStatus: opts?.onTaskStatus,
 			onUpdate: opts?.onUpdate,
 			onError: opts?.onError,
 		});
@@ -916,6 +1169,43 @@ export class AgxClient {
 		}
 	}
 
+	/** A poll's messages in the order their senders sent them.
+	 *
+	 * A transport that backdates (the Nostr one) stamps each message up to
+	 * `pollLookbackSec` before it was sent, at random, and hands a poll's messages
+	 * over oldest stamp first. So the order they arrive in says nothing about the
+	 * order they were sent in, and a task's `working` updates, its input request
+	 * and its result land scrambled: an update handled after a later one is
+	 * dropped as older, and one handled after the result has no request left to
+	 * belong to.
+	 *
+	 * The sender's `sentAt` is the only record of the real order, and it is the
+	 * sender's word. It is used only inside the window the backdate allows: never
+	 * earlier than the stamp, so no sender can move itself ahead of where its stamp
+	 * already puts it, and never later than the stamp plus `pollLookbackSec`. Within
+	 * one second (sends are stamped to the second, and an update is usually sent
+	 * just before the result) a task's messages rank by what they are, see
+	 * {@link taskStep}. The sort is stable, so ties keep the transport's order. */
+	private inSendOrder(messages: AgxIncomingMessage[]): AgxIncomingMessage[] {
+		const lookback = this.transport.pollLookbackSec ?? 0;
+		return messages
+			.map((msg) => {
+				const claimed = msg.sentAt ?? msg.createdAt;
+				const sent =
+					claimed > msg.createdAt
+						? Math.min(claimed, msg.createdAt + lookback)
+						: msg.createdAt;
+				return { msg, sent, step: taskStep(msg) };
+			})
+			.sort(
+				(a, b) =>
+					a.sent - b.sent ||
+					a.step[0] - b.step[0] ||
+					a.step[1] - b.step[1],
+			)
+			.map(({ msg }) => msg);
+	}
+
 	private async pumpOnce(): Promise<{
 		cursor: number;
 		dispatched: number;
@@ -1016,7 +1306,7 @@ export class AgxClient {
 		};
 		let dispatched = 0;
 		let anyFailed = false;
-		for (const msg of res.messages) {
+		for (const msg of this.inSendOrder(res.messages)) {
 			// `createdAt` is sender-declared: a future-dated event is skipped
 			// entirely without touching seen (the "seen only after dispatch"
 			// invariant is preserved); it is re-polled once it is no longer ahead.
@@ -1178,11 +1468,13 @@ export class AgxClient {
 			this.transportRetained = true;
 		}
 		if (opts?.advertise !== false && this.transport.advertise) {
+			const skills = this.typedSkills();
 			await this.transport
 				.advertise(this.capabilities(), {
 					org: this.identity?.org,
 					nip05: this.identity?.nip05,
 					payloadTypes: [DEFAULT_CONTENT_TYPE, TASK_CONTENT_TYPE],
+					...(skills.length > 0 ? { skills } : {}),
 				})
 				.catch((e) =>
 					this.log.warn?.("AGX: advertise failed", {
@@ -1249,6 +1541,8 @@ export class AgxClient {
 			}
 			p.preservePending = opts?.preservePending === true && p.durableKey !== undefined;
 			const error = new Error("AGX client stopped");
+			// Gone before the awaits below: nothing may reach a rejected request.
+			this.pending.delete(taskId);
 			p.reject(error);
 			p.onError?.(error);
 			p.cancelRequested = !p.preservePending;
@@ -1294,14 +1588,15 @@ export class AgxClient {
 			// `contentType` is peer-supplied, so a task label can't be trusted to mean
 			// "this is task traffic for me". Consume it as a task ONLY when we can
 			// actually service it: a request for a capability WE registered, a result
-			// correlated to a pending request of OURS, or an input correlated to a
-			// handler waiting for it. Anything else — an
-			// unknown capability, an unmatched/late result, a malformed envelope — is
-			// deliberately NOT auto-replied to (a reply would let any peer coax a
-			// signed event out of this identity) and NOT silently dropped; it falls
-			// through to `onMessage` so the host's own trust flow triages it exactly
-			// like a plain message. This is what keeps a task-labelled message from
-			// bypassing a host that gates all inbound traffic in `onMessage`.
+			// or update correlated to a pending request of OURS, or an input
+			// correlated to a handler waiting for it. Anything else — an unknown
+			// capability, an unmatched/late result or update (bar the late `working`
+			// update below), a malformed envelope — is deliberately NOT auto-replied
+			// to (a reply would let any peer coax a signed event out of this
+			// identity) and NOT silently dropped; it falls through to `onMessage` so
+			// the host's own trust flow triages it exactly like a plain message. This
+			// is what keeps a task-labelled message from bypassing a host that gates
+			// all inbound traffic in `onMessage`.
 			const env = parseTaskEnvelope(msg.text);
 			if (env?.t === "req" && this.handlers.has(env.capability)) {
 				await this.handleTaskRequest(msg, env);
@@ -1309,6 +1604,23 @@ export class AgxClient {
 			}
 			if (env?.t === "res" && this.pending.has(env.taskId)) {
 				await this.resolvePending(msg, env);
+				return;
+			}
+			// A `working` update that arrives after its request has finished (a
+			// relay served the result first) is progress on a request WE made, from
+			// the peer we asked: there is nothing left for it to update and nothing
+			// for a host to triage, so it is dropped here. Only that: a late result
+			// or input request, another peer's message and traffic for a task we
+			// never requested still fall through to `onMessage` below.
+			if (
+				env?.t === "res" &&
+				env.status === "working" &&
+				this.requestedPeers.get(env.taskId) === this.normalizeId(msg.from)
+			) {
+				this.log.debug?.("AGX: dropping a working update for a finished request", {
+					taskId: env.taskId,
+					seq: env.seq,
+				});
 				return;
 			}
 			if (env?.t === "input") {
@@ -1408,12 +1720,14 @@ export class AgxClient {
 			await this.onMessage?.(msg);
 			return;
 		}
-		const handler = this.handlers.get(env.capability);
-		if (!handler) {
+		const registered = this.handlers.get(env.capability);
+		if (!registered) {
 			// Unreachable — dispatchMessage only routes here when a handler exists.
 			// Guard defensively and, crucially, do NOT auto-reply.
 			return;
 		}
+		// Refuse a reused active task id before validating its payload, so a
+		// duplicate never answers for (or terminates) the task already running.
 		const peer = this.normalizeId(msg.from);
 		const activeTaskKey = this.activeInboundTaskKey(peer, env.taskId);
 		if (this.activeInboundTasks.has(activeTaskKey)) {
@@ -1422,6 +1736,25 @@ export class AgxClient {
 				from: msg.from,
 			});
 			return;
+		}
+		if (registered.contract?.inputSchema) {
+			const problem = validateAgxJsonPayload(
+				registered.contract.inputSchema,
+				env.payload,
+			);
+			if (problem) {
+				this.log.info?.("AGX: task input failed schema validation", {
+					taskId: env.taskId,
+					capability: env.capability,
+					from: msg.from,
+					error: problem,
+				});
+				await this.sendResult(msg.from, env.taskId, {
+					status: "failed",
+					error: "invalid_input",
+				});
+				return;
+			}
 		}
 		this.activeInboundTasks.set(activeTaskKey, {
 			canceled: false,
@@ -1451,7 +1784,7 @@ export class AgxClient {
 					this.runTask(
 						msg,
 						env,
-						handler,
+						registered,
 						task,
 						onInputRequired,
 						releaseSlot,
@@ -1463,7 +1796,18 @@ export class AgxClient {
 				throw new Error("AGX client stopped before the task handler started");
 			}
 			if (this.maxConcurrentTasks === 1) {
-				await Promise.race([scheduled.completion, scheduled.inputRequired]);
+				// With the only slot held, what the handler waits on can only arrive
+				// through this same pump — so the pump must not wait for the handler
+				// to finish. It waits until the handler either completes or PARKS:
+				// asks for input, or releases its slot to await a spawned subtask
+				// (`request`'s `spawnOf`). A parked handler holds no slot, so the
+				// next message — the subtask, or the result it awaits — is
+				// schedulable instead of deadlocking the pump.
+				await Promise.race([
+					scheduled.completion,
+					scheduled.inputRequired,
+					scheduled.slotReleased,
+				]);
 			}
 		} catch (error) {
 			this.activeInboundTasks.delete(activeTaskKey);
@@ -1489,10 +1833,17 @@ export class AgxClient {
 		completion: Promise<void>;
 		inputRequired: Promise<void>;
 		started: Promise<boolean>;
+		slotReleased: Promise<void>;
 	} {
 		let resolveCompletion!: () => void;
 		let resolveInputRequired!: () => void;
 		let resolveStarted!: (started: boolean) => void;
+		/** Resolves the FIRST time the task's slot is released — completion, or
+		 * the handler parking (input-required, or a spawn it awaits). The
+		 * single-slot pump waits on this instead of only on completion, so a
+		 * parked handler never blocks the pump that must deliver what it is
+		 * waiting for. */
+		let resolveSlotReleased!: () => void;
 		const completion = new Promise<void>((resolve) => {
 			resolveCompletion = resolve;
 		});
@@ -1502,7 +1853,10 @@ export class AgxClient {
 		const started = new Promise<boolean>((resolve) => {
 			resolveStarted = resolve;
 		});
-		const scheduled = { completion, inputRequired, started };
+		const slotReleased = new Promise<void>((resolve) => {
+			resolveSlotReleased = resolve;
+		});
+		const scheduled = { completion, inputRequired, started, slotReleased };
 		this.runningTasks.add(completion);
 
 		let holdingSlot = false;
@@ -1510,6 +1864,7 @@ export class AgxClient {
 			if (!holdingSlot) return;
 			holdingSlot = false;
 			this.activeTaskCount -= 1;
+			resolveSlotReleased();
 			this.queuedTaskRuns.shift()?.start();
 		};
 		const acquireSlot = (): Promise<void> => {
@@ -1593,7 +1948,7 @@ export class AgxClient {
 	private async runTask(
 		msg: AgxIncomingMessage,
 		env: TaskRequestEnvelope,
-		handler: TaskHandler,
+		registered: RegisteredTaskHandler,
 		task: Task,
 		onInputRequired: () => void,
 		releaseSlot: () => void,
@@ -1607,12 +1962,50 @@ export class AgxClient {
 				? Date.now() + env.timeoutMs
 				: undefined;
 		let waitingForInput = false;
+		let statusSeq = 0;
+		// `working` stops the moment the handler returns or throws; publishes
+		// already started are awaited before any terminal result is sent, so no
+		// update ever follows it on the wire.
+		let reportsClosed = false;
+		let reportsInFlight: Promise<void> = Promise.resolve();
+		const closeReports = () => {
+			reportsClosed = true;
+			return reportsInFlight;
+		};
+		// Publish the slot handles for the handler's lifetime, so a spawn it
+		// makes from itself can park this task (see `request`'s `spawnOf`).
+		const slotKey = this.activeInboundTaskKey(
+			this.normalizeId(msg.from),
+			env.taskId,
+		);
+		this.taskSlots.set(slotKey, { release: releaseSlot, acquire: acquireSlot });
 		try {
 			if (active?.canceled) return;
-			const output = await handler(task, {
+			const output = await registered.handler(task, {
 				from: msg.from,
 				capability: env.capability,
 				eventId: msg.eventId,
+				report: async (message) => {
+					// A requester that did not opt in may predate `working` and would
+					// misread it, so send nothing at all.
+					if (env.supportsWorking !== true) return;
+					// Only while the handler runs: not after a cancel, not once it has
+					// returned or thrown.
+					if (reportsClosed || active?.canceled) {
+						return;
+					}
+					// Nothing while an input request is outstanding, from the moment it
+					// starts sending until the answer arrives. Dropped, not queued, and
+					// it uses no seq number.
+					if (waitingForInput) return;
+					statusSeq += 1;
+					const sending = this.sendTaskStatus(msg.from, env.taskId, statusSeq, message);
+					reportsInFlight = Promise.all([
+						reportsInFlight,
+						sending.catch(() => undefined),
+					]).then(() => undefined);
+					await sending;
+				},
 				requestInput: async (requirement) => {
 					if (env.supportsInput !== true) {
 						throw new AgxPublicError(INPUT_UNSUPPORTED_ERROR);
@@ -1664,10 +2057,21 @@ export class AgxClient {
 						...requirement,
 						timeoutMs,
 					};
+					// A `working` publish still in flight must land first, or a requester
+					// would see `working` after `input-required`.
+					await reportsInFlight;
+					// A requirement that cannot be encoded fails like one that could
+					// not be published, so the wait below ends and resets the state.
 					const sent = await this.sendResult(msg.from, env.taskId, {
 						status: "input-required",
 						inputRequestId,
 						requirement: effectiveRequirement,
+					}).catch((error) => {
+						this.log.error?.("AGX: failed to encode the input requirement", {
+							taskId: env.taskId,
+							error: String(error),
+						});
+						return false;
 					});
 					if (!sent) {
 						this.rejectTaskInput(
@@ -1689,12 +2093,38 @@ export class AgxClient {
 					}
 				},
 			});
+			await closeReports();
 			if (active?.canceled) return;
+			let resultOutput: unknown = output;
+			if (registered.contract?.outputSchema) {
+				const wire = agxWireJson(output);
+				const problem = wire.ok
+					? validateAgxJsonPayload(
+							registered.contract.outputSchema,
+							wire.value,
+						)
+					: `$: ${wire.problem}`;
+				if (!wire.ok || problem) {
+					this.log.warn?.("AGX: task output failed schema validation", {
+						taskId: env.taskId,
+						capability: env.capability,
+						error: problem,
+					});
+					await this.sendResult(msg.from, env.taskId, {
+						status: "failed",
+						error: "invalid_output",
+					});
+					return;
+				}
+				// Send the value that was checked, not a second encoding of it.
+				resultOutput = wire.value;
+			}
 			await this.sendResult(msg.from, env.taskId, {
 				status: "completed",
-				output,
+				output: resultOutput,
 			});
 		} catch (err) {
+			await closeReports();
 			if (err instanceof AgxTaskCanceled || active?.canceled) {
 				return;
 			}
@@ -1728,10 +2158,49 @@ export class AgxClient {
 					: "handler failed",
 			});
 		} finally {
+			this.taskSlots.delete(slotKey);
 			this.activeInboundTasks.delete(
 				this.activeInboundTaskKey(this.normalizeId(msg.from), env.taskId),
 			);
 		}
+	}
+
+	/** Best-effort `working` update: an oversized or unpublishable update is logged
+	 * and dropped, never turned into a failed task. */
+	private async sendTaskStatus(
+		to: string,
+		taskId: string,
+		seq: number,
+		message?: string,
+	): Promise<void> {
+		const env: TaskResultEnvelope = {
+			t: "res",
+			taskId,
+			status: "working",
+			seq,
+			...(message === undefined ? {} : { message }),
+		};
+		const text = encodeTaskEnvelope(env);
+		if ((message?.length ?? 0) > MAX_WORKING_MESSAGE_CHARS || !this.fitsWire(text)) {
+			this.log.warn?.("AGX: task status too large; dropping update", {
+				taskId,
+				seq,
+			});
+			return;
+		}
+		await this.transport
+			.publishMessage(to, {
+				text,
+				contextId: taskId,
+				contentType: TASK_CONTENT_TYPE,
+			})
+			.catch((error) =>
+				this.log.warn?.("AGX: failed to publish task status", {
+					taskId,
+					seq,
+					error: String(error),
+				}),
+			);
 	}
 
 	private async sendResult(
@@ -1817,6 +2286,13 @@ export class AgxClient {
 			return;
 		}
 
+		if (env.status === "working") {
+			// Non-terminal progress: never settles the request, never touches its
+			// timer, and cannot cancel it (unlike input-required, which a plain
+			// request() cannot answer).
+			this.receiveWorkingUpdate(p, env);
+			return;
+		}
 		if (env.status === "input-required") {
 			p.onUpdate?.(env);
 			if (!p.onUpdate) {
@@ -1850,6 +2326,42 @@ export class AgxClient {
 			p.resolve(env.output);
 		} else {
 			p.reject(new AgxTaskFailedError(env.error ?? "task failed"));
+		}
+	}
+
+	private receiveWorkingUpdate(p: Pending, env: TaskWorkingUpdate): void {
+		if (env.seq <= p.lastStatusSeq) {
+			this.log.debug?.("AGX: dropping duplicate or older task status", {
+				taskId: env.taskId,
+				seq: env.seq,
+				lastStatusSeq: p.lastStatusSeq,
+			});
+			return;
+		}
+		// Record the sequence number first so a failing listener cannot make the
+		// same update replay, and never lets the listener break the inbox.
+		p.lastStatusSeq = env.seq;
+		p.onUpdate?.(env);
+		const failed = (error: unknown) =>
+			this.log.error?.("AGX: task status listener failed", {
+				taskId: env.taskId,
+				seq: env.seq,
+				error: String(error),
+			});
+		// Called in seq order but never awaited, so a slow listener cannot hold
+		// up dispatch of this or any other request's messages.
+		try {
+			const settled = p.onTaskStatus?.({
+				taskId: env.taskId,
+				status: env.status,
+				seq: env.seq,
+				...(env.message === undefined ? {} : { message: env.message }),
+			});
+			if (settled && typeof settled.then === "function") {
+				settled.then(undefined, failed);
+			}
+		} catch (error) {
+			failed(error);
 		}
 	}
 
@@ -2023,6 +2535,20 @@ export class AgxClient {
 		}
 	}
 
+	/** Remember that a request went to `peer`, so a `working` update that arrives
+	 * after the request has finished can be told from traffic for a task this
+	 * client never made. Bounded: past {@link MAX_REMEMBERED_REQUESTS} the oldest is
+	 * forgotten, and its late updates then reach `onMessage` as before. */
+	private rememberRequest(taskId: string, peer: string): void {
+		this.requestedPeers.set(taskId, peer);
+		if (this.requestedPeers.size > MAX_REMEMBERED_REQUESTS) {
+			const oldest = this.requestedPeers.keys().next().value;
+			if (oldest !== undefined) {
+				this.requestedPeers.delete(oldest);
+			}
+		}
+	}
+
 	/** Reject + remove a pending request after a publish or storage failure. */
 	private async settlePending(taskId: string, error: Error): Promise<void> {
 		const p = this.pending.get(taskId);
@@ -2109,7 +2635,15 @@ export class AgxClient {
 
 type StreamEventData<Output> = {
 	completed: Output;
-	statusUpdate: "delivered" | "input-required" | "completed" | "failed";
+	statusUpdate:
+		| "delivered"
+		| "working"
+		| "input-required"
+		| "completed"
+		| "failed";
+	/** Ordered public `working` updates; duplicates and older ones are dropped
+	 * before they get here. */
+	progress: { seq: number; message?: string };
 	inputRequired: InputRequiredUpdate;
 	error: string;
 };
@@ -2187,6 +2721,10 @@ export class StreamResponse<Output> {
 		event: "inputRequired",
 		data: InputRequiredUpdate,
 	): void;
+	private emit(
+		event: "progress",
+		data: StreamEventData<Output>["progress"],
+	): void;
 	private emit(event: "error", data: string): void;
 	private emit(
 		event: keyof StreamEventData<Output>,
@@ -2228,6 +2766,12 @@ export class StreamResponse<Output> {
 	[STREAM_HANDLE_UPDATE](update: TaskResultEnvelope): void {
 		this.emit("statusUpdate", update.status);
 		switch (update.status) {
+			case "working":
+				this.emit("progress", {
+					seq: update.seq,
+					...(update.message === undefined ? {} : { message: update.message }),
+				});
+				break;
 			case "input-required":
 				this.pendingInputs.add(update.inputRequestId);
 				this.emit("inputRequired", {

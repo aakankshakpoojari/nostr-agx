@@ -5,17 +5,19 @@ ESM + CJS + `.d.ts`, the CLI as one ESM bundle, and the n8n nodes as one CommonJ
 (n8n `require`s them); the gateway n8n nodes are plain `tsc` output, with nothing bundled.
 `@nostr-agx/tailscale` (`integrations/tailscale`) is built with `tsup` and also ships the Go tsnet
 launcher for each platform in `bin/`, which is not checked in: `make -C
-integrations/tailscale/launcher stage` builds it (Go from `launcher/go.mod`). Release them all
-together at the same version.
+integrations/tailscale/launcher stage` builds it (Go from `launcher/go.mod`). `@nostr-agx/buzz`
+(`integrations/buzz`) is built with `tsup` as ESM + CJS + `.d.ts`; the CLI also bundles it. Release
+them all together at the same version.
 
 Releases are published by GitHub Actions ([`publish.yml`](.github/workflows/publish.yml)) with npm
 provenance, which n8n requires of community nodes and which records the commit each package was
 built from.
 
 1. Bump `version` in `packages/core`, `packages/nostr`, `packages/cli`, `packages/n8n-nodes-agx`,
-   `packages/n8n-nodes-agx-gateway` and `integrations/tailscale` `package.json`, the peer ranges
-   on `@nostr-agx/tailscale` (in `packages/cli`) and `@nostr-agx/nostr` (in
-   `integrations/tailscale`) — a `^0.x` range does not reach the next minor — plus
+   `packages/n8n-nodes-agx-gateway`, `integrations/tailscale` and `integrations/buzz`
+   `package.json`, the peer ranges on `@nostr-agx/tailscale` (in `packages/cli`), `@nostr-agx/nostr`
+   (in `integrations/tailscale` and `integrations/buzz`) and `@nostr-agx/core` (in
+   `integrations/buzz`) — a `^0.x` range does not reach the next minor — plus
    `AGX_CORE_VERSION` (`packages/core/src/index.ts`), `AGX_NOSTR_VERSION`
    (`packages/nostr/src/index.ts`) and `AGX_CLI_VERSION` (`packages/cli/src/lib/version.ts`; `version.test.ts` fails if it
    drifts from `packages/cli/package.json`), and the gateway container's `AGX_PACKAGE` in
@@ -50,7 +52,7 @@ On npmjs.com, open each package's **Settings → Trusted Publisher**, choose Git
 enter the repository `ellavox-ai/nostr-agx` and the workflow `publish.yml`.
 
 npm only lets you add a trusted publisher to a package that already exists. For a package's first release
-(`@nostr-agx/tailscale` has none until 0.7.0 is published), add a granular npm access token with publish rights to
+(`@nostr-agx/buzz` has none until 0.8.0 is published), add a granular npm access token with publish rights to
 the scope as the repository secret `NPM_TOKEN`; the workflow uses it while it is set, still with
 provenance. Configure the trusted publisher afterwards and delete the secret.
 

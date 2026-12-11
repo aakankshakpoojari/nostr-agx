@@ -1,11 +1,22 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { AgxClient } from "./client";
-import { AgxPublicError, AgxTaskDeclined } from "./errors";
+import { AgxClient, type AgxTaskContract } from "./client";
+import {
+	AgxInvalidInputError,
+	AgxPublicError,
+	AgxTaskDeclined,
+	AgxTaskFailedError,
+} from "./errors";
 import { randomId } from "./id";
-import { encodeTaskEnvelope, parseTaskEnvelope } from "./task";
+import {
+	encodeTaskEnvelope,
+	parseTaskEnvelope,
+	type TaskEnvelope,
+	type TaskRequestEnvelope,
+} from "./task";
 import type {
 	AgxIncomingMessage,
 	AgxIncomingReceipt,
+	AgxPeerCard,
 	AgxPollResult,
 	AgxResolvedPeer,
 	AgxTransport,
@@ -142,6 +153,32 @@ beforeEach(() => {
 	bus = new MemoryBus();
 });
 
+function pushTaskEnvelope(
+	to: string,
+	from: string,
+	envelope: TaskEnvelope,
+	contextId: string = envelope.taskId,
+): void {
+	bus.pushMessage(to, {
+		from,
+		text: encodeTaskEnvelope(envelope),
+		contextId,
+		messageId: randomId(),
+		subject: null,
+		autoDepth: null,
+		contentType: TASK_CONTENT_TYPE,
+	});
+}
+
+function outboundRequest(): TaskRequestEnvelope {
+	const message = bus.inbox.get(BOB)?.at(-1);
+	const envelope = message ? parseTaskEnvelope(message.text) : null;
+	if (!envelope || envelope.t !== "req") {
+		throw new Error("expected an outbound task request");
+	}
+	return envelope;
+}
+
 describe("AgxClient listener lifecycle", () => {
 	it("can disable live dispatch for hosts that pump explicitly", async () => {
 		const live = liveTransport(BOB);
@@ -260,6 +297,1700 @@ describe("AgxClient task request/response", () => {
 		await bob.pump(); // Bob receives the request, runs the handler, replies
 		await alice.pump(); // Alice receives the correlated result
 		expect(await pending).toBe(5);
+	});
+
+	it("delivers ordered working updates in res envelopes before the terminal result", async () => {
+		const alice = new AgxClient({ transport: bus.transport(ALICE) });
+		const bob = new AgxClient({
+			transport: bus.transport(BOB),
+			authorize: "accept-all",
+		});
+		bob.handle("long.task", async (_task, ctx) => {
+			await ctx.report("started");
+			await ctx.report("almost done");
+			return "done";
+		});
+		const onTaskStatus = vi.fn();
+
+		const pending = alice.request(BOB, "long.task", {}, { onTaskStatus });
+		await bob.pump();
+		const wire = (bus.inbox.get(ALICE) ?? []).map((message) =>
+			parseTaskEnvelope(message.text),
+		);
+		expect(wire).toEqual([
+			{ t: "res", taskId: expect.any(String), status: "working", seq: 1, message: "started" },
+			{ t: "res", taskId: expect.any(String), status: "working", seq: 2, message: "almost done" },
+			{ t: "res", taskId: expect.any(String), status: "completed", output: "done" },
+		]);
+		await alice.pump();
+
+		expect(await pending).toBe("done");
+		expect(onTaskStatus.mock.calls.map(([update]) => update)).toEqual([
+			{ taskId: expect.any(String), status: "working", seq: 1, message: "started" },
+			{ taskId: expect.any(String), status: "working", seq: 2, message: "almost done" },
+		]);
+	});
+
+	it("keeps a plain request pending after a working update and does not cancel it", async () => {
+		const alice = new AgxClient({ transport: bus.transport(ALICE) });
+		const onTaskStatus = vi.fn();
+		const pending = alice.request(BOB, "long.task", {}, {
+			timeoutMs: 1_000,
+			onTaskStatus,
+		});
+		const request = outboundRequest();
+		let settled = false;
+		const watched = pending.finally(() => {
+			settled = true;
+		});
+		watched.catch(() => undefined);
+
+		pushTaskEnvelope(ALICE, BOB, {
+			t: "res",
+			taskId: request.taskId,
+			status: "working",
+			seq: 1,
+			message: "still running",
+		});
+		await alice.pump();
+
+		expect(onTaskStatus).toHaveBeenCalledTimes(1);
+		expect(settled).toBe(false);
+		// Only the original request went out: no cancel, unlike an unsupported input-required.
+		expect(bus.inbox.get(BOB)).toHaveLength(1);
+		await alice.stop();
+		await expect(pending).rejects.toThrow("AGX client stopped");
+	});
+
+	it("drops wrong-peer, duplicate, and older working updates", async () => {
+		const alice = new AgxClient({ transport: bus.transport(ALICE) });
+		const onTaskStatus = vi.fn();
+		const pending = alice.request(BOB, "long.task", {}, {
+			timeoutMs: 1_000,
+			onTaskStatus,
+		});
+		const request = outboundRequest();
+		for (const [from, seq] of [["mallory", 1], [BOB, 2], [BOB, 1], [BOB, 2]] as const) {
+			pushTaskEnvelope(ALICE, from, {
+				t: "res",
+				taskId: request.taskId,
+				status: "working",
+				seq,
+			});
+		}
+		await alice.pump();
+
+		expect(onTaskStatus).toHaveBeenCalledTimes(1);
+		expect(onTaskStatus).toHaveBeenCalledWith({
+			taskId: request.taskId,
+			status: "working",
+			seq: 2,
+		});
+		await alice.stop();
+		await expect(pending).rejects.toThrow("AGX client stopped");
+	});
+
+	it("drops a working update whose contextId is not the task id", async () => {
+		const alice = new AgxClient({ transport: bus.transport(ALICE) });
+		const onTaskStatus = vi.fn();
+		const pending = alice.request(BOB, "long.task", {}, {
+			timeoutMs: 1_000,
+			onTaskStatus,
+		});
+		const request = outboundRequest();
+		pushTaskEnvelope(
+			ALICE,
+			BOB,
+			{ t: "res", taskId: request.taskId, status: "working", seq: 1 },
+			"some-other-context",
+		);
+		await alice.pump();
+
+		expect(onTaskStatus).not.toHaveBeenCalled();
+		await alice.stop();
+		await expect(pending).rejects.toThrow("AGX client stopped");
+	});
+
+	it("routes unknown-task working traffic to onMessage without replying", async () => {
+		const onMessage = vi.fn();
+		const alice = new AgxClient({ transport: bus.transport(ALICE), onMessage });
+		pushTaskEnvelope(ALICE, BOB, {
+			t: "res",
+			taskId: "unknown",
+			status: "working",
+			seq: 1,
+		});
+
+		await alice.pump();
+		expect(onMessage).toHaveBeenCalledTimes(1);
+		expect(bus.inbox.get(BOB) ?? []).toHaveLength(0);
+	});
+
+	it("drops post-terminal working traffic from the responder instead of routing it to onMessage", async () => {
+		const onMessage = vi.fn();
+		const onTaskStatus = vi.fn();
+		const alice = new AgxClient({ transport: bus.transport(ALICE), onMessage });
+		const pending = alice.request(BOB, "long.task", {}, { onTaskStatus });
+		const request = outboundRequest();
+		pushTaskEnvelope(ALICE, BOB, {
+			t: "res",
+			taskId: request.taskId,
+			status: "completed",
+			output: "done",
+		});
+		pushTaskEnvelope(ALICE, BOB, {
+			t: "res",
+			taskId: request.taskId,
+			status: "working",
+			seq: 1,
+			message: "late",
+		});
+
+		await alice.pump();
+		expect(await pending).toBe("done");
+		expect(onTaskStatus).not.toHaveBeenCalled();
+		expect(onMessage).not.toHaveBeenCalled();
+	});
+
+	it("does not extend the request deadline after a working update", async () => {
+		vi.useFakeTimers();
+		try {
+			const alice = new AgxClient({ transport: bus.transport(ALICE) });
+			const onTaskStatus = vi.fn();
+			const pending = alice.request(BOB, "long.task", {}, {
+				timeoutMs: 20,
+				onTaskStatus,
+			});
+			const request = outboundRequest();
+			await vi.advanceTimersByTimeAsync(15);
+			pushTaskEnvelope(ALICE, BOB, {
+				t: "res",
+				taskId: request.taskId,
+				status: "working",
+				seq: 1,
+			});
+			await alice.pump();
+			const rejection = expect(pending).rejects.toThrow("timed out after 20ms");
+			await vi.advanceTimersByTimeAsync(5);
+			await rejection;
+			expect(onTaskStatus).toHaveBeenCalledTimes(1);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("keeps the task running when working publication fails", async () => {
+		const alice = new AgxClient({ transport: bus.transport(ALICE) });
+		const bobTransport = bus.transport(BOB);
+		const publishMessage = bobTransport.publishMessage;
+		bobTransport.publishMessage = async (to, message) => {
+			const env = parseTaskEnvelope(message.text);
+			if (env?.t === "res" && env.status === "working") {
+				throw new Error("relay down");
+			}
+			return publishMessage(to, message);
+		};
+		const warn = vi.fn();
+		const bob = new AgxClient({
+			transport: bobTransport,
+			authorize: "accept-all",
+			logger: { warn },
+		});
+		bob.handle("long.task", async (_task, ctx) => {
+			await ctx.report("progress");
+			return "done";
+		});
+
+		const pending = alice.request(BOB, "long.task", {}, { onTaskStatus: vi.fn() });
+		await bob.pump();
+		await alice.pump();
+		expect(await pending).toBe("done");
+		expect(warn).toHaveBeenCalledWith(
+			"AGX: failed to publish task status",
+			expect.objectContaining({ error: expect.stringContaining("relay down") }),
+		);
+	});
+
+	it("drops an oversized public working message without failing the task", async () => {
+		const alice = new AgxClient({ transport: bus.transport(ALICE) });
+		const bob = new AgxClient({
+			transport: bus.transport(BOB),
+			authorize: "accept-all",
+		});
+		bob.handle("long.task", async (_task, ctx) => {
+			await ctx.report("x".repeat(2001));
+			return "done";
+		});
+
+		const pending = alice.request(BOB, "long.task", {}, { onTaskStatus: vi.fn() });
+		await bob.pump();
+		await alice.pump();
+		expect(await pending).toBe("done");
+		// Read the raw statuses: an oversized update would not even parse.
+		const statuses = (bus.inbox.get(ALICE) ?? []).map(
+			(message) => (JSON.parse(message.text) as { status: string }).status,
+		);
+		expect(statuses).toEqual(["completed"]);
+	});
+
+	it("sends no working update once the handler has finished", async () => {
+		const alice = new AgxClient({ transport: bus.transport(ALICE) });
+		const bob = new AgxClient({
+			transport: bus.transport(BOB),
+			authorize: "accept-all",
+		});
+		let leakedReport: ((message?: string) => Promise<void>) | undefined;
+		bob.handle("long.task", async (_task, ctx) => {
+			leakedReport = ctx.report;
+			return "done";
+		});
+
+		const pending = alice.request(BOB, "long.task", {}, { onTaskStatus: vi.fn() });
+		await bob.pump();
+		await alice.pump();
+		expect(await pending).toBe("done");
+		const before = bus.inbox.get(ALICE)?.length ?? 0;
+		await leakedReport?.("too late");
+		expect(bus.inbox.get(ALICE)?.length ?? 0).toBe(before);
+	});
+
+	it("keeps delivering working updates after a status callback throws", async () => {
+		const error = vi.fn();
+		const alice = new AgxClient({
+			transport: bus.transport(ALICE),
+			logger: { error },
+		});
+		const onTaskStatus = vi
+			.fn()
+			.mockRejectedValueOnce(new Error("listener broke"));
+		const pending = alice.request(BOB, "long.task", {}, {
+			timeoutMs: 1_000,
+			onTaskStatus,
+		});
+		const request = outboundRequest();
+		for (const seq of [1, 2]) {
+			pushTaskEnvelope(ALICE, BOB, {
+				t: "res",
+				taskId: request.taskId,
+				status: "working",
+				seq,
+			});
+		}
+		await expect(alice.pump()).resolves.toBeDefined();
+
+		expect(onTaskStatus).toHaveBeenCalledTimes(2);
+		expect(error).toHaveBeenCalledWith(
+			"AGX: task status listener failed",
+			expect.objectContaining({ seq: 1, error: expect.stringContaining("listener broke") }),
+		);
+		expect(error).toHaveBeenCalledTimes(1); // the pump saw no dispatch failure
+		await alice.stop();
+		await expect(pending).rejects.toThrow("AGX client stopped");
+	});
+
+	it("a slow onTaskStatus listener does not delay the request's own result", async () => {
+		const alice = new AgxClient({ transport: bus.transport(ALICE) });
+		const pending = alice.request(BOB, "long.task", {}, {
+			timeoutMs: 200,
+			onTaskStatus: () => new Promise((resolve) => setTimeout(resolve, 400)),
+		});
+		const request = outboundRequest();
+		pushTaskEnvelope(ALICE, BOB, {
+			t: "res",
+			taskId: request.taskId,
+			status: "working",
+			seq: 1,
+		});
+		pushTaskEnvelope(ALICE, BOB, {
+			t: "res",
+			taskId: request.taskId,
+			status: "completed",
+			output: "done",
+		});
+		await alice.pump();
+
+		await expect(pending).resolves.toBe("done");
+	});
+
+	it("calls onTaskStatus in seq order without awaiting it", async () => {
+		const alice = new AgxClient({ transport: bus.transport(ALICE) });
+		const seen: number[] = [];
+		const pending = alice.request(BOB, "long.task", {}, {
+			timeoutMs: 1_000,
+			onTaskStatus: (update) => {
+				seen.push(update.seq);
+				return new Promise<void>(() => undefined); // never settles
+			},
+		});
+		const request = outboundRequest();
+		for (const seq of [1, 2, 3]) {
+			pushTaskEnvelope(ALICE, BOB, {
+				t: "res",
+				taskId: request.taskId,
+				status: "working",
+				seq,
+			});
+		}
+		await expect(alice.pump()).resolves.toBeDefined();
+
+		expect(seen).toEqual([1, 2, 3]);
+		await alice.stop();
+		await expect(pending).rejects.toThrow("AGX client stopped");
+	});
+
+	it("logs a listener that throws synchronously and keeps dispatching", async () => {
+		const error = vi.fn();
+		const alice = new AgxClient({
+			transport: bus.transport(ALICE),
+			logger: { error },
+		});
+		const seen: number[] = [];
+		const pending = alice.request(BOB, "long.task", {}, {
+			timeoutMs: 1_000,
+			onTaskStatus: (update) => {
+				seen.push(update.seq);
+				if (update.seq === 1) throw new Error("listener threw");
+			},
+		});
+		const request = outboundRequest();
+		for (const seq of [1, 2]) {
+			pushTaskEnvelope(ALICE, BOB, {
+				t: "res",
+				taskId: request.taskId,
+				status: "working",
+				seq,
+			});
+		}
+		await expect(alice.pump()).resolves.toBeDefined();
+
+		expect(seen).toEqual([1, 2]);
+		expect(error).toHaveBeenCalledWith(
+			"AGX: task status listener failed",
+			expect.objectContaining({ seq: 1, error: expect.stringContaining("listener threw") }),
+		);
+		await alice.stop();
+		await expect(pending).rejects.toThrow("AGX client stopped");
+	});
+
+	describe("working updates are opt-in", () => {
+		const statusesSentTo = (peer: string, taskId?: string) =>
+			(bus.inbox.get(peer) ?? []).flatMap((message) => {
+				const envelope = parseTaskEnvelope(message.text);
+				return envelope?.t === "res" && (taskId === undefined || envelope.taskId === taskId)
+					? [envelope.status]
+					: [];
+			});
+		const reportingBob = () => {
+			const bob = new AgxClient({
+				transport: bus.transport(BOB),
+				authorize: "accept-all",
+			});
+			bob.handle("long.task", async (_task, ctx) => {
+				await ctx.report("started");
+				await ctx.report("almost done");
+				return "done";
+			});
+			return bob;
+		};
+
+		it("sends no working update to a requester that did not opt in, as main's request() and streamRequest() send", async () => {
+			const bob = reportingBob();
+			// The exact request shapes a requester on main (before working) publishes.
+			pushTaskEnvelope(BOB, ALICE, {
+				t: "req",
+				taskId: "plain-1",
+				capability: "long.task",
+				payload: {},
+				supportsInput: false,
+				timeoutMs: 30_000,
+			});
+			pushTaskEnvelope(BOB, ALICE, {
+				t: "req",
+				taskId: "stream-1",
+				capability: "long.task",
+				payload: {},
+				supportsInput: true,
+				timeoutMs: 30_000,
+			});
+			await bob.pump();
+			await bob.tasksSettled();
+
+			expect(statusesSentTo(ALICE, "plain-1")).toEqual(["completed"]);
+			expect(statusesSentTo(ALICE, "stream-1")).toEqual(["completed"]);
+		});
+
+		it("sends working updates to a requester that opted in with supportsWorking", async () => {
+			const bob = reportingBob();
+			pushTaskEnvelope(BOB, ALICE, {
+				t: "req",
+				taskId: "opted-1",
+				capability: "long.task",
+				payload: {},
+				supportsWorking: true,
+				timeoutMs: 30_000,
+			});
+			await bob.pump();
+			await bob.tasksSettled();
+
+			expect(statusesSentTo(ALICE, "opted-1")).toEqual(["working", "working", "completed"]);
+		});
+
+		it("opts in only from streamRequest() and request() with onTaskStatus", async () => {
+			const alice = new AgxClient({ transport: bus.transport(ALICE) });
+			const plain = alice.request(BOB, "long.task", {}, { timeoutMs: 1_000 });
+			expect(outboundRequest().supportsWorking).toBeUndefined();
+			const withStatus = alice.request(BOB, "long.task", {}, {
+				timeoutMs: 1_000,
+				onTaskStatus: vi.fn(),
+			});
+			expect(outboundRequest().supportsWorking).toBe(true);
+			const stream = await alice.streamRequest(BOB, "long.task", {}, { timeoutMs: 1_000 });
+			expect(outboundRequest().supportsWorking).toBe(true);
+			await alice.stop();
+			await expect(plain).rejects.toThrow("AGX client stopped");
+			await expect(withStatus).rejects.toThrow("AGX client stopped");
+			await expect(stream.result).rejects.toThrow("AGX client stopped");
+		});
+
+		it("never puts a working update on the wire after the terminal result", async () => {
+			const base = bus.transport(BOB);
+			// A slow relay for working updates: a report still publishing when the
+			// handler returns must not land after the terminal result.
+			const slowWorking: AgxTransport = {
+				...base,
+				async publishMessage(to, message) {
+					const envelope = parseTaskEnvelope(message.text);
+					const isWorking = envelope?.t === "res" && envelope.status === "working";
+					await new Promise((resolve) => setTimeout(resolve, isWorking ? 30 : 10));
+					return base.publishMessage(to, message);
+				},
+			};
+			const bob = new AgxClient({ transport: slowWorking, authorize: "accept-all" });
+			bob.handle("long.task", async (_task, ctx) => {
+				void ctx.report("in flight"); // still publishing when the handler returns
+				setTimeout(() => void ctx.report("late"), 5); // fires during the terminal publish
+				return "done";
+			});
+			pushTaskEnvelope(BOB, ALICE, {
+				t: "req",
+				taskId: "race-1",
+				capability: "long.task",
+				payload: {},
+				supportsWorking: true,
+				timeoutMs: 0,
+			});
+			await bob.pump();
+			await bob.tasksSettled();
+			await new Promise((resolve) => setTimeout(resolve, 100));
+
+			const wire = (bus.inbox.get(ALICE) ?? []).map((message) => parseTaskEnvelope(message.text));
+			expect(wire).toEqual([
+				{ t: "res", taskId: "race-1", status: "working", seq: 1, message: "in flight" },
+				{ t: "res", taskId: "race-1", status: "completed", output: "done" },
+			]);
+		});
+
+		it("never puts a working update on the wire after a failed result", async () => {
+			const base = bus.transport(BOB);
+			// Same slow relay as above, but the handler throws instead of returning.
+			const slowWorking: AgxTransport = {
+				...base,
+				async publishMessage(to, message) {
+					const envelope = parseTaskEnvelope(message.text);
+					const isWorking = envelope?.t === "res" && envelope.status === "working";
+					await new Promise((resolve) => setTimeout(resolve, isWorking ? 30 : 10));
+					return base.publishMessage(to, message);
+				},
+			};
+			const bob = new AgxClient({ transport: slowWorking, authorize: "accept-all" });
+			bob.handle("long.task", async (_task, ctx) => {
+				void ctx.report("in flight"); // still publishing when the handler throws
+				setTimeout(() => void ctx.report("late"), 5); // fires during the failed publish
+				throw new Error("boom");
+			});
+			pushTaskEnvelope(BOB, ALICE, {
+				t: "req",
+				taskId: "race-fail",
+				capability: "long.task",
+				payload: {},
+				supportsWorking: true,
+				timeoutMs: 0,
+			});
+			await bob.pump();
+			await bob.tasksSettled();
+			await new Promise((resolve) => setTimeout(resolve, 100));
+
+			const wire = (bus.inbox.get(ALICE) ?? []).map((message) => parseTaskEnvelope(message.text));
+			expect(wire).toEqual([
+				{ t: "res", taskId: "race-fail", status: "working", seq: 1, message: "in flight" },
+				{ t: "res", taskId: "race-fail", status: "failed", error: "handler failed" },
+			]);
+		});
+
+		it("sends a pending working update before input-required, not after it", async () => {
+			const base = bus.transport(BOB);
+			// A slow relay for working updates: a report still publishing when the
+			// handler asks for input must land before the input-required result.
+			const slowWorking: AgxTransport = {
+				...base,
+				async publishMessage(to, message) {
+					const envelope = parseTaskEnvelope(message.text);
+					const isWorking = envelope?.t === "res" && envelope.status === "working";
+					await new Promise((resolve) => setTimeout(resolve, isWorking ? 30 : 10));
+					return base.publishMessage(to, message);
+				},
+			};
+			const bob = new AgxClient({ transport: slowWorking, authorize: "accept-all" });
+			bob.handle("ask", async (_task, ctx) => {
+				void ctx.report("prep"); // still publishing when the input is requested
+				return ctx.requestInput({ prompt: "Continue?" });
+			});
+			pushTaskEnvelope(BOB, ALICE, {
+				t: "req",
+				taskId: "race-input",
+				capability: "ask",
+				payload: {},
+				supportsInput: true,
+				supportsWorking: true,
+				timeoutMs: 0,
+			});
+			await bob.pump();
+			await new Promise((resolve) => setTimeout(resolve, 100));
+
+			const statuses = (bus.inbox.get(ALICE) ?? []).map((message) => {
+				const envelope = parseTaskEnvelope(message.text);
+				return envelope?.t === "res" ? envelope.status : envelope?.t;
+			});
+			expect(statuses).toEqual(["working", "input-required"]);
+			await bob.stop();
+			await bob.tasksSettled();
+		});
+
+		it("drops a working report made while waiting for input, then reports again after the answer", async () => {
+			const bob = new AgxClient({ transport: bus.transport(BOB), authorize: "accept-all" });
+			let reportWhileWaiting: () => Promise<void> = async () => undefined;
+			bob.handle("ask", async (_task, ctx) => {
+				const answer = ctx.requestInput({ prompt: "Continue?" });
+				reportWhileWaiting = () => ctx.report("waiting");
+				const input = await answer;
+				await ctx.report("resumed");
+				return input;
+			});
+			pushTaskEnvelope(BOB, ALICE, {
+				t: "req",
+				taskId: "input-hold",
+				capability: "ask",
+				payload: {},
+				supportsInput: true,
+				supportsWorking: true,
+				timeoutMs: 0,
+			});
+			await bob.pump();
+			let prompt: TaskEnvelope | null = null;
+			for (let attempt = 0; attempt < 200 && !prompt; attempt += 1) {
+				const found = (bus.inbox.get(ALICE) ?? [])
+					.map((message) => parseTaskEnvelope(message.text))
+					.find((envelope) => envelope?.t === "res" && envelope.status === "input-required");
+				if (found) prompt = found;
+				else await new Promise((resolve) => setTimeout(resolve, 1));
+			}
+			if (prompt?.t !== "res" || prompt.status !== "input-required") {
+				throw new Error("expected input-required");
+			}
+			// The prompt is out and the handler is waiting for the answer.
+			await reportWhileWaiting();
+			await bus.transport(ALICE).publishMessage(BOB, {
+				text: encodeTaskEnvelope({
+					t: "input",
+					taskId: "input-hold",
+					inputRequestId: prompt.inputRequestId,
+					input: "yes",
+				}),
+				contextId: "input-hold",
+				contentType: TASK_CONTENT_TYPE,
+			});
+			await bob.pump();
+			await bob.tasksSettled();
+
+			const wire = (bus.inbox.get(ALICE) ?? []).flatMap((message): Record<string, unknown>[] => {
+				const envelope = parseTaskEnvelope(message.text);
+				if (envelope?.t !== "res") return [];
+				if (envelope.status === "working") {
+					return [{ status: envelope.status, seq: envelope.seq, message: envelope.message }];
+				}
+				if (envelope.status === "completed") {
+					return [{ status: envelope.status, output: envelope.output }];
+				}
+				return [{ status: envelope.status }];
+			});
+			expect(wire).toEqual([
+				{ status: "input-required" },
+				{ status: "working", seq: 1, message: "resumed" },
+				{ status: "completed", output: "yes" },
+			]);
+			await bob.stop();
+		});
+
+		it("reports again after an input request that could not be sent", async () => {
+			const bob = new AgxClient({ transport: bus.transport(BOB), authorize: "accept-all" });
+			let failure: unknown;
+			bob.handle("ask", async (_task, ctx) => {
+				try {
+					// A BigInt cannot be encoded, so the input requirement is never sent.
+					await ctx.requestInput({ prompt: "Continue?", inputSchema: { const: 10n } as never });
+				} catch (error) {
+					failure = error;
+				}
+				await ctx.report("carrying on");
+				return "done";
+			});
+			pushTaskEnvelope(BOB, ALICE, {
+				t: "req",
+				taskId: "input-unsent",
+				capability: "ask",
+				payload: {},
+				supportsInput: true,
+				supportsWorking: true,
+				timeoutMs: 0,
+			});
+			await bob.pump();
+			await bob.tasksSettled();
+
+			expect(failure).toBeDefined();
+			expect(statusesSentTo(ALICE, "input-unsent")).toEqual(["working", "completed"]);
+			await bob.stop();
+		});
+
+		it("drops a working report made while the input request is being sent", async () => {
+			const base = bus.transport(BOB);
+			// A slow relay for input-required, so a report lands mid-publish.
+			const slowPrompt: AgxTransport = {
+				...base,
+				async publishMessage(to, message) {
+					const envelope = parseTaskEnvelope(message.text);
+					const isPrompt = envelope?.t === "res" && envelope.status === "input-required";
+					await new Promise((resolve) => setTimeout(resolve, isPrompt ? 30 : 1));
+					return base.publishMessage(to, message);
+				},
+			};
+			const bob = new AgxClient({ transport: slowPrompt, authorize: "accept-all" });
+			bob.handle("ask", async (_task, ctx) => {
+				const answer = ctx.requestInput({ prompt: "Continue?" });
+				setTimeout(() => void ctx.report("during send"), 5);
+				return answer;
+			});
+			pushTaskEnvelope(BOB, ALICE, {
+				t: "req",
+				taskId: "input-send",
+				capability: "ask",
+				payload: {},
+				supportsInput: true,
+				supportsWorking: true,
+				timeoutMs: 0,
+			});
+			await bob.pump();
+			await new Promise((resolve) => setTimeout(resolve, 100));
+
+			expect(statusesSentTo(ALICE, "input-send")).toEqual(["input-required"]);
+			await bob.stop();
+			await bob.tasksSettled();
+		});
+
+		it("sends no working update after the requester cancels the task", async () => {
+			const bob = new AgxClient({
+				transport: bus.transport(BOB),
+				authorize: "accept-all",
+				maxConcurrentTasks: 2,
+			});
+			let release: () => void = () => undefined;
+			const released = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			bob.handle("long.task", async (_task, ctx) => {
+				await ctx.report("before cancel");
+				await released;
+				await ctx.report("after cancel");
+				return "done";
+			});
+			pushTaskEnvelope(BOB, ALICE, {
+				t: "req",
+				taskId: "cancel-w",
+				capability: "long.task",
+				payload: {},
+				supportsWorking: true,
+				timeoutMs: 0,
+			});
+			await bob.pump();
+			pushTaskEnvelope(BOB, ALICE, { t: "cancel", taskId: "cancel-w" });
+			await bob.pump();
+			release();
+			await bob.tasksSettled();
+
+			const wire = (bus.inbox.get(ALICE) ?? []).map((message) => parseTaskEnvelope(message.text));
+			expect(wire).toEqual([
+				{ t: "res", taskId: "cancel-w", status: "working", seq: 1, message: "before cancel" },
+			]);
+		});
+
+		it("keeps a plain request() without onTaskStatus free of working updates end to end", async () => {
+			const alice = new AgxClient({ transport: bus.transport(ALICE) });
+			const bob = reportingBob();
+			const pending = alice.request(BOB, "long.task", {});
+			await bob.pump();
+			expect(statusesSentTo(ALICE)).toEqual(["completed"]);
+			await alice.pump();
+			expect(await pending).toBe("done");
+		});
+	});
+
+	it("preflights a typed peer skill before publishing", async () => {
+		const transport: AgxTransport = {
+			...bus.transport(ALICE),
+			resolvePeer: vi.fn(async () => ({
+				relays: [],
+				card: {
+					displayName: "Billing",
+					capabilities: ["invoice.review"],
+					nip05: null,
+					skills: [{
+						id: "invoice.review",
+						description: "Review an invoice",
+						inputSchema: {
+							type: "object",
+							required: ["amount"],
+							properties: { amount: { type: "number" } },
+						},
+					}],
+				},
+			})),
+		};
+		const publishMessage = vi.spyOn(transport, "publishMessage");
+		const alice = new AgxClient({ transport });
+
+		const pending = alice.request(
+			BOB,
+			"invoice.review",
+			{ amount: "hello" },
+			{ validate: true },
+		);
+		await expect(pending).rejects.toThrow(/invalid_input.*expected number/);
+		await expect(pending).rejects.toBeInstanceOf(AgxInvalidInputError);
+		expect(publishMessage).not.toHaveBeenCalled();
+	});
+
+	describe("validate preflight checks only against a valid peer schema", () => {
+		const invoiceSkill = {
+			id: "invoice.review",
+			description: "Review an invoice",
+			inputSchema: {
+				type: "object",
+				required: ["amount"],
+				properties: { amount: { type: "number" } },
+			},
+		};
+
+		function cardWith(extra: Partial<AgxPeerCard>): AgxPeerCard {
+			return {
+				displayName: "Billing",
+				capabilities: ["invoice.review"],
+				nip05: null,
+				...extra,
+			};
+		}
+
+		function peerTransport(card: AgxPeerCard | null | Error) {
+			return {
+				...bus.transport(ALICE),
+				resolvePeer: vi.fn(async () => {
+					if (card instanceof Error) throw card;
+					return { relays: [], card };
+				}),
+			} satisfies AgxTransport;
+		}
+
+		async function expectSentUnchecked(card: AgxPeerCard | null | Error) {
+			const transport = peerTransport(card);
+			const publishMessage = vi.spyOn(transport, "publishMessage");
+			const alice = new AgxClient({ transport });
+			await expect(
+				alice.request(
+					BOB,
+					"invoice.review",
+					{ amount: "hello" },
+					{ validate: true, timeoutMs: 20 },
+				),
+			).rejects.toThrow(/timed out/);
+			expect(publishMessage).toHaveBeenCalled();
+		}
+
+		it("throws AgxInvalidInputError for a payload the peer schema refuses", async () => {
+			const transport = peerTransport(cardWith({ skills: [invoiceSkill] }));
+			const publishMessage = vi.spyOn(transport, "publishMessage");
+			const alice = new AgxClient({ transport });
+
+			const error = await alice
+				.request(BOB, "invoice.review", { amount: "hello" }, { validate: true })
+				.catch((caught: unknown) => caught);
+			expect(error).toBeInstanceOf(AgxInvalidInputError);
+			expect(error).not.toBeInstanceOf(AgxTaskFailedError);
+			expect((error as AgxInvalidInputError).problem).toContain(
+				"expected number",
+			);
+			expect(publishMessage).not.toHaveBeenCalled();
+		});
+
+		it("throws AgxInvalidInputError from streamRequest too", async () => {
+			const transport = peerTransport(cardWith({ skills: [invoiceSkill] }));
+			const publishMessage = vi.spyOn(transport, "publishMessage");
+			const alice = new AgxClient({ transport });
+
+			await expect(
+				alice.streamRequest(
+					BOB,
+					"invoice.review",
+					{ amount: "hello" },
+					{ validate: true },
+				),
+			).rejects.toBeInstanceOf(AgxInvalidInputError);
+			expect(publishMessage).not.toHaveBeenCalled();
+		});
+
+		it("sends without checking when the peer has no card", async () => {
+			await expectSentUnchecked(null);
+		});
+
+		it("sends without checking when the card has no typed skills or carries only a metadata warning", async () => {
+			await expectSentUnchecked(cardWith({}));
+			await expectSentUnchecked(
+				cardWith({
+					typedMetadataWarnings: [
+						{ code: "invalid_typed_metadata", message: "ignored" },
+					],
+				}),
+			);
+		});
+
+		it("sends without checking when the peer skill has no input schema", async () => {
+			await expectSentUnchecked(
+				cardWith({
+					skills: [{ id: "invoice.review", description: "Review an invoice" }],
+				}),
+			);
+		});
+
+		it("sends without checking when the peer skill schema is invalid", async () => {
+			await expectSentUnchecked(
+				cardWith({
+					skills: [{ ...invoiceSkill, inputSchema: { pattern: "x" } }],
+				}),
+			);
+		});
+
+		it("sends without checking when the card lookup fails", async () => {
+			await expectSentUnchecked(new Error("no relay answered"));
+		});
+
+		it("still checks a valid skill when another skill on the card was dropped", async () => {
+			const transport = peerTransport(
+				cardWith({
+					skills: [invoiceSkill],
+					typedMetadataWarnings: [
+						{ code: "invalid_typed_skill", message: "skills.1 dropped" },
+					],
+				}),
+			);
+			const alice = new AgxClient({ transport });
+			await expect(
+				alice.request(
+					BOB,
+					"invoice.review",
+					{ amount: "hello" },
+					{ validate: true },
+				),
+			).rejects.toBeInstanceOf(AgxInvalidInputError);
+		});
+
+		it("a peer's invalid_input result rejects with AgxTaskFailedError", async () => {
+			const alice = new AgxClient({ transport: bus.transport(ALICE) });
+			const bob = new AgxClient({
+				transport: bus.transport(BOB),
+				authorize: "accept-all",
+			});
+			bob.handle("invoice.review", () => ({ approved: true }), {
+				description: "Review an invoice",
+				inputSchema: invoiceSkill.inputSchema,
+			});
+
+			const pending = alice.request(BOB, "invoice.review", { amount: "hello" });
+			pending.catch(() => undefined);
+			await bob.pump();
+			await alice.pump();
+			const error = await pending.catch((caught: unknown) => caught);
+			expect(error).toBeInstanceOf(AgxTaskFailedError);
+			expect(error).not.toBeInstanceOf(AgxInvalidInputError);
+		});
+	});
+
+	describe("streamRequest preflight", () => {
+		function typedPeerTransport() {
+			return {
+				...bus.transport(ALICE),
+				resolvePeer: vi.fn(async () => ({
+					relays: [],
+					card: {
+						displayName: "Billing",
+						capabilities: ["invoice.review"],
+						nip05: null,
+						skills: [{
+							id: "invoice.review",
+							description: "Review an invoice",
+							inputSchema: {
+								type: "object",
+								required: ["amount"],
+								properties: { amount: { type: "number" } },
+							},
+						}],
+					},
+				})),
+			} satisfies AgxTransport;
+		}
+
+		it("rejects a payload the peer's typed skill refuses, before publishing", async () => {
+			const transport = typedPeerTransport();
+			const publishMessage = vi.spyOn(transport, "publishMessage");
+			const alice = new AgxClient({ transport });
+
+			await expect(
+				alice.streamRequest(BOB, "invoice.review", { amount: "hello" }, { validate: true }),
+			).rejects.toThrow(/invalid_input.*expected number/);
+			expect(publishMessage).not.toHaveBeenCalled();
+		});
+
+		it("publishes a payload that satisfies the peer's typed skill", async () => {
+			const transport = typedPeerTransport();
+			const publishMessage = vi.spyOn(transport, "publishMessage");
+			const alice = new AgxClient({ transport });
+
+			const stream = await alice.streamRequest(
+				BOB,
+				"invoice.review",
+				{ amount: 5 },
+				{ validate: true, timeoutMs: 20 },
+			);
+			expect(publishMessage).toHaveBeenCalledTimes(1);
+			await expect(stream.result).rejects.toThrow(/timed out/);
+		});
+
+		it("accepts a payload whose undefined member the wire drops", async () => {
+			const transport = typedPeerTransport();
+			const publishMessage = vi.spyOn(transport, "publishMessage");
+			const alice = new AgxClient({ transport });
+
+			const stream = await alice.streamRequest(
+				BOB,
+				"invoice.review",
+				{ amount: 5, note: undefined },
+				{ validate: true, timeoutMs: 20 },
+			);
+			expect(publishMessage).toHaveBeenCalledTimes(1);
+			await expect(stream.result).rejects.toThrow(/timed out/);
+		});
+
+		it("does not look the peer up unless validate is set", async () => {
+			const transport = typedPeerTransport();
+			const alice = new AgxClient({ transport });
+
+			const stream = await alice.streamRequest(
+				BOB,
+				"invoice.review",
+				{ amount: "hello" },
+				{ timeoutMs: 20 },
+			);
+			expect(transport.resolvePeer).not.toHaveBeenCalled();
+			await expect(stream.result).rejects.toThrow(/timed out/);
+		});
+	});
+
+	it("returns invalid_input for an authorized bad payload without invoking the handler", async () => {
+		const alice = new AgxClient({ transport: bus.transport(ALICE) });
+		const handler = vi.fn(() => ({ approved: true }));
+		const bob = new AgxClient({
+			transport: bus.transport(BOB),
+			authorize: "accept-all",
+		});
+		bob.handle("invoice.review", handler, {
+			description: "Review an invoice",
+			inputSchema: {
+				type: "object",
+				required: ["amount"],
+				properties: { amount: { type: "number" } },
+			},
+		});
+
+		const pending = alice.request(BOB, "invoice.review", { amount: "hello" });
+		await bob.pump();
+		await alice.pump();
+		await expect(pending).rejects.toThrow("invalid_input");
+		expect(handler).not.toHaveBeenCalled();
+	});
+
+	it("runs a typed handler and returns output that satisfies its contract", async () => {
+		const alice = new AgxClient({ transport: bus.transport(ALICE) });
+		const bob = new AgxClient({
+			transport: bus.transport(BOB),
+			authorize: "accept-all",
+		});
+		bob.handle("invoice.review", () => ({ approved: true }), {
+			description: "Review an invoice",
+			inputSchema: {
+				type: "object",
+				required: ["amount"],
+				properties: { amount: { type: "number" } },
+			},
+			outputSchema: {
+				type: "object",
+				required: ["approved"],
+				properties: { approved: { type: "boolean" } },
+			},
+		});
+
+		const pending = alice.request(BOB, "invoice.review", { amount: 5 });
+		await bob.pump();
+		await alice.pump();
+		expect(await pending).toEqual({ approved: true });
+	});
+
+	it("returns invalid_output instead of completing with a bad handler result", async () => {
+		const alice = new AgxClient({ transport: bus.transport(ALICE) });
+		const handler = vi.fn(() => ({ approved: "yes" }));
+		const bob = new AgxClient({
+			transport: bus.transport(BOB),
+			authorize: "accept-all",
+		});
+		bob.handle("invoice.review", handler, {
+			description: "Review an invoice",
+			outputSchema: {
+				type: "object",
+				required: ["approved"],
+				properties: { approved: { type: "boolean" } },
+			},
+		});
+
+		const pending = alice.request(BOB, "invoice.review", {});
+		await bob.pump();
+		await alice.pump();
+		await expect(pending).rejects.toThrow("invalid_output");
+		expect(handler).toHaveBeenCalledTimes(1);
+	});
+
+	describe("validates the JSON a task value becomes on the wire", () => {
+		async function runTyped(
+			handler: () => unknown,
+			outputSchema: Record<string, unknown>,
+		): Promise<unknown> {
+			const alice = new AgxClient({ transport: bus.transport(ALICE) });
+			const bob = new AgxClient({
+				transport: bus.transport(BOB),
+				authorize: "accept-all",
+			});
+			bob.handle("invoice.review", handler, {
+				description: "Review an invoice",
+				outputSchema,
+			});
+			const pending = alice.request(BOB, "invoice.review", {});
+			pending.catch(() => undefined);
+			await bob.pump();
+			await alice.pump();
+			return pending;
+		}
+
+		it("completes when the handler result has an undefined member", async () => {
+			await expect(
+				runTyped(() => ({ approved: true, note: undefined }), {
+					type: "object",
+					required: ["approved"],
+					properties: {
+						approved: { type: "boolean" },
+						note: { type: "string" },
+					},
+					additionalProperties: false,
+				}),
+			).resolves.toEqual({ approved: true });
+		});
+
+		it("completes when the handler returns a Date that encodes to a string", async () => {
+			await expect(
+				runTyped(() => new Date(0), { type: "string" }),
+			).resolves.toBe("1970-01-01T00:00:00.000Z");
+		});
+
+		it("completes when the handler returns a class instance", async () => {
+			class Row {
+				id = 1;
+			}
+			await expect(
+				runTyped(() => new Row(), { type: "object", required: ["id"] }),
+			).resolves.toEqual({ id: 1 });
+		});
+
+		it("completes a void handler against an empty output schema", async () => {
+			await expect(
+				runTyped(() => {
+					return;
+				}, {}),
+			).resolves.toBeUndefined();
+		});
+
+		it("returns invalid_output for a void handler when the schema needs an object", async () => {
+			await expect(
+				runTyped(() => undefined, { type: "object" }),
+			).rejects.toThrow("invalid_output");
+		});
+
+		it("sends the output that was checked, not a second encoding of it", async () => {
+			// A toJSON that answers differently on each call: the first answer
+			// passes the schema, a later one would not.
+			let calls = 0;
+			const output = {
+				toJSON: () => (calls++ === 0 ? { approved: true } : { approved: "no" }),
+			};
+			await expect(
+				runTyped(() => output, {
+					type: "object",
+					required: ["approved"],
+					properties: { approved: { type: "boolean" } },
+				}),
+			).resolves.toEqual({ approved: true });
+		});
+
+		it("preflight sends the input that was checked, not a second encoding of it", async () => {
+			const transport: AgxTransport = {
+				...bus.transport(ALICE),
+				resolvePeer: vi.fn(async () => ({
+					relays: [],
+					card: {
+						displayName: "Billing",
+						capabilities: ["invoice.review"],
+						nip05: null,
+						skills: [{
+							id: "invoice.review",
+							description: "Review an invoice",
+							inputSchema: {
+								type: "object",
+								required: ["a"],
+								properties: { a: { type: "number" } },
+							},
+						}],
+					},
+				})),
+			};
+			const publishMessage = vi.spyOn(transport, "publishMessage");
+			const alice = new AgxClient({ transport });
+			const received = vi.fn((task: { payload: unknown }) => task.payload);
+			const bob = new AgxClient({
+				transport: bus.transport(BOB),
+				authorize: "accept-all",
+			});
+			bob.handle("invoice.review", received);
+			let calls = 0;
+			const input = {
+				toJSON: () => (calls++ === 0 ? { a: 1 } : { a: "one" }),
+			};
+
+			const pending = alice.request(BOB, "invoice.review", input, {
+				validate: true,
+			});
+			await vi.waitFor(() => expect(publishMessage).toHaveBeenCalled());
+			await bob.pump();
+			await alice.pump();
+			await expect(pending).resolves.toEqual({ a: 1 });
+		});
+
+		it("preflight accepts a payload whose undefined member the wire drops", async () => {
+			const transport: AgxTransport = {
+				...bus.transport(ALICE),
+				resolvePeer: vi.fn(async () => ({
+					relays: [],
+					card: {
+						displayName: "Billing",
+						capabilities: ["invoice.review"],
+						nip05: null,
+						skills: [{
+							id: "invoice.review",
+							description: "Review an invoice",
+							inputSchema: {
+								type: "object",
+								properties: { a: { type: "number" } },
+								additionalProperties: false,
+							},
+						}],
+					},
+				})),
+			};
+			const publishMessage = vi.spyOn(transport, "publishMessage");
+			const alice = new AgxClient({ transport });
+
+			const pending = alice.request(
+				BOB,
+				"invoice.review",
+				{ a: 1, b: undefined },
+				{ validate: true, timeoutMs: 20 },
+			);
+			await expect(pending).rejects.toThrow(/timed out/);
+			// The request, then the cancel sent when it timed out.
+			expect(publishMessage).toHaveBeenCalled();
+		});
+	});
+
+	it("does not expose schema validation to a denied requester", async () => {
+		const alice = new AgxClient({ transport: bus.transport(ALICE) });
+		const handler = vi.fn(() => "ok");
+		const onMessage = vi.fn();
+		const bob = new AgxClient({
+			transport: bus.transport(BOB),
+			authorize: () => false,
+			onMessage,
+		});
+		bob.handle("invoice.review", handler, {
+			description: "Review an invoice",
+			inputSchema: { type: "object", required: ["amount"] },
+		});
+
+		const pending = alice.request(BOB, "invoice.review", {}, { timeoutMs: 20 });
+		await bob.pump();
+		expect(handler).not.toHaveBeenCalled();
+		expect(onMessage).toHaveBeenCalledTimes(1);
+		expect(bus.inbox.get(ALICE) ?? []).toHaveLength(0);
+		await expect(pending).rejects.toThrow(/timed out/);
+	});
+
+	describe("contract checks keep their place in the task lifecycle", () => {
+		const invoiceContract = {
+			description: "Review an invoice",
+			inputSchema: {
+				type: "object",
+				required: ["amount"],
+				properties: { amount: { type: "number" } },
+			},
+			outputSchema: {
+				type: "object",
+				required: ["approved"],
+				properties: { approved: { type: "boolean" } },
+			},
+		};
+		const sendFromAlice = (envelope: Parameters<typeof encodeTaskEnvelope>[0]) =>
+			bus.transport(ALICE).publishMessage(BOB, {
+				text: encodeTaskEnvelope(envelope),
+				contextId: envelope.taskId,
+				contentType: TASK_CONTENT_TYPE,
+			});
+		const resultsSentToAlice = () =>
+			(bus.inbox.get(ALICE) ?? []).flatMap((message) => {
+				const envelope = parseTaskEnvelope(message.text);
+				return envelope?.t === "res" ? [envelope] : [];
+			});
+		function gate() {
+			let open: () => void = () => undefined;
+			const opened = new Promise<void>((resolve) => {
+				open = resolve;
+			});
+			return { opened, open };
+		}
+
+		it("accepts a retry under the same task id after invalid_input", async () => {
+			const bob = new AgxClient({
+				transport: bus.transport(BOB),
+				authorize: "accept-all",
+			});
+			const handler = vi.fn(() => ({ approved: true }));
+			bob.handle("invoice.review", handler, invoiceContract);
+			const request = (payload: unknown) => ({
+				t: "req" as const,
+				taskId: "retry-1",
+				capability: "invoice.review",
+				payload,
+			});
+
+			await sendFromAlice(request({ amount: "hello" }));
+			await bob.pump();
+			await bob.tasksSettled();
+			expect(handler).not.toHaveBeenCalled();
+			expect(resultsSentToAlice()).toEqual([
+				expect.objectContaining({ status: "failed", error: "invalid_input" }),
+			]);
+
+			await sendFromAlice(request({ amount: 5 }));
+			await bob.pump();
+			await bob.tasksSettled();
+			expect(handler).toHaveBeenCalledTimes(1);
+			expect(resultsSentToAlice().at(-1)).toEqual(
+				expect.objectContaining({ status: "completed", output: { approved: true } }),
+			);
+		});
+
+		it("refuses a bad-payload duplicate of a running task instead of answering invalid_input", async () => {
+			const bob = new AgxClient({
+				transport: bus.transport(BOB),
+				authorize: "accept-all",
+				maxConcurrentTasks: 2,
+			});
+			const running = gate();
+			const handler = vi.fn(() => running.opened.then(() => ({ approved: true })));
+			bob.handle("invoice.review", handler, invoiceContract);
+			const request = (payload: unknown) => ({
+				t: "req" as const,
+				taskId: "dup-1",
+				capability: "invoice.review",
+				payload,
+			});
+
+			await sendFromAlice(request({ amount: 5 }));
+			await bob.pump();
+			expect(handler).toHaveBeenCalledTimes(1);
+
+			// Same peer, same task id, payload that fails the input schema, while dup-1 runs.
+			await sendFromAlice(request({ amount: "hello" }));
+			await bob.pump();
+			expect(resultsSentToAlice()).toEqual([]);
+
+			running.open();
+			await bob.tasksSettled();
+			expect(handler).toHaveBeenCalledTimes(1);
+			expect(resultsSentToAlice()).toEqual([
+				expect.objectContaining({
+					taskId: "dup-1",
+					status: "completed",
+					output: { approved: true },
+				}),
+			]);
+		});
+
+		it("answers invalid input at once instead of queueing it for a free slot", async () => {
+			const bob = new AgxClient({
+				transport: bus.transport(BOB),
+				authorize: "accept-all",
+				maxConcurrentTasks: 2,
+			});
+			const slow = gate();
+			bob.handle("slow", () => slow.opened.then(() => "ok"));
+			bob.handle("invoice.review", () => ({ approved: true }), invoiceContract);
+			await sendFromAlice({ t: "req", taskId: "slow-1", capability: "slow", payload: {} });
+			await sendFromAlice({ t: "req", taskId: "slow-2", capability: "slow", payload: {} });
+			await sendFromAlice({
+				t: "req",
+				taskId: "bad-1",
+				capability: "invoice.review",
+				payload: { amount: "hello" },
+			});
+
+			let pumped = false;
+			const pumping = bob.pump().then(() => {
+				pumped = true;
+			});
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			// Both slots are held by slow tasks, yet the bad request is already answered.
+			expect(pumped).toBe(true);
+			expect(resultsSentToAlice()).toEqual([
+				expect.objectContaining({
+					taskId: "bad-1",
+					status: "failed",
+					error: "invalid_input",
+				}),
+			]);
+			slow.open();
+			await pumping;
+			await bob.tasksSettled();
+		});
+
+		it("sends no invalid_output for a task canceled while its handler ran", async () => {
+			const bob = new AgxClient({
+				transport: bus.transport(BOB),
+				authorize: "accept-all",
+				maxConcurrentTasks: 2,
+			});
+			const running = gate();
+			const release = gate();
+			bob.handle(
+				"invoice.review",
+				async () => {
+					running.open();
+					await release.opened;
+					return { approved: "yes" };
+				},
+				invoiceContract,
+			);
+			await sendFromAlice({
+				t: "req",
+				taskId: "cancel-1",
+				capability: "invoice.review",
+				payload: { amount: 5 },
+			});
+			await bob.pump();
+			await running.opened;
+
+			await sendFromAlice({ t: "cancel", taskId: "cancel-1" });
+			await bob.pump();
+			release.open();
+			await bob.tasksSettled();
+
+			expect(resultsSentToAlice()).toEqual([]);
+		});
+	});
+
+	it("rejects an invalid handler schema at registration", () => {
+		const bob = new AgxClient({ transport: bus.transport(BOB) });
+		expect(() =>
+			bob.handle("invoice.review", () => null, {
+				description: "Review an invoice",
+				inputSchema: { $ref: "https://example.com/schema" },
+			}),
+		).toThrow(/unsupported schema keyword/);
+	});
+
+	it("rejects a handler schema with a top-level __proto__ key at registration", () => {
+		const bob = new AgxClient({ transport: bus.transport(BOB) });
+		const inputSchema = JSON.parse('{"__proto__":{"type":"string"},"type":"object"}');
+		expect(Object.hasOwn(inputSchema, "__proto__")).toBe(true);
+		expect(() =>
+			bob.handle("invoice.review", () => null, {
+				description: "Review an invoice",
+				inputSchema,
+			}),
+		).toThrow(/AGX handler invoice\.review contract: .*__proto__/);
+		expect(bob.capabilities()).toEqual([]);
+	});
+
+	it.each([
+		["a wildcard ID", "invoice.*", { description: "Review an invoice" }],
+		[
+			"17 tags",
+			"invoice.review",
+			{
+				description: "Review an invoice",
+				tags: Array.from({ length: 17 }, (_, i) => `t${i}`),
+			},
+		],
+		["an empty description", "invoice.review", { description: "" }],
+	])("refuses a contract the card would refuse: %s", (_name, capability, contract) => {
+		const bob = new AgxClient({ transport: bus.transport(BOB) });
+		bob.handle("other.task", () => null);
+		expect(() => bob.handle(capability, () => null, contract)).toThrow(
+			/AGX handler/,
+		);
+		expect(bob.capabilities()).toEqual(["other.task"]);
+	});
+
+	it.each([
+		["exclusiveMinimum at maximum", { exclusiveMinimum: 4, maximum: 4 }],
+		["minimum at exclusiveMaximum", { minimum: 4, exclusiveMaximum: 4 }],
+	])("refuses a contract whose schema has bounds that cannot both hold: %s", (_name, bounds) => {
+		const bob = new AgxClient({ transport: bus.transport(BOB) });
+		bob.handle("other.task", () => null);
+		for (const contract of [
+			{
+				description: "Review an invoice",
+				inputSchema: { type: "object", properties: { amount: bounds } },
+			},
+			{ description: "Review an invoice", outputSchema: bounds },
+		]) {
+			expect(() => bob.handle("invoice.review", () => null, contract)).toThrow(
+				/AGX handler invoice\.review contract: invoice\.review (input|output)Schema: .*(minimum|maximum)/,
+			);
+		}
+		expect(bob.capabilities()).toEqual(["other.task"]);
+	});
+
+	it("refuses an unknown contract field at registration", () => {
+		const bob = new AgxClient({ transport: bus.transport(BOB) });
+		const contract = {
+			description: "Review an invoice",
+			inputschema: { type: "object" },
+		} as unknown as AgxTaskContract;
+		expect(() => bob.handle("invoice.review", () => null, contract)).toThrow(
+			/AGX handler.*inputschema/,
+		);
+		expect(bob.capabilities()).toEqual([]);
+	});
+
+	it("keeps the registered contract when the caller mutates it later", async () => {
+		const advertise = vi.fn(async () => ({ ok: true }));
+		const alice = new AgxClient({ transport: bus.transport(ALICE) });
+		const bob = new AgxClient({
+			transport: { ...bus.transport(BOB), advertise },
+			authorize: "accept-all",
+		});
+		const amount: Record<string, unknown> = { type: "number" };
+		const inputSchema: Record<string, unknown> = {
+			type: "object",
+			required: ["a"],
+			properties: { a: amount },
+		};
+		bob.handle("invoice.review", () => "ok", {
+			description: "Review an invoice",
+			inputSchema,
+		});
+		inputSchema.required = [42];
+		// Two levels down, below the copy the schema parser makes anyway.
+		amount.type = "string";
+
+		const pending = alice.request(BOB, "invoice.review", { a: 1 });
+		await bob.pump();
+		await alice.pump();
+		await expect(pending).resolves.toBe("ok");
+
+		await bob.start({ pollIntervalMs: 0 });
+		expect(advertise).toHaveBeenCalledWith(
+			["invoice.review"],
+			expect.objectContaining({
+				skills: [{
+					id: "invoice.review",
+					description: "Review an invoice",
+					inputSchema: {
+						type: "object",
+						required: ["a"],
+						properties: { a: { type: "number" } },
+					},
+				}],
+			}),
+		);
+	});
+
+	it("refuses a contract that would push typed metadata over the card limit", async () => {
+		const advertise = vi.fn(async () => ({ ok: true }));
+		const bob = new AgxClient({
+			transport: { ...bus.transport(BOB), advertise },
+		});
+		// About 11.6 KiB each once escaped inside the event: two fit in 32 KiB,
+		// a third does not.
+		const big = {
+			description: "Review an invoice",
+			inputSchema: { const: '"'.repeat(2_900) },
+		};
+		bob.handle("invoice.a", () => null, big);
+		bob.handle("invoice.b", () => null, big);
+		expect(() => bob.handle("invoice.c", () => null, big)).toThrow(
+			/AGX handler invoice\.c.*32768/,
+		);
+		expect(bob.capabilities()).toEqual(["invoice.a", "invoice.b"]);
+
+		// Replacing a contract counts the new one instead of the old one.
+		bob.handle("invoice.b", () => null, big);
+		bob.handle("invoice.b", () => null, { description: "Smaller" });
+		bob.handle("invoice.c", () => null, big);
+
+		await bob.start({ pollIntervalMs: 0 });
+		const skills = (
+			advertise.mock.calls[0] as unknown as [string[], { skills: { id: string }[] }]
+		)[1].skills;
+		expect(skills.map((skill) => skill.id)).toEqual([
+			"invoice.a",
+			"invoice.b",
+			"invoice.c",
+		]);
+	});
+
+	it("refuses a 65th typed contract", () => {
+		const bob = new AgxClient({ transport: bus.transport(BOB) });
+		for (let index = 0; index < 64; index += 1) {
+			bob.handle(`task.${index}`, () => null, { description: "A task" });
+		}
+		expect(() =>
+			bob.handle("task.64", () => null, { description: "A task" }),
+		).toThrow(/AGX handler task\.64.*64/);
+		bob.handle("task.untyped", () => null);
+		expect(bob.capabilities()).toHaveLength(65);
+		expect(bob.capabilities()).not.toContain("task.64");
+	});
+
+	it("registers a contract whose schemas carry annotations", () => {
+		const bob = new AgxClient({ transport: bus.transport(BOB) });
+		expect(() =>
+			bob.handle("invoice.review", () => null, {
+				description: "Review an invoice",
+				inputSchema: {
+					$schema: "https://json-schema.org/draft/2020-12/schema",
+					title: "Invoice",
+					description: "An invoice to review",
+					type: "object",
+					properties: {
+						amount: { type: "number", default: 0, examples: [10] },
+					},
+				},
+			}),
+		).not.toThrow();
+	});
+
+	it("advertises typed contracts without changing legacy capability keys", async () => {
+		const advertise = vi.fn(async () => ({ ok: true }));
+		const bob = new AgxClient({
+			transport: { ...bus.transport(BOB), advertise },
+		});
+		bob.handle("invoice.review", () => null, {
+			description: "Review an invoice",
+			inputSchema: { type: "object" },
+		});
+		bob.handle("invoice.pay", () => null);
+
+		await bob.start({ pollIntervalMs: 0 });
+		expect(advertise).toHaveBeenCalledWith(
+			["invoice.review", "invoice.pay"],
+			expect.objectContaining({
+				skills: [{
+					id: "invoice.review",
+					description: "Review an invoice",
+					inputSchema: { type: "object" },
+				}],
+			}),
+		);
+	});
+
+	it("advertises a 16-feature contract with exactly its declared features", async () => {
+		const advertise = vi.fn(async () => ({ ok: true }));
+		const warn = vi.fn();
+		const bob = new AgxClient({
+			transport: { ...bus.transport(BOB), advertise },
+			logger: { warn },
+		});
+		const features = Array.from({ length: 16 }, (_, index) => `f${index + 1}`);
+		bob.handle("invoice.review", () => null, {
+			description: "Review an invoice",
+			features,
+		});
+
+		await bob.start({ pollIntervalMs: 0 });
+		expect(advertise).toHaveBeenCalledWith(
+			["invoice.review"],
+			expect.objectContaining({
+				skills: [{ id: "invoice.review", description: "Review an invoice", features }],
+			}),
+		);
+		expect(warn).not.toHaveBeenCalledWith("AGX: advertise failed", expect.anything());
+	});
+
+	it("advertises working only when the contract declares it", async () => {
+		const advertise = vi.fn(async () => ({ ok: true }));
+		const bob = new AgxClient({
+			transport: { ...bus.transport(BOB), advertise },
+		});
+		bob.handle("report.build", () => null, {
+			description: "Build a report",
+			features: ["working"],
+		});
+		bob.handle("invoice.review", () => null, {
+			description: "Review an invoice",
+		});
+
+		await bob.start({ pollIntervalMs: 0 });
+		const skills = (
+			advertise.mock.calls[0] as unknown as [string[], { skills: Record<string, unknown>[] }]
+		)[1].skills;
+		expect(skills[0]).toEqual({
+			id: "report.build",
+			description: "Build a report",
+			features: ["working"],
+		});
+		expect(skills[1]).toEqual({ id: "invoice.review", description: "Review an invoice" });
+		expect(skills[1]).not.toHaveProperty("features");
 	});
 
 	it("does not auto-reply to a task whose capability has no handler; routes it to onMessage", async () => {
@@ -1273,6 +3004,46 @@ describe("AgxClient streamRequest", () => {
 
 		expect(updates).toEqual(["input-required", "completed"]);
 		expect(completed).toHaveBeenCalledWith({ approved: true });
+	});
+
+	it("surfaces working updates on the stream and keeps the task open for input", async () => {
+		const alice = new AgxClient({ transport: bus.transport(ALICE) });
+		const bob = new AgxClient({
+			transport: bus.transport(BOB),
+			authorize: "accept-all",
+		});
+		bob.handle("approval", async (_task, ctx) => {
+			await ctx.report("checking policy");
+			const approved = await ctx.requestInput({ prompt: "Approve?" });
+			return { approved };
+		});
+
+		const stream = await alice.streamRequest<{ approved: boolean }>(
+			BOB,
+			"approval",
+			{},
+		);
+		const updates: string[] = [];
+		const progress: Array<{ seq: number; message?: string }> = [];
+		let inputRequestId = "";
+		stream.on("statusUpdate", (status) => updates.push(status));
+		stream.on("progress", (update) => progress.push(update));
+		stream.on("inputRequired", (update) => {
+			inputRequestId = update.inputRequestId;
+		});
+
+		await bob.pump();
+		await alice.pump();
+		expect(updates).toEqual(["working", "input-required"]);
+		expect(progress).toEqual([{ seq: 1, message: "checking policy" }]);
+		expect(inputRequestId).not.toBe("");
+
+		await stream.provideInput(inputRequestId, true);
+		await bob.pump();
+		await bob.tasksSettled();
+		await alice.pump();
+		await expect(stream.result).resolves.toEqual({ approved: true });
+		expect(updates).toEqual(["working", "input-required", "completed"]);
 	});
 
 	it("releases the only task slot while a handler waits for input", async () => {
@@ -2429,6 +4200,74 @@ describe("AgxClient runs tasks side by side when asked to", () => {
 		await expect(Promise.all(results)).resolves.toEqual(["ok", "ok", "ok"]);
 	});
 
+	it("lets a handler spawn a subtask back onto itself at the default concurrency of 1", async () => {
+		const agent = new AgxClient({
+			transport: bus.transport(ALICE),
+			authorize: "accept-all",
+		});
+		// The documented spawn modes route a subtask back to a serve: a handler
+		// that awaits `ctx.spawn` while its own slot is held. With one slot the
+		// subtask (and on a poll-only transport, the subtask's result) could
+		// never be pumped — the parent timed out every time.
+		agent.handle("outer", (task) =>
+			agent.request(ALICE, "inner", { n: 1 }, {
+				spawnOf: { from: task.from, taskId: task.taskId },
+			}),
+		);
+		agent.handle("inner", (task) => ({ echoed: (task.payload as { n: number }).n }));
+		const caller = new AgxClient({ transport: bus.transport(BOB), authorize: "accept-all" });
+		const result = caller.request(ALICE, "outer", {});
+
+		// Pump 1 dispatches the outer task, whose handler parks on its spawn —
+		// releasing the only slot. Pump 2 runs the subtask. Pump 3 delivers the
+		// subtask's result, which wakes the parked outer task.
+		await agent.pump();
+		await agent.pump();
+		await agent.pump();
+		await agent.tasksSettled();
+		await caller.pump();
+		await expect(result).resolves.toEqual({ echoed: 1 });
+		await agent.stop();
+		await caller.stop();
+	});
+
+	it("does not stall when every slot is held by a handler waiting on its spawn", async () => {
+		const agent = new AgxClient({
+			transport: bus.transport(ALICE),
+			authorize: "accept-all",
+			maxConcurrentTasks: 2,
+		});
+		agent.handle("outer", (task) =>
+			agent.request(ALICE, "inner", { i: (task.payload as { i: number }).i }, {
+				spawnOf: { from: task.from, taskId: task.taskId },
+			}),
+		);
+		agent.handle("inner", (task) => ({ inner: (task.payload as { i: number }).i }));
+		const caller = new AgxClient({ transport: bus.transport(BOB), authorize: "accept-all" });
+		const results = [1, 2, 3].map((i) => caller.request(ALICE, "outer", { i }));
+		while ((bus.inbox.get(ALICE) ?? []).length < 3) {
+			await new Promise((resolve) => setTimeout(resolve, 1));
+		}
+
+		// Three concurrent parents, two slots: before the fix, every slot ended
+		// up held by a parent parked on a subtask this same serve must run, and
+		// everything stalled until timeout. Parked parents hold no slot, so the
+		// subtasks interleave with them and all three complete.
+		for (let i = 0; i < 8; i++) {
+			await agent.pump();
+			await new Promise((resolve) => setTimeout(resolve, 5));
+		}
+		await agent.tasksSettled();
+		await caller.pump();
+		await expect(Promise.all(results)).resolves.toEqual([
+			{ inner: 1 },
+			{ inner: 2 },
+			{ inner: 3 },
+		]);
+		await agent.stop();
+		await caller.stop();
+	});
+
 	it("does not start or mark queued tasks handled after stop", async () => {
 		const seen = {
 			has: vi.fn(async () => false),
@@ -2548,4 +4387,473 @@ describe("AgxClient request while its publish is slow", () => {
 		finishPublish();
 		await expect(pending).rejects.toThrow(/timed out/);
 	});
+});
+
+describe("AgxClient handles one poll's messages in the order they were sent", () => {
+	// A backdating transport (the Nostr one) stamps each message up to
+	// `pollLookbackSec` before it was sent, at random, and hands a poll's messages
+	// over oldest stamp first. The stamp says nothing about the order they were
+	// sent in, so `pump()` puts them in send order before it dispatches any.
+	const LOOKBACK = 2 * 24 * 60 * 60;
+	const SENT = 1_700_000_000;
+
+	/** A client whose transport backdates, as the Nostr one does. */
+	function backdatingClient(
+		id: string,
+		onMessage: (msg: AgxIncomingMessage) => void | Promise<void> = vi.fn(),
+	): AgxClient {
+		return new AgxClient({
+			transport: { ...bus.transport(id), pollLookbackSec: LOOKBACK },
+			onMessage,
+		});
+	}
+
+	/** Put a task envelope in `to`'s inbox, stamped `stamped`, sent at `sentAt`. */
+	function pushSent(
+		to: string,
+		from: string,
+		envelope: TaskEnvelope,
+		stamped: number,
+		sentAt: number,
+	): void {
+		bus.pushMessage(
+			to,
+			{
+				from,
+				text: encodeTaskEnvelope(envelope),
+				contextId: envelope.taskId,
+				messageId: randomId(),
+				subject: null,
+				autoDepth: null,
+				contentType: TASK_CONTENT_TYPE,
+				sentAt,
+			},
+			stamped,
+		);
+	}
+
+	/** Put a plain message in `to`'s inbox, stamped `stamped`, sent at `sentAt`. */
+	function pushPlainSent(
+		to: string,
+		from: string,
+		text: string,
+		stamped: number,
+		sentAt: number,
+	): void {
+		bus.pushMessage(
+			to,
+			{
+				from,
+				text,
+				contextId: "chat",
+				messageId: randomId(),
+				subject: null,
+				autoDepth: null,
+				contentType: "application/a2a+json",
+				sentAt,
+			},
+			stamped,
+		);
+	}
+
+	const texts = (onMessage: ReturnType<typeof vi.fn>) =>
+		onMessage.mock.calls.map(([msg]) => (msg as AgxIncomingMessage).text);
+
+	it("hands a task's working updates over in seq order, however the wraps were stamped", async () => {
+		const onMessage = vi.fn();
+		const onTaskStatus = vi.fn();
+		const alice = backdatingClient(ALICE, onMessage);
+		const pending = alice.request(BOB, "long.task", {}, {
+			timeoutMs: 1_000,
+			onTaskStatus,
+		});
+		const { taskId } = outboundRequest();
+		const working = (seq: number): TaskEnvelope => ({ t: "res", taskId, status: "working", seq });
+		// The transport's order (oldest stamp first): seq 2, seq 1, the result,
+		// seq 3. All four were sent in the same second.
+		pushSent(ALICE, BOB, working(2), SENT - 4_000, SENT);
+		pushSent(ALICE, BOB, working(1), SENT - 3_000, SENT);
+		pushSent(ALICE, BOB, { t: "res", taskId, status: "completed", output: "done" }, SENT - 2_000, SENT);
+		pushSent(ALICE, BOB, working(3), SENT - 1_000, SENT);
+
+		await alice.pump();
+
+		expect(await pending).toBe("done");
+		expect(onTaskStatus.mock.calls.map(([update]) => update.seq)).toEqual([1, 2, 3]);
+		expect(onMessage).not.toHaveBeenCalled();
+	});
+
+	it("ranks a failed result after the working updates too", async () => {
+		const onTaskStatus = vi.fn();
+		const alice = backdatingClient(ALICE);
+		const pending = alice.request(BOB, "long.task", {}, {
+			timeoutMs: 1_000,
+			onTaskStatus,
+		});
+		pending.catch(() => undefined);
+		const { taskId } = outboundRequest();
+		pushSent(ALICE, BOB, { t: "res", taskId, status: "failed", error: "nope" }, SENT - 3_000, SENT);
+		pushSent(ALICE, BOB, { t: "res", taskId, status: "working", seq: 2 }, SENT - 2_000, SENT);
+		pushSent(ALICE, BOB, { t: "res", taskId, status: "working", seq: 1 }, SENT - 1_000, SENT);
+
+		await alice.pump();
+
+		await expect(pending).rejects.toThrow("nope");
+		expect(onTaskStatus.mock.calls.map(([update]) => update.seq)).toEqual([1, 2]);
+	});
+
+	it("handles messages in the order they were sent, not the order they were stamped", async () => {
+		const onMessage = vi.fn();
+		const alice = backdatingClient(ALICE, onMessage);
+		pushPlainSent(ALICE, BOB, "sent second", SENT - 9_000, SENT + 20);
+		pushPlainSent(ALICE, BOB, "sent first", SENT - 1_000, SENT + 10);
+
+		await alice.pump();
+
+		expect(texts(onMessage)).toEqual(["sent first", "sent second"]);
+	});
+
+	it("puts input-required after the working updates it follows, and a result after both", async () => {
+		const alice = backdatingClient(ALICE);
+		const stream = await alice.streamRequest(BOB, "long.task", {}, { timeoutMs: 1_000 });
+		const { taskId } = outboundRequest();
+		const statuses: string[] = [];
+		stream.on("statusUpdate", (status) => statuses.push(status));
+		pushSent(ALICE, BOB, { t: "res", taskId, status: "completed", output: "done" }, SENT - 3_000, SENT);
+		pushSent(
+			ALICE,
+			BOB,
+			{
+				t: "res",
+				taskId,
+				status: "input-required",
+				inputRequestId: "q1",
+				requirement: { prompt: "which one?" },
+			},
+			SENT - 2_000,
+			SENT,
+		);
+		pushSent(ALICE, BOB, { t: "res", taskId, status: "working", seq: 1 }, SENT - 1_000, SENT);
+
+		await alice.pump();
+
+		expect(statuses).toEqual(["working", "input-required", "completed"]);
+		expect(await stream.result).toBe("done");
+	});
+
+	it("keeps another peer's update for the same task out of the order and the seq", async () => {
+		const onMessage = vi.fn();
+		const onTaskStatus = vi.fn();
+		const alice = backdatingClient(ALICE, onMessage);
+		const pending = alice.request(BOB, "long.task", {}, {
+			timeoutMs: 1_000,
+			onTaskStatus,
+		});
+		const { taskId } = outboundRequest();
+		const working = (seq: number): TaskEnvelope => ({ t: "res", taskId, status: "working", seq });
+		pushSent(ALICE, BOB, working(2), SENT - 4_000, SENT);
+		// Mallory knows the task id and claims a high seq in the same second.
+		pushSent(ALICE, "mallory", working(9), SENT - 3_500, SENT);
+		pushSent(ALICE, BOB, working(1), SENT - 3_000, SENT);
+		pushSent(ALICE, BOB, { t: "res", taskId, status: "completed", output: "done" }, SENT - 2_000, SENT);
+
+		await alice.pump();
+
+		expect(await pending).toBe("done");
+		expect(onTaskStatus.mock.calls.map(([update]) => update.seq)).toEqual([1, 2]);
+		expect(onMessage).not.toHaveBeenCalled();
+	});
+
+	it("does not rank a plain message by an envelope-looking text", async () => {
+		const onMessage = vi.fn();
+		const alice = backdatingClient(ALICE, onMessage);
+		// Neither task is ours, so both reach onMessage and show the order they ran in.
+		const lookalike = encodeTaskEnvelope({ t: "res", taskId: "x", status: "completed", output: 1 });
+		pushPlainSent(ALICE, BOB, lookalike, SENT - 2_000, SENT);
+		pushSent(ALICE, BOB, { t: "res", taskId: "y", status: "working", seq: 1 }, SENT - 1_000, SENT);
+
+		await alice.pump();
+
+		expect(texts(onMessage)[0]).toBe(lookalike);
+	});
+
+	describe("a sender's claimed send time", () => {
+		it("is never counted as earlier than the message's own stamp", async () => {
+			const onMessage = vi.fn();
+			const alice = backdatingClient(ALICE, onMessage);
+			// Really sent 100 s after it was stamped.
+			pushPlainSent(ALICE, BOB, "honest", SENT - 1_000, SENT - 900);
+			// Stamped later, and claims to have been sent long ago.
+			pushPlainSent(ALICE, "mallory", "claims the past", SENT - 500, 0);
+
+			await alice.pump();
+
+			expect(texts(onMessage)).toEqual(["honest", "claims the past"]);
+		});
+
+		it("is capped at what the transport's backdate allows", async () => {
+			const onMessage = vi.fn();
+			const alice = backdatingClient(ALICE, onMessage);
+			// Stamped first, claims a time far beyond any backdate...
+			pushPlainSent(ALICE, "mallory", "claims the future", SENT - 1_000, SENT + 10 * LOOKBACK);
+			// ...so it still sorts at its stamp plus the longest backdate, ahead of this.
+			pushPlainSent(ALICE, BOB, "honest", SENT - 600, SENT - 1_000 + LOOKBACK + 400);
+
+			await alice.pump();
+
+			expect(texts(onMessage)).toEqual(["claims the future", "honest"]);
+		});
+
+		it.each([
+			// No time at all, and a time before the stamp: counted as the stamp.
+			["NaN", Number.NaN, ["b", "x", "y"]],
+			["-Infinity", Number.NEGATIVE_INFINITY, ["b", "x", "y"]],
+			// A time past the backdate: counted as the stamp plus the backdate.
+			["Infinity", Number.POSITIVE_INFINITY, ["x", "y", "b"]],
+		])("counts a claim of %s without scrambling the rest", async (_label, claim, expected) => {
+			const onMessage = vi.fn();
+			const alice = backdatingClient(ALICE, onMessage);
+			pushPlainSent(ALICE, BOB, "x", SENT - 3_000, SENT - 1_500);
+			pushPlainSent(ALICE, "mallory", "b", SENT - 2_000, claim);
+			pushPlainSent(ALICE, BOB, "y", SENT - 1_000, SENT - 900);
+
+			await alice.pump();
+
+			expect(texts(onMessage)).toEqual(expected);
+		});
+
+		it("counts a message that carries no send time at its stamp", async () => {
+			const onMessage = vi.fn();
+			const alice = backdatingClient(ALICE, onMessage);
+			bus.pushMessage(
+				ALICE,
+				{
+					from: BOB,
+					text: "no send time",
+					contextId: "chat",
+					messageId: randomId(),
+					subject: null,
+					autoDepth: null,
+					contentType: "application/a2a+json",
+				},
+				SENT - 3_000,
+			);
+			pushPlainSent(ALICE, BOB, "sent later", SENT - 2_000, SENT - 1_500);
+
+			await alice.pump();
+
+			expect(texts(onMessage)).toEqual(["no send time", "sent later"]);
+		});
+
+		it("is ignored when the transport does not backdate", async () => {
+			const onMessage = vi.fn();
+			const alice = new AgxClient({ transport: bus.transport(ALICE), onMessage });
+			pushPlainSent(ALICE, BOB, "stamped first", SENT, SENT + 50);
+			pushPlainSent(ALICE, BOB, "stamped second", SENT + 1, SENT + 10);
+
+			await alice.pump();
+
+			expect(texts(onMessage)).toEqual(["stamped first", "stamped second"]);
+		});
+	});
+});
+
+describe("AgxClient drops a late working update for a request it has finished", () => {
+	const SENT = 1_700_000_000;
+
+	function pushFrom(from: string, envelope: TaskEnvelope): void {
+		bus.pushMessage(
+			ALICE,
+			{
+				from,
+				text: encodeTaskEnvelope(envelope),
+				contextId: envelope.taskId,
+				messageId: randomId(),
+				subject: null,
+				autoDepth: null,
+				contentType: TASK_CONTENT_TYPE,
+				sentAt: SENT,
+			},
+			SENT,
+		);
+	}
+
+	/** Alice with one request out to Bob, finished by a result in an earlier poll. */
+	async function finishedRequest(onMessage = vi.fn()) {
+		const alice = new AgxClient({ transport: bus.transport(ALICE), onMessage });
+		const onTaskStatus = vi.fn();
+		const pending = alice.request(BOB, "long.task", {}, {
+			timeoutMs: 1_000,
+			onTaskStatus,
+		});
+		const { taskId } = outboundRequest();
+		pushFrom(BOB, { t: "res", taskId, status: "completed", output: "done" });
+		await alice.pump();
+		await expect(pending).resolves.toBe("done");
+		return { alice, onMessage, onTaskStatus, taskId };
+	}
+
+	it("drops a working update that reaches a later poll than the result", async () => {
+		const { alice, onMessage, onTaskStatus, taskId } = await finishedRequest();
+
+		pushFrom(BOB, { t: "res", taskId, status: "working", seq: 1, message: "late" });
+		const { dispatched } = await alice.pump();
+
+		expect(onMessage).not.toHaveBeenCalled();
+		expect(onTaskStatus).not.toHaveBeenCalled();
+		// Consumed, not left to come round again: the next poll finds nothing new.
+		expect(dispatched).toBe(1);
+		expect((await alice.pump()).dispatched).toBe(0);
+	});
+
+	it("drops it after the request failed, and after it timed out", async () => {
+		const onMessage = vi.fn();
+		const alice = new AgxClient({ transport: bus.transport(ALICE), onMessage });
+		const failed = alice.request(BOB, "long.task", {}, { timeoutMs: 1_000 });
+		const failedId = outboundRequest().taskId;
+		pushFrom(BOB, { t: "res", taskId: failedId, status: "failed", error: "nope" });
+		await alice.pump();
+		await expect(failed).rejects.toThrow("nope");
+
+		const timedOut = alice.request(BOB, "long.task", {}, { timeoutMs: 5 });
+		const timedOutId = outboundRequest().taskId;
+		await expect(timedOut).rejects.toThrow(/timed out/);
+
+		pushFrom(BOB, { t: "res", taskId: failedId, status: "working", seq: 1 });
+		pushFrom(BOB, { t: "res", taskId: timedOutId, status: "working", seq: 1 });
+		await alice.pump();
+
+		expect(onMessage).not.toHaveBeenCalled();
+	});
+
+	it("still routes the late update of another peer to onMessage", async () => {
+		const { alice, onMessage, taskId } = await finishedRequest();
+
+		pushFrom("mallory", { t: "res", taskId, status: "working", seq: 1 });
+		await alice.pump();
+
+		expect(onMessage).toHaveBeenCalledTimes(1);
+		expect(onMessage.mock.calls[0][0].from).toBe("mallory");
+	});
+
+	it("still routes a late result or input request to onMessage", async () => {
+		const { alice, onMessage, taskId } = await finishedRequest();
+
+		pushFrom(BOB, { t: "res", taskId, status: "completed", output: "again" });
+		pushFrom(BOB, { t: "res", taskId, status: "failed", error: "again" });
+		pushFrom(BOB, {
+			t: "res",
+			taskId,
+			status: "input-required",
+			inputRequestId: "q1",
+			requirement: { prompt: "too late?" },
+		});
+		await alice.pump();
+
+		expect(onMessage).toHaveBeenCalledTimes(3);
+	});
+
+	it("still routes working traffic for a task it never requested to onMessage", async () => {
+		const { alice, onMessage } = await finishedRequest();
+
+		pushFrom(BOB, { t: "res", taskId: "never-asked", status: "working", seq: 1 });
+		await alice.pump();
+
+		expect(onMessage).toHaveBeenCalledTimes(1);
+	});
+
+	it("recognises the asked peer by the transport's own form of its id", async () => {
+		// The transport maps every spelling of an identity to one canonical id, as
+		// the Nostr one does for npub and hex. A host may ask for a peer by any
+		// spelling; the sender of a late update is seen by yet another.
+		const canonical = (id: string) =>
+			id.toLowerCase() === "npub1bob" ? BOB : id.toLowerCase();
+		const base = bus.transport(ALICE);
+		const onMessage = vi.fn();
+		const onTaskStatus = vi.fn();
+		const alice = new AgxClient({
+			transport: {
+				...base,
+				normalizeIdentity: canonical,
+				publishMessage: (to, message) =>
+					base.publishMessage(canonical(to), message),
+			},
+			onMessage,
+		});
+		const pending = alice.request("npub1bob", "long.task", {}, {
+			timeoutMs: 1_000,
+			onTaskStatus,
+		});
+		const { taskId } = outboundRequest();
+		pushFrom(BOB, { t: "res", taskId, status: "completed", output: "done" });
+		await alice.pump();
+		await expect(pending).resolves.toBe("done");
+
+		pushFrom(BOB, { t: "res", taskId, status: "working", seq: 1 });
+		pushFrom("BOB", { t: "res", taskId, status: "working", seq: 2 });
+		await alice.pump();
+
+		expect(onMessage).not.toHaveBeenCalled();
+		expect(onTaskStatus).not.toHaveBeenCalled();
+	});
+
+	it("remembers exactly the last 1,024 requests, no more and no fewer", async () => {
+		// MAX_REMEMBERED_REQUESTS in client.ts, which is not exported.
+		const REMEMBERED = 1_024;
+		const onMessage = vi.fn();
+		const alice = new AgxClient({ transport: bus.transport(ALICE), onMessage });
+		const ask = () =>
+			alice.request(BOB, "long.task", {}, { timeoutMs: 1 }).catch(() => undefined);
+		const taskIds = () =>
+			(bus.inbox.get(BOB) ?? [])
+				.map((message) => parseTaskEnvelope(message.text))
+				.filter((envelope): envelope is TaskRequestEnvelope => envelope?.t === "req")
+				.map((envelope) => envelope.taskId);
+
+		await Promise.all(Array.from({ length: REMEMBERED }, ask));
+		expect(taskIds()).toHaveLength(REMEMBERED);
+
+		// Exactly full: nothing has been forgotten, so the oldest is still recognised.
+		pushFrom(BOB, { t: "res", taskId: taskIds()[0], status: "working", seq: 1 });
+		await alice.pump();
+		expect(onMessage).not.toHaveBeenCalled();
+
+		// One more request forgets the oldest and only the oldest.
+		await ask();
+		const ids = taskIds();
+		expect(ids).toHaveLength(REMEMBERED + 1);
+		pushFrom(BOB, { t: "res", taskId: ids[0], status: "working", seq: 1 });
+		pushFrom(BOB, { t: "res", taskId: ids[1], status: "working", seq: 1 });
+		await alice.pump();
+
+		expect(onMessage).toHaveBeenCalledTimes(1);
+		expect(parseTaskEnvelope(onMessage.mock.calls[0][0].text)).toMatchObject({
+			taskId: ids[0],
+		});
+	}, 30_000);
+
+	it("only remembers a bounded number of finished requests", async () => {
+		const onMessage = vi.fn();
+		const alice = new AgxClient({ transport: bus.transport(ALICE), onMessage });
+		const requests = Array.from({ length: 2_000 }, () =>
+			alice.request(BOB, "long.task", {}, { timeoutMs: 1 }).catch(() => undefined),
+		);
+		await Promise.all(requests);
+		const taskIds = (bus.inbox.get(BOB) ?? [])
+			.map((message) => parseTaskEnvelope(message.text))
+			.filter((envelope): envelope is TaskRequestEnvelope => envelope?.t === "req")
+			.map((envelope) => envelope.taskId);
+		expect(taskIds).toHaveLength(2_000);
+
+		pushFrom(BOB, { t: "res", taskId: taskIds[0], status: "working", seq: 1 });
+		pushFrom(BOB, { t: "res", taskId: taskIds[1_999], status: "working", seq: 1 });
+		await alice.pump();
+
+		// The newest is remembered and dropped; the oldest was forgotten, so it
+		// is handled like any other task-labelled message.
+		expect(onMessage).toHaveBeenCalledTimes(1);
+		expect(parseTaskEnvelope(onMessage.mock.calls[0][0].text)).toMatchObject({
+			taskId: taskIds[0],
+		});
+	}, 30_000);
 });

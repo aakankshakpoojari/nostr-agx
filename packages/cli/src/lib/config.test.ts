@@ -234,4 +234,35 @@ describe("profiles", () => {
 		});
 		expect(resolveApiKey("default").source).toBe("migrated");
 	});
+
+	it("tailscale.controlUrl defaults to null and persists a stored value", () => {
+		expect(getProfile("default").tailscale.controlUrl).toBeNull();
+		updateProfile("default", {
+			tailscale: {
+				...getProfile("default").tailscale,
+				controlUrl: "https://headscale.internal",
+			},
+		});
+		expect(getProfile("default").tailscale.controlUrl).toBe("https://headscale.internal");
+		expect(
+			JSON.parse(readFileSync(join(box.home, "config.json"), "utf8"))
+				.profiles.default.tailscale.controlUrl,
+		).toBe("https://headscale.internal");
+	});
+
+	it("tailscale.controlUrl is optional in an old config file (defaults in)", () => {
+		writeFileSync(
+			join(box.home, "config.json"),
+			JSON.stringify({
+				version: 1,
+				currentProfile: "default",
+				profiles: {
+					default: {
+						tailscale: { enabled: true, authMode: "key" },
+					},
+				},
+			}),
+		);
+		expect(getProfile("default").tailscale.controlUrl).toBeNull();
+	});
 });

@@ -206,14 +206,21 @@ export async function runInboxCommand(options: InboxOptions, control: InboxRunCo
 						timedOut = true;
 						break;
 					}
+					const left = deadline - Date.now();
 					try {
-						await runtime().sleep(Math.min(WAIT_POLL_INTERVAL_MS, deadline - Date.now()), control.signal);
+						await runtime().sleep(Math.min(WAIT_POLL_INTERVAL_MS, left), control.signal);
 					} catch (error) {
 						if (control.signal?.aborted) {
 							interrupted = true;
 							break;
 						}
 						throw error;
+					}
+					// That sleep was meant to reach the deadline. Timers and Date.now() are separate
+					// clocks, so it can end a moment early: stop here instead of starting another pull.
+					if (left <= WAIT_POLL_INTERVAL_MS) {
+						timedOut = true;
+						break;
 					}
 				}
 			} else {

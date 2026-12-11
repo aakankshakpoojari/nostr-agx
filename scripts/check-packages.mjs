@@ -36,6 +36,7 @@ const REQUIRED = {
 		"bin/linux-x64/agx-tailscale",
 		"bin/win32-x64/agx-tailscale.exe",
 	],
+	"integrations/buzz": ["package.json", "README.md", "LICENSE"],
 	"packages/cli": ["package.json", "README.md", "LICENSE"],
 	"packages/n8n-nodes-agx": ["package.json", "README.md", "LICENSE"],
 	"packages/n8n-nodes-agx-gateway": ["package.json", "README.md", "LICENSE"],
