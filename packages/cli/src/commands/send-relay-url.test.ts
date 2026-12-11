@@ -1,5 +1,6 @@
 import kleur from "kleur";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { setCredential } from "../lib/credentials.js";
 import { createIdentity, saveIdentity } from "../lib/identity.js";
 import { agx, sandbox } from "../test/helpers.js";
 
@@ -98,8 +99,19 @@ describe("agx send, when one relay took the message and another did not", () => 
 		expect(run.stdout).toContain(`! relay refused: ${PLAIN_RELAY} — blocked: nope\n`);
 	});
 
-	it("redacts remembered secrets from the address and reason without dropping the rest", async () => {
-		process.env.AGX_API_KEY = REMEMBERED_SECRET;
+	it("redacts a stored credential from the address and reason without dropping the rest", async () => {
+		setCredential("default", {
+			apiBaseUrl: "https://app.ellaworks.ai",
+			apiKey: REMEMBERED_SECRET,
+			apiKeyId: null,
+			source: "login",
+			clientId: "agx",
+			organization: null,
+			user: null,
+			scopes: null,
+			expiresAt: null,
+			createdAt: new Date(0).toISOString(),
+		});
 		publishMessage.mockResolvedValue(
 			transportResult({
 				ok: true,
