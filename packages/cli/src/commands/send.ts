@@ -7,6 +7,7 @@ import { neutralizeControls } from "../lib/inbound-lines.js";
 import { fail, info, json, kv, ok, say, warn } from "../lib/output.js";
 import { profileDir } from "../lib/paths.js";
 import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
+import { redactSecrets } from "../lib/secrets.js";
 import { connectRoomRelay } from "../lib/room-relay.js";
 import { ensureTaskRoom } from "./room.js";
 import { MessageStore } from "../lib/store/message-store.js";
@@ -77,7 +78,7 @@ export async function sendCommand(
 				(res.accepted ?? 0) > 0 && res.deliveredToPeer === false;
 			const detail =
 				refused.length > 0
-					? refused.map((r) => `${neutralizeControls(r.relay)} (${neutralizeControls(r.error)})`).join("; ")
+					? refused.map((r) => `${neutralizeControls(redactSecrets(r.relay))} (${neutralizeControls(redactSecrets(r.error))})`).join("; ")
 					: (res.errors ?? []).join("; ") || "unknown error";
 			throw new AgxCliError(
 				peerRefused
@@ -112,8 +113,8 @@ export async function sendCommand(
 		// recipient listed, so both are printed as text: control characters (an
 		// escape sequence, a line break) are replaced, not passed on to the terminal.
 		for (const r of res.rejected ?? []) {
-			const relay = neutralizeControls(r.relay);
-			const reason = neutralizeControls(r.error);
+			const relay = neutralizeControls(redactSecrets(r.relay));
+			const reason = neutralizeControls(redactSecrets(r.error));
 			warn(
 				r.kind === "unreachable"
 					? `relay unreachable: ${relay} — ${reason}`

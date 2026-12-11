@@ -24,6 +24,7 @@ import { heading, info, kv, say, shortNpub, warn } from "../lib/output.js";
 import { profileDir } from "../lib/paths.js";
 import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
 import { RoomStatusReporter, shouldReactToRoomMessage } from "../lib/room-reporter.js";
+import { redactSecrets } from "../lib/secrets.js";
 import {
 	ActivityHub,
 	ConsoleActivitySink,
@@ -577,7 +578,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			} else {
 				say(
 					kleur.red(
-						`REPLY failed: ${neutralizeControls((res.errors ?? []).join("; ")) || "no relay accepted the event"}`,
+						`REPLY failed: ${neutralizeControls(redactSecrets((res.errors ?? []).join("; "))) || "no relay accepted the event"}`,
 					),
 				);
 			}
