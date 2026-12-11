@@ -4,7 +4,6 @@ import WebSocket, { WebSocketServer } from "ws";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { updateProfile } from "../lib/config.js";
 import { createIdentity, type IdentityFile, saveIdentity } from "../lib/identity.js";
-import { rememberSecret } from "../lib/secrets.js";
 import { agx, sandbox } from "../test/helpers.js";
 
 // What `agx serve` prints when the relay refuses its automatic reply. The reason
@@ -128,7 +127,7 @@ describe("agx serve, when the relay refuses its reply", () => {
 	});
 
 	it("redacts a remembered secret without dropping the rest of the refusal", async () => {
-		rememberSecret(REMEMBERED_SECRET);
+		process.env.AGX_API_KEY = REMEMBERED_SECRET;
 		(await startRelayHoldingOneMessage()).refuseWith(`blocked: ${REMEMBERED_SECRET}\nRECV forged; try again later`);
 
 		const run = await agx("serve", "--once", "--no-tasks");

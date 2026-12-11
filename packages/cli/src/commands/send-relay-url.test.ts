@@ -1,7 +1,6 @@
 import kleur from "kleur";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createIdentity, saveIdentity } from "../lib/identity.js";
-import { rememberSecret } from "../lib/secrets.js";
 import { agx, sandbox } from "../test/helpers.js";
 
 // What `agx send` prints for the address of a relay that did not take the
@@ -100,7 +99,7 @@ describe("agx send, when one relay took the message and another did not", () => 
 	});
 
 	it("redacts remembered secrets from the address and reason without dropping the rest", async () => {
-		rememberSecret(REMEMBERED_SECRET);
+		process.env.AGX_API_KEY = REMEMBERED_SECRET;
 		publishMessage.mockResolvedValue(
 			transportResult({
 				ok: true,
@@ -178,7 +177,7 @@ describe("agx send, when no relay took the message", () => {
 	});
 
 	it("keeps the central secret redaction on the failure line", async () => {
-		rememberSecret(REMEMBERED_SECRET);
+		process.env.AGX_API_KEY = REMEMBERED_SECRET;
 		publishMessage.mockResolvedValue(
 			transportResult({
 				ok: false,
