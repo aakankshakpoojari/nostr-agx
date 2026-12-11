@@ -3,6 +3,7 @@ import kleur from "kleur";
 import WebSocket, { WebSocketServer } from "ws";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { updateProfile } from "../lib/config.js";
+import { setCredential } from "../lib/credentials.js";
 import { createIdentity, type IdentityFile, saveIdentity } from "../lib/identity.js";
 import { agx, sandbox } from "../test/helpers.js";
 
@@ -126,8 +127,23 @@ describe("agx serve, when the relay refuses its reply", () => {
 		expect(run.stdout).not.toMatch(CONTROL_CHARACTER);
 	});
 
-	it("redacts a remembered secret without dropping the rest of the refusal", async () => {
-		process.env.AGX_API_KEY = REMEMBERED_SECRET;
+	it.each(["environment", "stored credential"])("redacts a secret from the %s without dropping the rest of the refusal", async (source) => {
+		if (source === "environment") {
+			process.env.AGX_API_KEY = REMEMBERED_SECRET;
+		} else {
+			setCredential("default", {
+				apiBaseUrl: "https://app.ellaworks.ai",
+				apiKey: REMEMBERED_SECRET,
+				apiKeyId: null,
+				source: "login",
+				clientId: "agx",
+				organization: null,
+				user: null,
+				scopes: null,
+				expiresAt: null,
+				createdAt: new Date(0).toISOString(),
+			});
+		}
 		(await startRelayHoldingOneMessage()).refuseWith(`blocked: ${REMEMBERED_SECRET}\nRECV forged; try again later`);
 
 		const run = await agx("serve", "--once", "--no-tasks");
