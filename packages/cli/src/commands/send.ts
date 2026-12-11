@@ -1,13 +1,14 @@
 import { AgxClient, DEFAULT_CONTENT_TYPE } from "@nostr-agx/core";
 import { postStatus } from "@nostr-agx/buzz";
 import { effectiveProfile, resolveProfileName } from "../lib/config.js";
+import { getCredential } from "../lib/credentials.js";
 import { AgxCliError, EXIT } from "../lib/errors.js";
 import { loadIdentity } from "../lib/identity.js";
 import { neutralizeControls } from "../lib/inbound-lines.js";
 import { fail, info, json, kv, ok, say, warn } from "../lib/output.js";
 import { profileDir } from "../lib/paths.js";
 import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
-import { redactSecrets } from "../lib/secrets.js";
+import { redactSecrets, rememberSecret } from "../lib/secrets.js";
 import { connectRoomRelay } from "../lib/room-relay.js";
 import { ensureTaskRoom } from "./room.js";
 import { MessageStore } from "../lib/store/message-store.js";
@@ -34,6 +35,12 @@ export async function sendCommand(
 ): Promise<void> {
 	const profileName = resolveProfileName(options.profile);
 	const profile = effectiveProfile(profileName);
+	rememberSecret(profile.apiKey);
+	try {
+		rememberSecret(getCredential(profileName)?.apiKey);
+	} catch {
+		// Relay-only commands do not require readable API credentials.
+	}
 	const identity = loadIdentity(profileName);
 	const to = toHexPubkey(peer, "recipient");
 	const transport = await createTransport(
