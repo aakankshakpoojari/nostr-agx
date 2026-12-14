@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BuzzClient, RelayOk } from "@nostr-agx/buzz";
 import { ActivityHub, createActivityContext } from "./activity.js";
-import { RoomStatusReporter, shouldReactToRoomMessage } from "./room-reporter.js";
+import { AgxPublicError, AgxTaskDeclined } from "@nostr-agx/core";
+import { RoomStatusReporter, roomFailureReason, shouldReactToRoomMessage } from "./room-reporter.js";
 import { RoomStore } from "./store/room-store.js";
 
 const dirs: string[] = [];
@@ -248,6 +249,42 @@ describe("RoomStatusReporter", () => {
 		const quiet = harness({ events: "log" });
 		await createActivityContext({ hub: quiet.hub, task }).log("thinking…", { level: "debug" });
 		expect(quiet.published).toHaveLength(0);
+	});
+});
+
+describe("roomFailureReason (what the room may say about a failed task)", () => {
+	it("posts the generic text for an ordinary error, never its message", () => {
+		const secret = new Error("connect ECONNREFUSED db.internal:5432 user=admin password=hunter2");
+		expect(roomFailureReason(secret)).toBe("handler failed");
+		expect(roomFailureReason("a thrown string")).toBe("handler failed");
+		expect(roomFailureReason(undefined)).toBe("handler failed");
+	});
+
+	it("posts an AgxPublicError's message, as the peer is sent it", () => {
+		expect(roomFailureReason(new AgxPublicError("invoice total does not match"))).toBe(
+			"invoice total does not match",
+		);
+	});
+
+	it("does not trust a look-alike: only the class counts", () => {
+		const lookAlike = new Error("internal detail");
+		lookAlike.name = "AgxPublicError";
+		expect(roomFailureReason(lookAlike)).toBe("handler failed");
+	});
+
+	it("cuts a long public message to core's cap without splitting a surrogate pair", () => {
+		expect(roomFailureReason(new AgxPublicError("x".repeat(2500)))).toHaveLength(2000);
+		const reason = roomFailureReason(new AgxPublicError(`${"x".repeat(1999)}😀tail`));
+		expect(reason).toBe("x".repeat(1999));
+	});
+
+	it("says declined for a decline, without its local reason", () => {
+		expect(roomFailureReason(new AgxTaskDeclined("routed to the night-shift agent"))).toBe("declined");
+	});
+
+	it("withholds even a public message for a sender off the allowlist", () => {
+		expect(roomFailureReason(new AgxPublicError("echoes: the payload"), true)).toBe("handler failed");
+		expect(roomFailureReason(new Error("boom"), true)).toBe("handler failed");
 	});
 });
 

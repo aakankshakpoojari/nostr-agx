@@ -1,7 +1,7 @@
 import { postStatus } from "@nostr-agx/buzz";
 import type { BuzzClient } from "@nostr-agx/buzz";
 import type { ActivityEvent, ActivitySink } from "./activity.js";
-import type { AgxLogger, Task } from "@nostr-agx/core";
+import { AgxPublicError, AgxTaskDeclined, type AgxLogger, type Task } from "@nostr-agx/core";
 import { oneLineJson } from "./inbound-lines.js";
 import { toDisplayNpub } from "./peer.js";
 import { warn } from "./output.js";
@@ -79,6 +79,44 @@ export function shouldReactToRoomMessage(
 		return false;
 	}
 	return message.to == null || message.to === ownPubkey;
+}
+
+/** The longest public error the room repeats: the same cap core puts on the
+ * error it sends the peer. */
+const MAX_ROOM_FAILURE_REASON = 2000;
+
+/**
+ * What the room may say about why a task failed: the same text the peer is
+ * sent, never the thrown error itself. A handler error is arbitrary code that
+ * may echo the payload or carry hostnames, paths or credentials, and the room
+ * is a wider audience than the peer, so:
+ *
+ * - an `AgxPublicError` posts its message, cut to core's cap;
+ * - an `AgxTaskDeclined` posts "declined" (core sends the peer nothing, and
+ *   the reason stays local);
+ * - anything else posts "handler failed", as the peer sees it.
+ *
+ * `withhold` (a sender off the allowlist under `--allowed-only`) posts
+ * "handler failed" even for a public error, whose text may echo the payload.
+ */
+export function roomFailureReason(error: unknown, withhold = false): string {
+	if (withhold) {
+		return "handler failed";
+	}
+	if (error instanceof AgxTaskDeclined) {
+		return "declined";
+	}
+	if (error instanceof AgxPublicError) {
+		const message = error.message;
+		if (message.length <= MAX_ROOM_FAILURE_REASON) {
+			return message;
+		}
+		// Never split a surrogate pair at the cut.
+		const last = message.charCodeAt(MAX_ROOM_FAILURE_REASON - 1);
+		const splitsPair = last >= 0xd800 && last <= 0xdbff;
+		return message.slice(0, splitsPair ? MAX_ROOM_FAILURE_REASON - 1 : MAX_ROOM_FAILURE_REASON);
+	}
+	return "handler failed";
 }
 
 export class RoomStatusReporter implements ActivitySink {
@@ -222,8 +260,10 @@ export class RoomStatusReporter implements ActivitySink {
 		await this.post(task, "completed", `✓ completed task ${task.taskId} — result published on the 1:1 transport`);
 	}
 
-	async failed(task: Pick<Task, "taskId" | "from">, error: string): Promise<void> {
-		await this.post(task, "failed", `✗ failed task ${task.taskId}: ${error}`);
+	/** `reason` is posted as is: pass {@link roomFailureReason}'s text, never a
+	 * thrown error's message. */
+	async failed(task: Pick<Task, "taskId" | "from">, reason: string): Promise<void> {
+		await this.post(task, "failed", `✗ failed task ${task.taskId}: ${reason}`);
 	}
 
 	/** A serve-owned one-way event (startup, denials, dispatch, spawn lifecycle).
