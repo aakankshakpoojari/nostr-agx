@@ -81,6 +81,36 @@ describe("agx config set roomEvents", () => {
 	});
 });
 
+describe("agx config set roomKey", () => {
+	const ROOM_KEY = "ab".repeat(32); // 32 bytes as hex
+
+	it("stores a key and never prints it back — show masks it like any secret", async () => {
+		const set = await agx("config", "set", "roomKey", ROOM_KEY, "--json");
+		expect(set.code).toBe(0);
+		const human = await agx("config", "show");
+		const show = await agx("config", "show", "--json");
+		for (const run of [human, show]) {
+			expect(`${run.stdout}${run.stderr}`).not.toContain(ROOM_KEY);
+		}
+		expect(readFileSync(join(box.home, "config.json"), "utf8")).toContain(ROOM_KEY); // stored on the profile
+		expect((jsonDocuments(show.stdout)[0] as Record<string, any>).roomKey).toMatch(/^…[0-9a-f]{4}$/);
+	});
+
+	it("rejects a malformed key at set time (exit 2), pointing at room keygen", async () => {
+		const bad = await agx("config", "set", "roomKey", "not-a-key");
+		expect(bad.code).toBe(2);
+		expect(bad.stderr).toContain("room keygen");
+	});
+
+	it("null clears the key", async () => {
+		expect((await agx("config", "set", "roomKey", ROOM_KEY)).code).toBe(0);
+		const cleared = await agx("config", "set", "roomKey", "null", "--json");
+		expect(cleared.code).toBe(0);
+		const show = await agx("config", "show", "--json");
+		expect((jsonDocuments(show.stdout)[0] as Record<string, any>).roomKey).toBeNull();
+	});
+});
+
 describe("agx config set apiKey", () => {
 	it("--stdin stores a manual key in credentials.json, bound to the effective origin", async () => {
 		const run = await withStdin(`${KEY}\n`, () => agx("config", "set", "apiKey", "--stdin", "--json"));

@@ -10,6 +10,33 @@
  *   3. Node 22.6+            (runs .ts directly)
  *
  *   node scripts/room-demo.ts            # a running Buzz relay is a preflight requirement
+ *   DEMO_ROOM_KEY=1 node scripts/room-demo.ts   # …with the room sealed client-side
+ *
+ * The full stack (shared across all demos — see scripts/lib/demo-setup.ts):
+ *
+ *   DEMO_ATTEST_OWNER=sam \                      # a RELAY MEMBER profile (~/.agx)
+ *   DEMO_BUZZ_URL=wss://buzz.<tailnet>.ts.net \
+ *   DEMO_RELAY_URL=wss://relay.<tailnet>.ts.net \
+ *   DEMO_TAILSCALE=1 DEMO_TS_AUTHKEY=tskey-auth-… \
+ *   DEMO_ROOM_KEY=1 \
+ *   node scripts/room-demo.ts
+ *
+ * Each flag is independent: attestation (write-gated relays; grants bounded
+ * to DEMO_ATTEST_TTL seconds), sealing (BYO AES-256), Tailscale (both
+ * transports through the bundled tsnet proxy; needs a REUSABLE auth key and
+ * a tailnet payload relay — a loopback ws://127.0.0.1:7447 is unreachable
+ * through tsnet). Combinations are fine.
+ *
+ * Attested mode (DEMO_ATTEST_OWNER=<profile>) — for a relay that gates
+ * connection-level writes to admitted pubkeys. The named profile (a RELAY
+ * MEMBER, in DEMO_ATTEST_HOME, default ~/.agx) owner-attests (NIP-OA) every
+ * identity the demo mints: each `agx` room connection then presents the
+ * owner's `auth` tag on its NIP-42 AUTH, and the relay admits the agents
+ * through the owner's membership — no per-identity relay admission; room
+ * staffing governs the rest. Grants are time-bounded (DEMO_ATTEST_TTL
+ * seconds, default 24h) and the owner profile (identity included) is copied
+ * into the scratch AGX_HOME so `room attest --owner` can reach it. Pin the
+ * relay with DEMO_BUZZ_URL — autodetection only probes localhost.
  *
  * The demo creates three throwaway identities under a scratch AGX_HOME, so it
  * never touches the operator's ~/.agx.
@@ -17,11 +44,12 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { connect as tcpConnect } from "node:net";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import { demoSetup, wsImplFor } from "./lib/demo-setup.ts";
 
 const REPO = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const AGX = join(REPO, "packages/cli/dist/agx.js");
@@ -38,17 +66,82 @@ const AGX_RELAY_URL = "ws://127.0.0.1:7447";
 const DEFAULT_HUMAN_NPUB = "npub1ptjwdff9l9d96fh94r8dgk5kh8hnyemdww7krxuk4a0v9j79yqdqeam3hw";
 const HUMAN_NPUB = process.env.DEMO_HUMAN_NPUB ?? DEFAULT_HUMAN_NPUB;
 const APP_URL = process.env.DEMO_APP_URL ?? "http://localhost:1431";
+/** The preflight probe runs as its own (attested) profile: its round-trip
+ * creates a room (kind 9007) and posts (kind 9), so it needs the same
+ * admission the demo's identities get. */
+const PROBE_PROFILE = "room-demo-probe";
+/** Cross-cutting setup (Tailscale / payload relay / NIP-OA attestation):
+ * shared with the other demos via scripts/lib/demo-setup.ts. */
+const setup = demoSetup();
 /** The live room subscription (ground truth of what the room contains). */
 let roomStreamClient: { close(): void } | null = null;
 
 const require = createRequire(import.meta.url);
-const { BuzzClient, createRoom, participantToHex, postStatus, readRoomHistory, subscribeRoom } = require(join(REPO, "integrations/buzz/dist/index.js"));
+const {
+	BuzzClient,
+	aesRoomCipher,
+	createRoom,
+	decodeRoomKey,
+	encodeRoomKey,
+	generateRoomKey,
+	participantToHex,
+	postStatus,
+	readRoomHistory,
+	subscribeRoom,
+} = require(join(REPO, "integrations/buzz/dist/index.js"));
 const { localSigner } = require(join(REPO, "packages/nostr/dist/index.js"));
 
 if (!existsSync(AGX)) {
 	console.error(`agx is not built (${AGX}). Run: pnpm install && pnpm build`);
 	process.exit(1);
 }
+
+/**
+ * Client-side room encryption (BYO key), via DEMO_ROOM_KEY — or a shell
+ * AGX_ROOM_KEY, so the script always reads with the SAME key its agents seal
+ * with:
+ *
+ *   DEMO_ROOM_KEY=1 | auto   generate a fresh AES-256 key (printed once)
+ *   DEMO_ROOM_KEY=<hex/b64>  use that key
+ *   DEMO_ROOM_KEY=0          force plaintext even if AGX_ROOM_KEY is set
+ *   (neither set)            AGX_ROOM_KEY if exported, else plaintext
+ *
+ * When armed, the demo's own relay clients seal and open kind-9 bodies, and
+ * every spawned `agx` command inherits AGX_ROOM_KEY so `room post`, `serve`
+ * and `request` seal their room traffic too. The key NEVER reaches the relay:
+ * a human watching in Buzz sees the room exactly as the relay operator does —
+ * ciphertext, plus who spoke when. Agents holding the key read plain.
+ */
+const DEMO_ROOM_KEY = process.env.DEMO_ROOM_KEY;
+let ROOM_CIPHER: ReturnType<typeof aesRoomCipher> | undefined;
+{
+	const wanted =
+		DEMO_ROOM_KEY !== undefined && DEMO_ROOM_KEY !== ""
+			? DEMO_ROOM_KEY === "0" || DEMO_ROOM_KEY === "false"
+				? undefined
+				: DEMO_ROOM_KEY
+			: process.env.AGX_ROOM_KEY;
+	if (wanted) {
+		const keyText =
+			wanted === "1" || wanted === "auto" || wanted === "generate"
+				? encodeRoomKey(generateRoomKey())
+				: wanted;
+		try {
+			ROOM_CIPHER = aesRoomCipher(decodeRoomKey(keyText));
+		} catch {
+			console.error(
+				`The room key (DEMO_ROOM_KEY${DEMO_ROOM_KEY ? "" : "/AGX_ROOM_KEY"}) is not valid: 64 hex characters, or 32 bytes of base64. Generate one with: agx room keygen`,
+			);
+			process.exit(1);
+		}
+		// Every agx child inherits this (envFor spreads process.env): the CLI's
+		// key resolution is --room-key → AGX_ROOM_KEY → profile.roomKey.
+		process.env.AGX_ROOM_KEY = keyText;
+	}
+}
+
+/** Whether this run seals the room — drives the viewer notes. */
+const SEALED = ROOM_CIPHER !== undefined;
 
 /**
  * Every command the demo logs is spelled the way a person runs it from
@@ -91,8 +184,18 @@ function note(text: string): void {
 
 // ------------------------------------------------------------------ plumbing
 
-const home = mkdtempSync(join(tmpdir(), "agx-buzz-demo-"));
-const children: ChildProcess[] = [];
+	const home = mkdtempSync(join(tmpdir(), "agx-buzz-demo-"));
+	const children: ChildProcess[] = [];
+	/** The script's own tsnet proxy socket (tailscale mode) and its stop. */
+	let scriptWs: unknown;
+	let scriptNodeStop: () => Promise<void> = async () => {};
+
+/** Attested-mode setup, before anything connects. The relay member's profile
+ * (identity included) is COPIED into the scratch home so `room attest
+ * --owner` can reach it — the demo never writes to the original home. */
+if (setup.attestOwner) {
+	setup.ensureOwnerProfile(home);
+}
 
 interface Run {
 	code: number | null;
@@ -212,11 +315,22 @@ function certCandidates(): string[] {
 	return [...new Set(candidates.filter((candidate) => candidate && existsSync(candidate)))];
 }
 
-/** A throwaway signer for the readiness probe (it only answers a challenge). */
+/** A throwaway signer for the readiness probe (it only answers a challenge).
+ * In attested mode the probe is its own (attested) profile instead — a fresh
+ * throwaway key could never be admitted by a write-gated relay. */
 function demoSigner(): unknown {
 	const { generateKeypair } = require(join(REPO, "packages/nostr/dist/index.js"));
 	const { secretKey } = generateKeypair() as { secretKey: Uint8Array };
 	return localSigner(secretKey);
+}
+
+/** The minted NIP-OA attestation stored in a demo profile's config. */
+function attestationFor(profile: string): unknown {
+	const att = setup.attestationFor(home, profile);
+	if (!att) {
+		throw new Error(`no owner attestation stored for ${profile} — did "room attest" run?`);
+	}
+	return att;
 }
 
 /** One NIP-42 write/read round-trip against an explicit URL + anchor. */
@@ -226,9 +340,11 @@ async function probeRelay(url: string, cert: string | undefined, deadlineMs: num
 	while (Date.now() < deadline) {
 		const client = new BuzzClient({
 			url,
-			signer: demoSigner(),
+			signer: setup.attestOwner ? signerFor(PROBE_PROFILE) : demoSigner(),
 			reconnect: false,
 			ca: cert ? readFileSync(cert) : undefined,
+			wsImpl: wsImplFor(setup, scriptWs),
+			...(setup.attestOwner ? { ownerAttestation: attestationFor(PROBE_PROFILE) } : {}),
 		});
 		try {
 			await client.connect();
@@ -301,33 +417,74 @@ async function main(): Promise<void> {
 	say(`Date: ${new Date().toISOString()}`);
 	say("");
 	say("> Every `agx` command below runs the checkout's build from the repository root: `npx agx …`, equivalently `pnpm exec agx …` (`node_modules/.bin/agx` → `packages/cli/dist/agx.js`; `pnpm install && pnpm build` first).");
-	note(`Scratch AGX_HOME: \`${home}\` (throwaway identities; the operator's ~/.agx is untouched).`);
-	note(`Room traffic → the detected self-hosted Buzz relay; task payloads → AGX's built-in local relay (${AGX_RELAY_URL}) over the existing 1:1 transport. The room only ever carries coordination. The detected URL is printed after preflight.`);
+	note(`Scratch AGX_HOME: \`${home}\` (throwaway identities; the operator's ~/.agx is untouched${setup.attestOwner ? ` — except that \`${setup.attestOwner}\` is COPIED in to mint the attestations` : ""}).`);
+	note(`Room traffic → the detected self-hosted Buzz relay; task payloads → the payload relay (its resolved URL is printed after preflight). The room only ever carries coordination.`);
+	if (setup.tailscale) {
+		note("Tailscale mode: every relay dial goes through a bundled tsnet SOCKS5 node — one for this script, one per agx profile (enrolled from the reusable auth key in the environment; the key itself is never written into the scratch AGX_HOME).");
+	}
+	if (setup.attestOwner) {
+		note(`Attested mode: the relay member \`${setup.attestOwner}\` owner-attests (NIP-OA) every identity this demo mints, time-bounded to ${Math.round(setup.attestTtl / 3600)}h; the relay admits them through the owner's membership.`);
+	}
+	if (!SEALED) {
+		note("Rooms are plaintext on the wire here. Run with DEMO_ROOM_KEY=1 to seal every room body client-side (AES-256-GCM) — the Buzz viewer and the relay operator then see ciphertext; pass the same key again (DEMO_ROOM_KEY=<key>) to keep a room readable across runs.");
+	} else {
+		note(`Client-side room encryption is ON (AES-256-GCM, key ends …${process.env.AGX_ROOM_KEY?.slice(-8)}): every kind-9 body is sealed before it reaches the relay. The relay operator cannot read the room; the human viewer in Buzz sees ciphertext — a human who must follow the flow gets an agent's report through its own channels.`);
+	}
 
 	// ---- 0. preflight ------------------------------------------------------
 	heading("Preflight — the Buzz relay is up");
-	await detectRelay();
-	// A previous run's local relay would steal the payload port silently.
-	const { execSync } = require("node:child_process") as typeof import("node:child_process");
-	try {
-		execSync("pkill -f 'dist/agx.js relay'", { stdio: "ignore" });
-		await sleep(500);
-	} catch {
-		// none running
+	if (setup.tailscale) {
+		const node = await setup.startScriptNode("agx-room-demo");
+		scriptWs = node.wsImpl;
+		scriptNodeStop = node.stop;
+	}
+	if (setup.attestOwner) {
+		// The probe identity must exist and be attested BEFORE the probe: on a
+		// write-gated relay a fresh throwaway key cannot even answer the probe.
+		await demo(PROBE_PROFILE, ["identity", "new"]);
+		await demo(PROBE_PROFILE, ["tailscale", "enable", "--no-up", "--hostname", `agx-${PROBE_PROFILE}`]);
+		await demo(PROBE_PROFILE, ["room", "attest", "--owner", setup.attestOwner, "--conditions", setup.attestConditions("any")]);
+		note(`The probe runs as \`${PROBE_PROFILE}\`, attested by \`${setup.attestOwner}\` (any kind, bounded).`);
 	}
 	await detectRelay();
-	note(`Buzz relay reachable at ${BUZZ_URL}${TLS_CERT ? ` (trusting ${TLS_CERT})` : " (plain)"} (NIP-42 handshake round-trip succeeded).`);
+	// Aim this run's own relay at a port we own (the default 7447 when free)
+	// BEFORE anything is configured against the payload relay URL.
+	await setup.ownLocalRelay();
+	await sleep(500);
+	await detectRelay();
+	note(`Buzz relay reachable at ${BUZZ_URL}${TLS_CERT ? ` (trusting ${TLS_CERT})` : " (plain)"} (NIP-42 handshake round-trip succeeded${setup.tailscale ? ", through the tsnet proxy" : ""}).`);
+	if (setup.tailscale) {
+		await setup.probePayloadRelay(scriptWs, 120_000);
+		note(`Payload relay reachable at ${setup.payloadRelayUrl} (a kind-1059 REQ round-trip succeeded, through the same proxy).`);
+	}
 
 	// ---- 1. identities ------------------------------------------------------
 	heading("Three identities, two transports");
 	for (const profile of ["room-demo-owner", "room-demo-worker", "room-demo-observer-key"]) {
 		await demo(profile, ["identity", "new"]);
-		await demo(profile, ["config", "set", "relays", AGX_RELAY_URL]);
+		await demo(profile, ["config", "set", "relays", setup.payloadRelayUrl]);
 		await demo(profile, ["config", "set", "roomRelay", BUZZ_URL]);
 		await demo(profile, ["config", "set", "org", profile === "room-demo-owner" ? "Owner" : "Worker"]);
 		if (TLS_CERT) {
 			await demo(profile, ["config", "set", "roomRelayCa", TLS_CERT]);
 		}
+		if (setup.tailscale) {
+			// Opt in per profile; each agx child starts its own tsnet node
+			// lazily, with the key resolved from the inherited environment.
+			await demo(profile, ["tailscale", "enable", "--no-up", "--hostname", `agx-${profile}`]);
+		}
+		if (setup.attestOwner) {
+			// The owner needs writes of several kinds (create/staff/settle/post),
+			// which one kind-clause cannot express — its grant bounds TIME only.
+			// The worker and observer post kind 9 only.
+			const conditions = setup.attestConditions(profile === "room-demo-owner" ? "any" : "kind=9");
+			await demo(profile, ["room", "attest", "--owner", setup.attestOwner, "--conditions", conditions]);
+		}
+	}
+	if (setup.tailscale) {
+		heading("The tailnet is verified");
+		// One enrollment check — the worker and observer use the identical path.
+		await demo("room-demo-owner", ["tailscale", "up"]);
 	}
 	const ownerShow = await demo("room-demo-owner", ["identity", "show"]);
 	const workerShow = await demo("room-demo-worker", ["identity", "show"]);
@@ -366,16 +523,25 @@ async function main(): Promise<void> {
 		signer: signerFor("room-demo-observer-key"),
 		reconnect: true,
 		ca: roomCa(),
+		...(setup.attestOwner ? { ownerAttestation: attestationFor("room-demo-observer-key") } : {}),
+		// Ground truth for THIS script: the observer holds the room key, so
+		// sealed bodies print plain. The relay stored ciphertext.
+		roomCipher: ROOM_CIPHER,
 	});
 	await roomStreamClient.connect();
 	subscribeRoom(roomStreamClient, {
 		h: roomId,
-		onMessage: (message: { content: string; status: string | null }) => {
-			const preview = message.content.replace(/\s+/g, " ").slice(0, 140);
+		onMessage: (message: { content: string; status: string | null; undecryptable?: boolean }) => {
+			const preview = message.undecryptable
+				? "[sealed — no room key]"
+				: message.content.replace(/\s+/g, " ").slice(0, 140);
 			console.log(`[room] ${message.status ?? "chat"}  ${preview}`);
 		},
 	});
 	note("Streaming the room live ([room] lines = ground truth of the room's contents).");
+	if (SEALED) {
+		note(`The room is SEALED client-side (AES-256-GCM): this stream decrypts because the observer holds the key. The relay — and any Buzz viewer without it — relays ciphertext only. Room key (share out-of-band, never with the relay): ${process.env.AGX_ROOM_KEY}`);
+	}
 
 	// The human viewer is staffed LATE — seconds before the traffic — because
 	// the app's live route starts when the member-added notice arrives while
@@ -421,17 +587,25 @@ async function main(): Promise<void> {
 		].join("\n"),
 	);
 
-	const localRelay = startBackground("agx-relay", ["relay"]);
-	await until(async () => portOpen(7447), 15_000, "the local AGX relay");
-	note(`The built-in local relay is up on ${AGX_RELAY_URL} — this is the payload transport.`);
+	if (setup.localRelayNeeded) {
+		const localRelay = startBackground("agx-relay", ["relay", "--port", String(setup.localRelayPort)]);
+		await until(async () => portOpen(setup.localRelayPort), 15_000, "the local AGX relay");
+		note(`The built-in local relay is up on ${setup.payloadRelayUrl} — this is the payload transport.`);
+	} else {
+		note(`The payload transport is the tailnet relay at ${setup.payloadRelayUrl}; every agx dial goes through its profile's tsnet node.`);
+	}
 
-	const serve = startBackground("worker-serve", [
+	const serveArgs = [
 		"--profile", "room-demo-worker",
 		"serve",
 		"--room", roomId,
 		"--handler", handlerPath,
 		"--poll-interval", "500",
-	]);
+	];
+	if (setup.tailscale) {
+		serveArgs.push("--tailscale");
+	}
+	const serve = startBackground("worker-serve", serveArgs);
 	await until(() => serve.output().includes("watching for messages"), 20_000, "serve");
 	note("The worker's `serve` runs with `--room <channel-id>`: its status transitions are posted into the room automatically.");
 
@@ -443,7 +617,12 @@ async function main(): Promise<void> {
 	if (HUMAN_NPUB && process.env.DEMO_STAFF_HUMAN !== "0") {
 		await demo("room-demo-owner", ["room", "staff", roomId, HUMAN_NPUB]);
 		await sleep(2_000); // let the viewer's app take the live route
-		note(`Human viewer staffed (${HUMAN_NPUB}) — their app should now be streaming this room live.`);
+		note(
+			`Human viewer staffed (${HUMAN_NPUB}) — their app should now be streaming this room live.` +
+				(SEALED
+					? " The bodies arrive SEALED: the app shows ciphertext, which is the demo's point — the operator's view. A human who must read the flow gets it from an agent holding the key, reported through its own channels (Slack, email, …)."
+					: ""),
+		);
 	}
 
 	// ---- 4. coordination ----------------------------------------------------
@@ -559,7 +738,7 @@ async function readRoomAsObserver(roomId: string): Promise<unknown[]> {
 	const deadline = Date.now() + 120_000;
 	let lastError = "";
 	while (Date.now() < deadline) {
-		const client = new BuzzClient({ url: BUZZ_URL, signer, reconnect: false, ca: roomCa() });
+		const client = new BuzzClient({ url: BUZZ_URL, signer, reconnect: false, ca: roomCa(), roomCipher: ROOM_CIPHER, wsImpl: wsImplFor(setup, scriptWs), ...(setup.attestOwner ? { ownerAttestation: attestationFor("room-demo-observer-key") } : {}) });
 		try {
 			await client.connect();
 			const history = await readRoomHistory(client, roomId);
@@ -579,7 +758,7 @@ async function memberViewQueries(roomId: string): Promise<{ discoveryName: strin
 		secretKeyHex: string;
 	};
 	const signer = localSigner(new Uint8Array(identity.secretKeyHex.match(/.{2}/g)!.map((h) => parseInt(h, 16))));
-	const client = new BuzzClient({ url: BUZZ_URL, signer, reconnect: false, ca: roomCa() });
+	const client = new BuzzClient({ url: BUZZ_URL, signer, reconnect: false, ca: roomCa(), wsImpl: wsImplFor(setup, scriptWs), ...(setup.attestOwner ? { ownerAttestation: attestationFor("room-demo-owner") } : {}) });
 	try {
 		await client.connect();
 		const discovery = await client.query({ kinds: [39000], "#h": [roomId], limit: 5 });
@@ -595,10 +774,11 @@ async function memberViewQueries(roomId: string): Promise<{ discoveryName: strin
 
 
 main()
-	.then(() => {
+	.then(async () => {
 		for (const child of children) {
 			child.kill("SIGTERM");
 		}
+		await scriptNodeStop();
 		process.exit(0);
 	})
 	.catch(async (error) => {
@@ -606,5 +786,6 @@ main()
 		for (const child of children) {
 			child.kill("SIGTERM");
 		}
+		await scriptNodeStop();
 		process.exit(1);
 	});

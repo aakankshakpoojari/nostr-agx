@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
+import { decodeRoomKey } from "@nostr-agx/buzz";
 import {
 	type CredentialEntry,
 	type CredentialSource,
@@ -116,6 +117,28 @@ export const profileSchema = z.object({
 	 * trace); `log` drops the debug trace; `status` is the lifecycle only.
 	 * The `rooms` bindings can override this per room. */
 	roomEvents: z.enum(["all", "log", "status"]).nullable().default(null),
+	/** Client-side room encryption key (AES-256, hex or base64) shared by this
+	 * profile's Buzz rooms. It seals kind:9 bodies before they reach the relay
+	 * and is NEVER sent to it — the relay operator cannot read sealed bodies.
+	 * Prefer the AGX_ROOM_KEY environment variable or a secret store: this
+	 * on-disk copy sits beside the profile in plain text. Null = rooms run in
+	 * plaintext. */
+	roomKey: z.string().nullable().default(null),
+	/** NIP-OA owner attestation (NIP-OA.md in the Buzz checkout): the OWNER
+	 * authorizes THIS profile's key to publish under its own authorship.
+	 * Carried on the NIP-42 AUTH event, so the relay's membership gate admits
+	 * the agent through its owner's membership — no per-agent admission at
+	 * the relay; room staffing governs the rest. Minted by
+	 * `agx room attest --owner <profile>`; the owner's SECRET never lands
+	 * here (only its pubkey and the signature, which are public). */
+	roomAttestation: z
+		.object({
+			owner: z.string().length(64),
+			conditions: z.string(),
+			sig: z.string().length(128),
+		})
+		.nullable()
+		.default(null),
 	/** Local room bindings: capability → Buzz room. Local-first policy — a
 	 * binding never crosses the wire; serve consults it per task when `--room`
 	 * is not given. All bindings use the profile's `roomRelay`. */
@@ -288,6 +311,11 @@ export function effectiveProfile(name: string): Profile {
 		relays: process.env.AGX_RELAY
 			? process.env.AGX_RELAY.split(",").map((r) => r.trim())
 			: stored.relays,
+		// Client-side room encryption (BYO key): env first, then the stored
+		// key. An EMPTY env value never shadows the stored one (an exported-
+		// but-unset AGX_ROOM_KEY= must not silently turn sealing off) — the
+		// same fall-through the key resolver applies at use time.
+		roomKey: process.env.AGX_ROOM_KEY?.trim() ? process.env.AGX_ROOM_KEY!.trim() : stored.roomKey,
 		tailscale: {
 			...stored.tailscale,
 			// Per-run opt-in/out, without rewriting the profile.
@@ -561,6 +589,8 @@ const SETTABLE = [
 	"roomRelay",
 	"roomRelayCa",
 	"roomEvents",
+	"roomKey",
+	"roomAttestation",
 	"rooms",
 	"org",
 	"nip05",
@@ -619,6 +649,50 @@ export function coerceSettableValue(
 			throw usageError(`"${value}" is not a room events filter.`, "Use all, log or status (null clears)");
 		}
 		return { roomEvents: parsed.data };
+	}
+	if (key === "roomKey") {
+		if (value === "null" || value === "") {
+			return { roomKey: null };
+		}
+		// A bad key must fail at set time, not at the first room post.
+		try {
+			decodeRoomKey(value);
+		} catch (error) {
+			// A near-miss (a truncated paste, an nsec1… pasted into the wrong
+			// command) must never be echoed back — into the terminal or the
+			// logs. Remember it for redaction, name the problem, quote nothing.
+			rememberSecret(value);
+			throw usageError(
+				"The value given for roomKey is not a room encryption key.",
+				`(${error instanceof Error ? error.message : String(error)})\nGenerate one with: agx room keygen\n  (null clears the key — rooms then run in plaintext)`,
+			);
+		}
+		return { roomKey: value.trim() };
+	}
+	if (key === "roomAttestation") {
+		// A structured key: the value is JSON (or `null` to clear). Prefer
+		// minting with `agx room attest --owner <profile>`, which validates the
+		// signature at mint time.
+		let raw: unknown;
+		try {
+			raw = JSON.parse(value);
+		} catch (error) {
+			throw usageError(
+				`--value is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+				'Expected {"owner":"<64 hex>","conditions":"kind=9","sig":"<128 hex>"} — or null to clear',
+			);
+		}
+		if (raw === null) {
+			return { roomAttestation: null };
+		}
+		const parsed = profileSchema.shape.roomAttestation.safeParse(raw);
+		if (!parsed.success) {
+			throw usageError(
+				`--value is not a valid owner attestation: ${parsed.error.issues[0]?.message ?? "schema mismatch"}`,
+				'Expected {"owner":"<64 hex>","conditions":"kind=9","sig":"<128 hex>"} — or null to clear',
+			);
+		}
+		return { roomAttestation: parsed.data };
 	}
 	return { [key]: value } as Partial<Profile>;
 }

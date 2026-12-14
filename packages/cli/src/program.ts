@@ -48,6 +48,8 @@ import { relayCommand } from "./commands/relay.js";
 import {
 	roomCloseCommand,
 	roomCreateCommand,
+	roomKeygenCommand,
+	roomAttestCommand,
 	roomListCommand,
 	roomPostCommand,
 	roomStaffCommand,
@@ -563,8 +565,16 @@ export function buildProgram(): Command {
 		)
 		.option("--room-ca <path>", "PEM file to trust for a wss:// room relay with a private CA (default: the profile's roomRelayCa)")
 		.option(
+			"--room-key <key>",
+			"seal room bodies client-side (AES-256; default: AGX_ROOM_KEY, then the profile's roomKey — every member needs the same key, the relay never gets it)",
+		)
+		.option(
 			"--room-listen",
 			"with --room: also listen for human-typed messages and answer through the handler's `room.message` hook",
+		)
+		.option(
+			"--room-sealed-only",
+			"with --room-key: act on sealed room messages only — plaintext lines from unkeyed members are shown but never run as prompts",
 		)
 		.option(
 			"--spawn-new",
@@ -573,6 +583,10 @@ export function buildProgram(): Command {
 		.option(
 			"--spawn-handler <file>",
 			"handler template spawned sub-agents run (default: the built-in stand-in answering the spawned capability)",
+		)
+		.option(
+			"--spawn-owner <profile>",
+			"with --spawn-new: a relay-member profile on this host; every spawned sub-agent mints its own time-bounded NIP-OA attestation from it (the parent's attestation is signed for the parent's key)",
 		)
 		.option("--poll-interval <ms>", "poll interval in milliseconds", "3000")
 		.option(
@@ -827,6 +841,7 @@ export function buildProgram(): Command {
 		.option("--status <word>", "machine-readable status word, tagged as `status`")
 		.option("--relay <url>", "the Buzz relay (default: the profile's roomRelay)")
 		.option("--ca <path>", "PEM file to trust for a wss:// relay with a private CA (default: the profile's roomRelayCa)")
+		.option("--room-key <key>", "seal the body client-side (AES-256; default: AGX_ROOM_KEY, then the profile's roomKey — every member needs the same key, the relay never gets it)")
 		.action((channelId, message, options) =>
 			roomPostCommand(channelId, message, withGlobals(options)),
 		);
@@ -841,6 +856,20 @@ export function buildProgram(): Command {
 		.description("list this profile's task↔room mappings and their states")
 		.option("--full-ids", "print full channel ids")
 		.action((options) => roomListCommand(withGlobals(options)));
+	room
+		.command("keygen")
+		.description(
+			"generate a fresh AES-256 room key (client-side encryption the relay cannot read); share it out-of-band with the room's members only",
+		)
+		.action((options) => roomKeygenCommand(withGlobals(options)));
+	room
+		.command("attest")
+		.description(
+			"owner-attest THIS profile (NIP-OA): the owner profile signs a reusable credential this profile's room connections present on their NIP-42 AUTH, so the relay admits the agent through its owner's membership — no per-agent relay admission; room staffing governs the rest",
+		)
+		.option("--owner <profile>", "the owner profile (same AGX_HOME) whose membership backs this agent")
+		.option("--conditions <string>", "NIP-OA clauses, e.g. 'kind=9' (default) or 'kind=9&created_at<…' for a bounded lifetime; empty = any kind")
+		.action((options) => roomAttestCommand(withGlobals(options)));
 
 	// ------------------------------------------------------------ tailscale
 

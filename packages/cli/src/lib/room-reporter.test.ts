@@ -19,7 +19,7 @@ const ROOM = "11111111-1111-1111-1111-111111111111";
 const TASK = "t-1";
 const FROM = "a".repeat(64);
 
-function harness(options: { record?: boolean; ok?: boolean; failPublish?: boolean; events?: "all" | "log" | "status" } = {}) {
+function harness(options: { record?: boolean; ok?: boolean; failPublish?: boolean; events?: "all" | "log" | "status"; refused?: string } = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "agx-room-reporter-"));
 	dirs.push(dir);
 	const store = new RoomStore(dir);
@@ -40,9 +40,10 @@ function harness(options: { record?: boolean; ok?: boolean; failPublish?: boolea
 				throw new Error("relay down");
 			}
 			published.push({ content: template.content, tags: template.tags });
-			return { eventId: `evt-${published.length}`, ok: options.ok !== false, message: "", tags: [] };
+			return { eventId: `evt-${published.length}`, ok: options.ok !== false, message: options.refused ?? "", tags: [] };
 		}),
 	} as unknown as BuzzClient;
+	const lost: { text: string; data?: Record<string, unknown> }[] = [];
 	const reporter = new RoomStatusReporter({
 		client,
 		store,
@@ -50,9 +51,12 @@ function harness(options: { record?: boolean; ok?: boolean; failPublish?: boolea
 		channelId: ROOM,
 		relay: "ws://localhost:3000",
 		events: options.events,
+		lost: (event) => {
+			lost.push({ text: event.text, data: event.data });
+		},
 	});
 	const hub = new ActivityHub([reporter]);
-	return { reporter, hub, store, published, client };
+	return { reporter, hub, store, published, client, lost };
 }
 
 const task = { taskId: TASK, capability: "invoice.review", from: FROM };
@@ -87,6 +91,31 @@ describe("RoomStatusReporter", () => {
 		await reporter.failed(task, "handler failed");
 		expect(published[0]?.content).toContain("handed to");
 		expect(published[1]?.tags).toContainEqual(["status", "failed"]);
+	});
+
+	it("a REFUSED status post is recorded as LOST — the gap must be findable", async () => {
+		// The room trail is otherwise invisible: received/working/completed go
+		// only to the room, and the reporter's logger is off unless --verbose.
+		// A refused post must leave a durable trace (stderr + activity.jsonl).
+		const { reporter, lost } = harness({ ok: false, refused: "restricted: not a member" });
+		await reporter.working(task);
+		expect(lost).toHaveLength(1);
+		expect(lost[0]!.text).toMatch(/room post LOST.*refused.*restricted/);
+		expect(lost[0]!.data).toMatchObject({ status: "working", taskId: TASK });
+	});
+
+	it("a FAILED status post (relay down) is recorded as LOST too", async () => {
+		const { reporter, lost } = harness({ failPublish: true });
+		await reporter.completed(task, { approved: true });
+		expect(lost).toHaveLength(1);
+		expect(lost[0]!.text).toMatch(/room post LOST.*never reached the room.*relay down/);
+	});
+
+	it("a refused arbitrary line (ctx.log) is recorded as LOST", async () => {
+		const { hub, lost } = harness({ ok: false, refused: "invalid: bad tag" });
+		await createActivityContext({ hub, task }).log("handoff accepted");
+		expect(lost).toHaveLength(1);
+		expect(lost[0]!.text).toMatch(/room post LOST.*"working" line.*invalid/);
 	});
 
 	it("never posts a task envelope as a status line", async () => {

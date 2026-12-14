@@ -4,6 +4,7 @@ import type { ActivityEvent, ActivitySink } from "./activity.js";
 import type { AgxLogger, Task } from "@nostr-agx/core";
 import { oneLineJson } from "./inbound-lines.js";
 import { toDisplayNpub } from "./peer.js";
+import { warn } from "./output.js";
 import type { RoomRecord, RoomStore, RoomTaskState } from "./store/room-store.js";
 
 /**
@@ -44,6 +45,13 @@ export interface RoomStatusReporterOptions {
 	/** The agent's display name, prefixed to every posted line so a human
 	 * reads WHO said it without decoding a key. */
 	name?: string;
+	/** Called when a room post is LOST (refused by the relay, or the publish
+	 * failed): the room is the shared record, so a gap must be findable
+	 * somewhere durable — serve wires this to stderr AND the activity journal
+	 * (activity.jsonl). The reporter's `logger` is off unless --verbose, so
+	 * without this a lost received/working/completed line would leave NO
+	 * trace anywhere. Default: a plain stderr warning. */
+	lost?: (event: ActivityEvent) => void | Promise<void>;
 }
 
 /**
@@ -170,14 +178,23 @@ export class RoomStatusReporter implements ActivitySink {
 					status: taskState,
 					message: posted.message,
 				});
+				await this.lost(
+					`room post LOST: the relay refused the "${taskState}" line for task ${task.taskId} (${posted.message})`,
+					{ status: taskState, taskId: task.taskId },
+				);
 			}
 		} catch (error) {
 			// A room post is coordination garnish: a relay blip must never fail the
 			// task it decorates. Logged; the 1:1 exchange is unaffected.
+			const message = error instanceof Error ? error.message : String(error);
 			this.options.logger?.warn?.("room status post failed", {
 				status: taskState,
-				error: error instanceof Error ? error.message : String(error),
+				error: message,
 			});
+			await this.lost(
+				`room post LOST: the "${taskState}" line for task ${task.taskId} never reached the room (${message})`,
+				{ status: taskState, taskId: task.taskId },
+			);
 		}
 	}
 
@@ -239,12 +256,26 @@ private async line(text: string, status: string, to?: string): Promise<void> {
 					status,
 					message: posted.message,
 				});
+				await this.lost(`room post LOST: the relay refused a "${status}" line (${posted.message})`, { status });
 			}
 		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
 			this.options.logger?.warn?.("room line post failed", {
 				status,
-				error: error instanceof Error ? error.message : String(error),
+				error: message,
 			});
+			await this.lost(`room post LOST: a "${status}" line never reached the room (${message})`, { status });
 		}
+	}
+
+	/** Record a LOST room post: stderr (always) and — when serve wired it — the
+	 * durable activity journal, so a gap in the room's trail is findable. */
+	private async lost(text: string, data: Record<string, unknown>): Promise<void> {
+		const event: ActivityEvent = { level: "info", text, data };
+		if (this.options.lost) {
+			await this.options.lost(event);
+			return;
+		}
+		warn(text);
 	}
 }
