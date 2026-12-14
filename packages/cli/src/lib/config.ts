@@ -193,8 +193,105 @@ export function loadConfig(): AgxConfig {
 	return parsed.data;
 }
 
+/**
+ * Write `config.json`. A key this version does not know (a newer version wrote
+ * it, or someone added it by hand), at the top level or inside a profile,
+ * including object-valued profile settings, is written back as it was read,
+ * after the known keys. Known keys are always
+ * written from `config`.
+ */
 export function saveConfig(config: AgxConfig): void {
-	writePrivateJson(configPath(), migrateLegacyKeys(config, storedConfig()));
+	const next = withUnknownKeys(migrateLegacyKeys(config, storedConfig()));
+	try {
+		writePrivateJson(configPath(), next);
+	} catch (error) {
+		// JSON.stringify runs out of stack on a value nested thousands of levels
+		// deep, before anything is written: the file is as it was.
+		if (error instanceof RangeError) {
+			throw configError(
+				`${configPath()} holds a value that is nested too deeply, or is too large, to write back, so config was not saved.`,
+				`Flatten or remove that value by hand in ${configPath()}, then re-run.`,
+			);
+		}
+		throw error;
+	}
+}
+
+const KNOWN_CONFIG_KEYS: ReadonlySet<string> = new Set(
+	Object.keys(configSchema.shape),
+);
+/** `value` if it is a JSON object, else null (an array, a string, a number...). */
+function asObject(value: unknown): Record<string, unknown> | null {
+	return typeof value === "object" && !Array.isArray(value)
+		? (value as Record<string, unknown> | null)
+		: null;
+}
+
+/** `config.json` as plain JSON, or undefined if there is none or it is not JSON.
+ * Only used to find keys to keep: {@link loadConfig} is what refuses a bad file. */
+function storedJson(): unknown {
+	try {
+		return JSON.parse(readFileSync(configPath(), "utf8"));
+	} catch {
+		return undefined;
+	}
+}
+
+/** The entries of `value` whose key is not in `known`, in file order. */
+function unknownKeysOf(
+	value: unknown,
+	known: ReadonlySet<string>,
+): Record<string, unknown> {
+	return Object.fromEntries(
+		Object.entries(asObject(value) ?? {}).filter(([key]) => !known.has(key)),
+	);
+}
+
+function objectSchema(schema: z.core.$ZodType): z.ZodObject | null {
+	if (schema instanceof z.ZodObject) {
+		return schema;
+	}
+	if (schema instanceof z.ZodDefault || schema instanceof z.ZodPrefault) {
+		return objectSchema(schema.unwrap());
+	}
+	return null;
+}
+
+function mergeUnknownKeys(
+	value: Record<string, unknown>,
+	stored: unknown,
+	schema: z.ZodObject,
+): Record<string, unknown> {
+	const storedObject = asObject(stored);
+	const merged = { ...value };
+	for (const [key, fieldSchema] of Object.entries(schema.shape)) {
+		const nestedSchema = objectSchema(fieldSchema);
+		const nested = asObject(merged[key]);
+		if (nestedSchema && nested) {
+			merged[key] = mergeUnknownKeys(nested, storedObject?.[key], nestedSchema);
+		}
+	}
+	return {
+		...merged,
+		...unknownKeysOf(storedObject, new Set(Object.keys(schema.shape))),
+	};
+}
+
+/** `config` plus the unknown keys now on disk, each on the profile (or the top
+ * level) it was read from. A profile that is not in `config` is not written. */
+function withUnknownKeys(config: AgxConfig): Record<string, unknown> {
+	const stored = asObject(storedJson());
+	const storedProfiles = asObject(stored?.profiles);
+	return {
+		...config,
+		profiles: Object.fromEntries(
+			Object.entries(config.profiles).map(([name, profile]) => [
+				name,
+				mergeUnknownKeys(profile, storedProfiles?.[name], profileSchema),
+			]),
+		),
+		...unknownKeysOf(stored, KNOWN_CONFIG_KEYS),
+	};
 }
 
 /** `config.json` as it is on disk right now, or null if there is none (or it
