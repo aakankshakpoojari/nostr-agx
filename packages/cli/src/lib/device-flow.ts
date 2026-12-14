@@ -31,14 +31,23 @@ import { isWellFormedApiKey } from "./secrets.js";
 export const DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
 export const AGX_CLIENT_ID = "agx";
 /** Canonical order (LOGIN-CONTRACT.md §1.1). `:write` does not imply `:read`,
- * so all four. */
-export const AGX_SCOPES = [
+ * so all four. Every server that supports `agx login` accepts these. */
+export const AGX_CORE_SCOPES = [
 	"listings:read",
 	"listings:write",
 	"domains:read",
 	"domains:write",
 ] as const;
+/** The extra scope `agx tailscale enable --ellaworx` needs (LOGIN-CONTRACT.md
+ * §1.11). A server that predates it refuses the extended request — per the
+ * contract with 400 `invalid_scope`, and the index answers exactly that — and
+ * agx then retries the code request without it, so logins keep working
+ * everywhere (§1.2). */
+export const TAILNETS_MINT_SCOPE = "tailnets:mint";
+/** Canonical order (LOGIN-CONTRACT.md §1.1). */
+export const AGX_SCOPES = [...AGX_CORE_SCOPES, TAILNETS_MINT_SCOPE] as const;
 export const AGX_SCOPE_STRING = AGX_SCOPES.join(" ");
+export const AGX_CORE_SCOPE_STRING = AGX_CORE_SCOPES.join(" ");
 
 const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_BACKOFF_MS = 30_000;
@@ -54,6 +63,32 @@ export interface DeviceCodeRequest {
 	newOrg?: boolean;
 	newOrgName?: string | null;
 	newOrgSlug?: string | null;
+}
+
+/** The §1.2 body for one scope string; the fallback retry below changes only
+ * the scope. */
+function codeRequestBody(
+	request: DeviceCodeRequest,
+	scope: string,
+): Record<string, unknown> {
+	const body: Record<string, unknown> = {
+		client_id: request.clientId,
+		scope,
+		host_label: request.hostLabel,
+	};
+	if (request.orgHint) {
+		body.org_hint = request.orgHint;
+	}
+	if (request.newOrg) {
+		body.new_org = true;
+		if (request.newOrgName) {
+			body.new_org_name = request.newOrgName;
+		}
+		if (request.newOrgSlug) {
+			body.new_org_slug = request.newOrgSlug;
+		}
+	}
+	return body;
 }
 
 /** What `agx login` asked for, so a re-run resumes only the same request. */
@@ -251,6 +286,24 @@ export function retryAfterSeconds(
 		: null;
 }
 
+/** Does this answer refuse the request because of its scope? The contract
+ * names 400 `invalid_scope` (LOGIN-CONTRACT.md §1.2) and the index answers
+ * exactly that; anything else that blames the scope — a non-standard error
+ * code, another 4xx status, or an error description that names a scope —
+ * means the same thing, and one such server must not break every login.
+ * Non-JSON answers and non-4xx statuses blame nothing. */
+function scopeRefusal(response: RawResponse): boolean {
+	if (response.status < 400 || response.status > 499) {
+		return false;
+	}
+	const error = response.body?.error;
+	if (error === "invalid_scope" || error === "unsupported_scope") {
+		return true;
+	}
+	const description = sanitizeServerText(response.body?.error_description);
+	return description !== null && /\bscopes?\b/i.test(description);
+}
+
 /**
  * `POST {base}/api/auth/device/code` (LOGIN-CONTRACT.md §1.2).
  *
@@ -265,36 +318,42 @@ export async function requestDeviceCode(
 	partialDeps?: Partial<DeviceFlowDeps>,
 ): Promise<PendingLogin> {
 	const deps = resolveDeps(partialDeps);
-	const body: Record<string, unknown> = {
-		client_id: request.clientId,
-		scope: request.scope,
-		host_label: request.hostLabel,
-	};
-	if (request.orgHint) {
-		body.org_hint = request.orgHint;
-	}
-	if (request.newOrg) {
-		body.new_org = true;
-		if (request.newOrgName) {
-			body.new_org_name = request.newOrgName;
-		}
-		if (request.newOrgSlug) {
-			body.new_org_slug = request.newOrgSlug;
-		}
-	}
 
 	const host = new URL(base).host;
+	// A server that predates `tailnets:mint` refuses the extended request
+	// (LOGIN-CONTRACT.md §1.2). The contract calls it 400 `invalid_scope`, and
+	// the index answers exactly that, but any refusal that blames the scope
+	// means the same: retry once without it, so a server's non-standard shape
+	// (another status, another error code, a description naming the scope)
+	// cannot fail every login. A refusal that does not blame the scope —
+	// an unknown client, a bad org hint — is an error as before (§1.2), and
+	// one that names the scopes agx always asks for ends the run too.
+	let scope = request.scope;
 	let response: RawResponse;
-	try {
-		response = await postJson(deps, `${base}/api/auth/device/code`, body);
-	} catch (error) {
-		if (error instanceof AgxCliError) {
-			throw error;
+	for (;;) {
+		try {
+			response = await postJson(
+				deps,
+				`${base}/api/auth/device/code`,
+				codeRequestBody(request, scope),
+			);
+		} catch (error) {
+			if (error instanceof AgxCliError) {
+				throw error;
+			}
+			throw networkError(
+				`Cannot reach ${host} to start the login.`,
+				"Check your connection and the server address, then re-run:\n    agx login",
+			);
 		}
-		throw networkError(
-			`Cannot reach ${host} to start the login.`,
-			"Check your connection and the server address, then re-run:\n    agx login",
-		);
+		if (
+			scope.split(/\s+/).includes(TAILNETS_MINT_SCOPE) &&
+			scopeRefusal(response)
+		) {
+			scope = AGX_CORE_SCOPE_STRING;
+			continue;
+		}
+		break;
 	}
 
 	if (response.status >= 300 && response.status < 400) {

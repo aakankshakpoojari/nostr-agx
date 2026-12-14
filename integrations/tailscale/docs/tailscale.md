@@ -87,6 +87,104 @@ tailscaleRelayProxy({
 An absent source falls through to the next one. A source that returns a
 malformed key fails loudly instead of falling through.
 
+## A non-Tailscale control server (Headscale and friends)
+
+Pass `controlUrl` to join a tailnet run by Headscale or another control
+server that speaks the Tailscale coordination protocol:
+
+```ts
+tailscaleRelayProxy({
+  authKey: process.env.TS_AUTHKEY,
+  hostname: "my-agent",
+  controlUrl: "https://headscale.internal",
+});
+```
+
+The bundled launcher takes the same value as `--control-url`, which becomes
+`tsnet.Server.ControlURL`. Unset, the node joins Tailscale's own control
+plane, as before.
+
+In the CLI the URL lives in the profile (and `agx tailscale status` shows
+which control plane a node joins):
+
+```bash
+printf %s "$KEY" | agx tailscale enable --auth-key-stdin \
+  --control-url https://headscale.internal
+agx tailscale status   # control: https://headscale.internal
+agx tailscale up
+```
+
+`AGX_TAILSCALE_CONTROL_URL` overrides the profile for one run, the same way
+`AGX_TAILSCALE_OAUTH_*` do. The URL must be `https:`, or `http:` on a
+loopback host (`localhost`, `127.0.0.1`, `::1`) for a Headscale on this
+machine — a control URL carries the node's identity, so it never crosses a
+real network unencrypted. Reset to the default with `--control-url ""`.
+## Joining an Ellaworx-managed tailnet
+
+An Ellaworx tailnet broker (Ellaworx epic EL-461) exposes OAuth client
+credentials at `POST https://<ellaworx>/api/tailnet/oauth/token` and answers
+`{ "authKey": "tskey-…" }` — the direct-key shape `oauthAuthKey()` already
+accepts, so no code is needed:
+
+```ts
+tailscaleRelayProxy({
+  authKey: oauthAuthKey({
+    clientId: process.env.ELLAWORX_CLIENT_ID!,
+    clientSecret: process.env.ELLAWORX_CLIENT_SECRET!,
+    tokenUrl: "https://<ellaworx>/api/tailnet/oauth/token",
+  }),
+  hostname: "my-agent",
+});
+```
+
+With the CLI the same broker is just the OAuth route:
+
+```bash
+printf '%s' "$SECRET" | agx tailscale enable \
+  --oauth-url https://<ellaworx>/api/tailnet/oauth/token \
+  --oauth-client-id etc_… \
+  --oauth-client-secret-stdin
+agx tailscale up      # verify: joins an ephemeral node, then stops it
+agx tailscale status  # readiness without printing any secret
+```
+
+Or per run through the environment (requires the profile's auth mode to be
+OAuth, which the `enable` above sets):
+
+```bash
+AGX_TAILSCALE=1 \
+AGX_TAILSCALE_OAUTH_URL=https://<ellaworx>/api/tailnet/oauth/token \
+AGX_TAILSCALE_OAUTH_CLIENT_ID=etc_… \
+AGX_TAILSCALE_OAUTH_CLIENT_SECRET="$SECRET" \
+agx serve
+```
+
+- **Tags are assigned by the broker.** The key is minted server-side with the
+  tags your Ellaworx policy defines; agx sends no tags on this path, so
+  `--tag` and `AGX_TAILSCALE_TAGS` are ignored. Make sure the assigned tag is a
+  grant source in your [tailnet ACLs](#tailnet-acls-for-agent-nodes).
+- **A fresh key every run.** Each run mints a new single-use ephemeral key and
+  joins as a new node; state is not reused unless you pass `--state-dir`.
+  Revoking the client (or its secret) in Ellaworx stops future joins; a node
+  already running keeps working until its key expires.
+- **Credentials stay out of argv.** The client secret is piped on stdin (CLI)
+  or read from the environment, never passed as a command-line argument.
+
+With the login key's `tailnets:mint` scope, the CLI also provisions the client
+itself: `agx tailscale enable --ellaworx` lists your organization's tailnet
+assignments, mints the OAuth client (`tailnetCredentials.create`, named
+`agx:<host>`), and stores the client id and secret for you — the
+`--oauth-url`/`--oauth-client-id` pair above, with nothing to copy by hand:
+
+```bash
+agx tailscale enable --ellaworx [--tailnet <name>]
+agx tailscale up
+```
+
+The scope comes with `agx login`; an older login without it (or a server that
+predates the mint endpoints) exits 4 with a re-login remedy, and an
+organization with no tailnet assigned exits 6.
+
 ## Routing scope
 
 Tailscale routing is **all-or-nothing** for a transport: every relay
@@ -151,10 +249,22 @@ binaries are generated and are not checked in; stage them locally when testing.
 
 - **No auth key is configured** — set `TS_AUTHKEY` or
   `AGX_TAILSCALE_AUTH_KEY`, or configure one of the auth-key providers above.
-- **OAuth `invalid_client`** — check the client id, secret and `auth_keys`
-  scope; nothing is sent to the node until a key has been minted.
+- **OAuth `invalid_client`** — the authentication service rejected the client
+  credentials. Re-check the client id and secret (for an Ellaworx broker, the
+  `etc_…` id and the value piped on stdin — `printf '%s' "$SECRET"` keeps a
+  stray trailing newline out), and confirm the client has not been revoked in
+  Ellaworx. Nothing is sent to the node until a key has been minted.
+- **The node joins but the relay is unreachable** — the tag the broker assigned
+  has no ACL grant to the relay yet (see
+  [Tailnet ACLs for agent nodes](#tailnet-acls-for-agent-nodes)). A grant
+  destination must include the relay host tag or Service; `autoApprovers`
+  alone does not grant clients access.
 - **Proxy fails to join** — check the key has not expired, the device is not
   rejected in the admin console, and the tag exists in tailnet policy.
+- **Join fails with a connection error to the control plane** — a
+  `--control-url` (or `AGX_TAILSCALE_CONTROL_URL`) that the machine cannot
+  reach, or that is not the control server's base URL, fails the join. Omit
+  both to use Tailscale's own control plane.
 - **A peer cannot connect** — the relay URL must be reachable on the tailnet
   and allowed by its ACLs. A wrong tag on the node is usually caused by a reused
   state dir.

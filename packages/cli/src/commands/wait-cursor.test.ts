@@ -5,7 +5,8 @@ import { loadState } from "../lib/state.js";
 import { agx, capture, sandbox } from "../test/helpers.js";
 import { waitCommand } from "./wait.js";
 
-vi.mock("@nostr-agx/core", () => ({
+vi.mock("@nostr-agx/core", async (importOriginal) => ({
+	...(await importOriginal<typeof import("@nostr-agx/core")>()),
 	AgxClient: class {
 		async start(): Promise<void> {}
 		async pump(): Promise<{ cursor: number; dispatched: number; complete: boolean }> {

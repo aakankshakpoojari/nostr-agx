@@ -44,7 +44,7 @@ func run() error {
 		stateDir    = flag.String("state-dir", "", "tsnet state directory (default ~/.nostr-agx/tailscale)")
 		hostname    = flag.String("hostname", "agx-tailscale", "Tailscale hostname")
 		authKey     = flag.String("auth-key", "", "Tailscale auth key (or TS_AUTHKEY)")
-		controlURL  = flag.String("control-url", "", "coordination server URL (or TS_CONTROL_URL)")
+		controlURL  = flag.String("control-url", "", "coordination server URL, for a Headscale or other non-Tailscale control server")
 		tags        = flag.String("tags", "", "comma-separated ACL tags, such as tag:agx")
 		ephemeral   = flag.Bool("ephemeral", false, "register an ephemeral node")
 		connectWait = flag.Duration("connect-timeout", 2*time.Minute, "how long to wait for the tailnet")

@@ -1,14 +1,14 @@
 {
 	"$comment": "Server-CLI contract v1 for agx login (packages/cli/LOGIN-CONTRACT.md, sections 1.2, 1.3, 1.5, 1.6 and 1.7). The SHAPES are the contract: keys, value types, and which keys are present or absent. Values are that document's examples, placeholders included. A change here needs a matching change to LOGIN-CONTRACT.md, and the other way round. The agx mock index server (src/test/mock-index-server.ts) serves these bodies.",
 	"version": 1,
-	"scopes": ["listings:read", "listings:write", "domains:read", "domains:write"],
+	"scopes": ["listings:read", "listings:write", "domains:read", "domains:write", "tailnets:mint"],
 	"userCodePattern": "^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$",
 	"deviceCode": {
 		"method": "POST",
 		"path": "/api/auth/device/code",
 		"request": {
 			"client_id": "agx",
-			"scope": "listings:read listings:write domains:read domains:write",
+			"scope": "listings:read listings:write domains:read domains:write tailnets:mint",
 			"host_label": "alices-mbp"
 		},
 		"requestOptionalFields": ["org_hint", "new_org", "new_org_name", "new_org_slug"],
@@ -19,7 +19,7 @@
 			"verification_uri_complete": "https://app.ellaworks.ai/auth/device?code=WDJB-MJHT",
 			"expires_in": 1800,
 			"interval": 5,
-			"scope": "listings:read listings:write domains:read domains:write"
+			"scope": "listings:read listings:write domains:read domains:write tailnets:mint"
 		},
 		"legacyResponseKeys": [
 			"device_code",
@@ -55,7 +55,7 @@
 			"token_type": "Bearer",
 			"expires_in": 7776000,
 			"expires_at": "2026-12-29T18:04:11.000Z",
-			"scope": "listings:read listings:write domains:read domains:write",
+			"scope": "listings:read listings:write domains:read domains:write tailnets:mint",
 			"api_key_id": "k_9fJ…",
 			"user": { "id": "u_1", "email": "alice@acme.com", "name": "Alice" },
 			"organization": { "id": "o_1", "slug": "acme-robotics", "name": "Acme Robotics" }
@@ -108,7 +108,7 @@
 				"name": "agx-alices-mbp-3fa1",
 				"start": "ela_Ab",
 				"scoped": true,
-				"scopes": ["listings:read", "listings:write", "domains:read", "domains:write"],
+				"scopes": ["listings:read", "listings:write", "domains:read", "domains:write", "tailnets:mint"],
 				"clientId": "agx",
 				"hostLabel": "alices-mbp",
 				"expiresAt": "2026-12-29T18:04:11.000Z"
