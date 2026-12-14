@@ -746,7 +746,7 @@ export function buildProgram(): Command {
 		.command("request <peer> <capability>")
 		.description("invoke a capability on another agent and await the result")
 		.option("--payload <json>", "JSON payload", "{}")
-		.option("--timeout <ms>", "how long to wait", "30000")
+		.option("--timeout <ms>", "how long to wait, in milliseconds (1 to 2147483647)", "30000")
 		.option(
 			"--room <mode>",
 			"`auto`: create a Buzz room for this task and staff the peer before requesting",

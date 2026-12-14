@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- `agx serve` could stop running new tasks, run fewer at once than it should, or leave a task waiting forever, when a handler had more than one `ctx.spawn` waiting at once, or finished or failed while one was still unanswered. The same applied to `request()` with `spawnOf` in `@nostr-agx/core`. A task now takes back at most one slot, and none after it has finished.
 - `agx gateway`: a task request ended by the gateway's own planned stop is now treated as `503 gateway_stopping`, not as `502 task_failed` saying the remote agent reported a failure. No HTTP caller sees either today, because connections and the task store are closed before the requester stops.
 - `AgxClient`: a restart stop (`stop({ preservePending: true })`) that lands during a request's first save no longer leaves a record for a task that was never sent, when the record is stored under the task ID. With a store whose `remove()` is asynchronous, the stop also waits for a genuine result whose record is being removed, and that result reaches its caller instead of the request being rejected; a `remove()` that never settles for such a result now holds the stop. That does not hold for a request made with `spawnOf`: if the stop starts before such a request has taken its handler's task slot back, it is still rejected, and the result whose record was removed is lost.
 
