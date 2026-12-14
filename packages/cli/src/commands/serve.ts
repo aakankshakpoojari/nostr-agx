@@ -11,6 +11,7 @@ import {
 import { BuzzClient, postStatus, publishProfile, staffRoom, subscribeRoom } from "@nostr-agx/buzz";
 import kleur from "kleur";
 import { effectiveProfile, resolveProfileName } from "../lib/config.js";
+import { getCredential } from "../lib/credentials.js";
 import { AgxCliError, EXIT } from "../lib/errors.js";
 import { loadIdentity } from "../lib/identity.js";
 import { createCollector } from "../lib/inbox.js";
@@ -24,6 +25,7 @@ import { heading, info, kv, say, shortNpub, warn } from "../lib/output.js";
 import { profileDir } from "../lib/paths.js";
 import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
 import { RoomStatusReporter, shouldReactToRoomMessage } from "../lib/room-reporter.js";
+import { redactSecrets, rememberSecret } from "../lib/secrets.js";
 import {
 	ActivityHub,
 	ConsoleActivitySink,
@@ -241,6 +243,12 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	const tasksEnabled = options.tasks !== false;
 	const profileName = resolveProfileName(options.profile);
 	const profile = effectiveProfile(profileName);
+	rememberSecret(profile.apiKey);
+	try {
+		rememberSecret(getCredential(profileName)?.apiKey);
+	} catch {
+		// Relay-only commands do not require readable API credentials.
+	}
 	const identity = loadIdentity(profileName);
 	const logger = makeLogger(options.verbose ?? false);
 	const releaseLock = acquireLock(profileName);
@@ -615,7 +623,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			} else {
 				say(
 					kleur.red(
-						`REPLY failed: ${(res.errors ?? []).join("; ") || "no relay accepted the event"}`,
+						`REPLY failed: ${neutralizeControls(redactSecrets((res.errors ?? []).join("; "))) || "no relay accepted the event"}`,
 					),
 				);
 			}
