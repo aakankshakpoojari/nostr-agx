@@ -1,14 +1,18 @@
 import {
 	assertNotTaskEnvelope,
 	createRoom,
+	encodeRoomKey,
+	generateRoomKey,
+	mintOwnerAttestation,
 	postStatus,
 	settleRoom,
 	staffRoom,
 	type StaffReport,
 } from "@nostr-agx/buzz";
-import { resolveProfileName } from "../lib/config.js";
-import { AgxCliError, EXIT } from "../lib/errors.js";
-import { loadIdentity } from "../lib/identity.js";
+import { toNpub } from "@nostr-agx/nostr";
+import { resolveProfileName, updateProfile } from "../lib/config.js";
+import { AgxCliError, EXIT, usageError } from "../lib/errors.js";
+import { loadIdentity, loadIdentityFile } from "../lib/identity.js";
 import { connectRoomRelay, resolveRoomRelayUrl, resolveRoomSocket } from "../lib/room-relay.js";
 import { emitStdoutJson, info, json, kv, say, table, warn } from "../lib/output.js";
 import { profileDir } from "../lib/paths.js";
@@ -48,6 +52,9 @@ export interface RoomPostOptions {
 	status?: string;
 	ca?: string;
 	relay?: string;
+	/** Client-side room encryption key (hex/base64), from `--room-key`.
+	 * Default: AGX_ROOM_KEY, then the profile's roomKey. The relay never sees it. */
+	roomKey?: string;
 }
 
 export interface RoomCloseOptions {
@@ -219,7 +226,7 @@ export async function roomPostCommand(
 	}
 
 	const socket = await resolveRoomSocket(profileName, effectiveProfile(profileName));
-	const { client } = await connectRoomRelay(profileName, identity.signer, { relay: options.relay, ca: options.ca, wsImpl: socket.wsImpl });
+	const { client } = await connectRoomRelay(profileName, identity.signer, { relay: options.relay, ca: options.ca, key: options.roomKey, wsImpl: socket.wsImpl });
 	try {
 		const posted = await postStatus(client, {
 			h: record.channelId,
@@ -284,6 +291,101 @@ export function roomListCommand(options: RoomListOptions): void {
 		room.roomState,
 	]);
 	table(rows, ["room", "name", "task", "members", "task", "room"]);
+}
+
+export interface RoomKeygenOptions {
+	profile?: string;
+}
+
+/**
+ * Generate a fresh AES-256 room key (BYO encryption, generated outside Buzz)
+ * and print it once. The key is shared OUT-OF-BAND — an env var, a secret
+ * store, or the agent harness config — with every member that must read the
+ * room. It is never sent to the relay: the relay operator relays ciphertext
+ * and cannot read a sealed body. A human who needs visibility does not get
+ * the key; an agent that holds it reports onward (Slack, email, a ticket) as
+ * its output capabilities allow.
+ */
+export function roomKeygenCommand(_options: RoomKeygenOptions = {}): void {
+	const key = encodeRoomKey(generateRoomKey());
+	emitStdoutJson({ roomKey: key });
+	say("");
+	kv("room key", key);
+	say("");
+	say("Give this key only to the room's members, out-of-band. Each member sets it:");
+	say("  export AGX_ROOM_KEY=<key>                # preferred: env / secret store");
+	say("  agx config set roomKey <key>             # on-disk profile copy (plaintext)");
+	say("Serve picks it up the same way; the relay operator never needs it.");
+}
+
+export interface RoomAttestOptions {
+	profile?: string;
+	/** The owner profile (same AGX_HOME) whose membership backs this agent. */
+	owner?: string;
+	/** NIP-OA clauses, e.g. `kind=9` or `kind=9&created_at<1780000000`. */
+	conditions?: string;
+}
+
+/**
+ * Mint and store a NIP-OA owner attestation for THIS profile (docs/nips/
+ * NIP-OA.md in the Buzz checkout): `--owner <profile>` signs `nostr:agent-auth:
+ * <this pubkey>:<conditions>` and the credential is stored in this profile's
+ * config. Every room relay connection this profile makes then carries the tag
+ * on its NIP-42 AUTH event, so a relay's membership gate admits the agent
+ * through its owner's membership — no per-agent admission at the relay;
+ * `room staff` (room-level management) governs participation as usual.
+ *
+ * The attestation is a reusable PUBLIC credential: the owner's SECRET is used
+ * only here, in memory, and never stored — the stored value carries the
+ * owner's pubkey and the signature. Bounded lifetime BY DEFAULT: 24 h
+ * (`created_at<…>`), because on Buzz the `kind=` clause does NOT narrow what
+ * the relay admits — a grant is relay-level read/write for its whole window.
+ * Pass `--conditions` to bound it differently; revoke by not re-minting.
+ */
+export function roomAttestCommand(options: RoomAttestOptions = {}): void {
+	const profileName = resolveProfileName(options.profile);
+	const ownerProfile = options.owner;
+	if (!ownerProfile) {
+		throw usageError(
+			"--owner is required: the profile whose membership backs this agent.",
+			"agx room attest --owner <ownerProfile> [--conditions 'kind=9&created_at<…']",
+		);
+	}
+	const agentIdentity = loadIdentity(profileName);
+	// The owner's SECRET is needed only to mint, in memory, and is never
+	// stored or printed — the credential carries the owner's pubkey + signature.
+	const ownerFile = loadIdentityFile(ownerProfile);
+	if (ownerFile.publicKey === agentIdentity.publicKey) {
+		throw usageError(
+			`Profile "${profileName}" and owner "${ownerProfile}" are the same key.`,
+			"NIP-OA forbids self-attestation: the owner must be a different profile (the relay member the agent belongs to).",
+		);
+	}
+	// The DEFAULT is time-bounded (24 h): a `kind=9`-only grant is not narrower
+	// on Buzz (the relay ignores `kind=` at admission and grants relay-level
+	// read/write), so an unbounded attestation is open-ended relay access
+	// through the owner's membership. `created_at<…>` is the real bound.
+	const defaultConditions = `kind=9&created_at<${Math.floor(Date.now() / 1000) + 24 * 3600}`;
+	const conditions = options.conditions ?? defaultConditions;
+	const attestation = mintOwnerAttestation(agentIdentity.publicKey, ownerFile.secretKeyHex, conditions);
+	updateProfile(profileName, { roomAttestation: attestation });
+	emitStdoutJson({
+		profile: profileName,
+		agentNpub: agentIdentity.npub,
+		ownerNpub: toNpub(ownerFile.publicKey),
+		owner: attestation.owner,
+		conditions: attestation.conditions,
+		attestation: attestation.sig,
+	});
+	say("");
+	kv("agent", `${profileName} (${agentIdentity.npub})`);
+	kv("owner", `${ownerProfile} (${toNpub(ownerFile.publicKey)})`);
+	kv("conditions", `${conditions}  (expires: ${new Date((Number(conditions.match(/created_at<(\d+)/)?.[1] ?? 0)) * 1000).toISOString()})`);
+	say("");
+	say("Stored in the profile's config; every room connection now presents it on its NIP-42 AUTH.");
+	say("The relay admits this agent through the owner's membership — no per-agent relay admission.");
+	say("NOTE: on Buzz, `kind=` does NOT narrow the grant — admission is relay-level read/write; `created_at<…>` is the real bound.");
+	say("Re-mint to extend (same command); revoke by not re-minting — the attestation lapses when its window closes.");
 }
 
 function unknownRoom(channelId: string): AgxCliError {

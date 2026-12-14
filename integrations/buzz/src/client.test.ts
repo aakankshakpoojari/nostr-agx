@@ -2,6 +2,10 @@ import { localSigner } from "@nostr-agx/nostr";
 import { finalizeEvent, getPublicKey, type Event, type EventTemplate } from "nostr-tools";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AUTH_KIND, AUTH_GRACE_MS, BuzzClient } from "./client.js";
+import { mintOwnerAttestation } from "./owner-attestation.js";
+
+/** A distinct owner key for the NIP-OA tests (the agent's SECRET is …9s). */
+const OWNER_SECRET_HEX = "11".repeat(32);
 
 /**
  * The client talks to an untrusted relay over raw frames, so the tests drive a
@@ -81,6 +85,11 @@ function authFrame(): { challenge: string; relay: string; kind: number } | null 
 	const event = frame[1];
 	const tag = (name: string) => event.tags.find((t) => t[0] === name)?.[1];
 	return { challenge: tag("challenge") ?? "", relay: tag("relay") ?? "", kind: event.kind };
+}
+
+function authEvent(): Event | undefined {
+	const frame = sockets[0]?.sent.find((f) => f[0] === "AUTH") as [string, Event] | undefined;
+	return frame?.[1];
 }
 
 beforeEach(() => {
@@ -284,6 +293,39 @@ describe("BuzzClient subscribe", () => {
 		sockets[0]!.receive(["CLOSED", sockets[0]!.lastFrame[1], "auth-required: not authenticated"]);
 		// The CLOSED handler sees authed=true and re-issues once.
 		expect(reqCount()).toBe(2);
+	});
+
+	it("carries the NIP-OA owner attestation on the AUTH event when minted", async () => {
+		const attestation = mintOwnerAttestation(getPublicKey(SECRET), OWNER_SECRET_HEX, "kind=9");
+		const client = new BuzzClient({ url: "ws://buzz.test:3000", signer, ownerAttestation: attestation });
+		const done = client.connect();
+		sockets[0]!.openAnd(["AUTH", "c-oa"]);
+		await done;
+
+		const event = authEvent();
+		expect(event).toBeDefined();
+		const tag = event!.tags.find((t) => t[0] === "auth");
+		expect(tag).toEqual(["auth", attestation.owner, "kind=9", attestation.sig]);
+		// the standard tags stay intact
+		expect(authFrame()).toMatchObject({ kind: AUTH_KIND, challenge: "c-oa", relay: "ws://buzz.test:3000" });
+	});
+
+	it("omits the auth tag when no attestation is configured", async () => {
+		const client = new BuzzClient({ url: "ws://buzz.test", signer });
+		const done = client.connect();
+		sockets[0]!.openAnd(["AUTH", "c-plain"]);
+		await done;
+		expect(authEvent()!.tags.some((t) => t[0] === "auth")).toBe(false);
+	});
+});
+
+describe("NIP-OA owner attestation (minting)", () => {
+	const OWNER_SECRET_HEX = "11".repeat(32);
+	it("mints a verifiable attestation bound to the agent key", () => {
+		const att = mintOwnerAttestation(getPublicKey(SECRET), OWNER_SECRET_HEX, "kind=9");
+		expect(att.owner).not.toBe(getPublicKey(SECRET));
+		// the tag must satisfy the shape the relay's gate validates
+		expect(att.sig).toMatch(/^[0-9a-f]{128}$/);
 	});
 });
 
