@@ -365,7 +365,9 @@ const CHECK_ADDRESS = "ws+unix:///agx-relay-proxy-check.sock:/";
  * True for the WebSocket the runtime ships (Node 22 and later) and for a class
  * that extends it. It takes no socket options, so a proxy agent handed to it is
  * ignored and every dial goes straight to the relay. It records no request and
- * refuses the check address, so neither check below can see that.
+ * refuses the check address, so neither check below can see that. It goes by
+ * what `globalThis.WebSocket` holds, and a program may put `ws` there, so it is
+ * only asked about a class that could not be checked.
  */
 function isBuiltInWebSocket(Base: WebSocketConstructor): boolean {
 	const builtIn = (globalThis as { WebSocket?: unknown }).WebSocket;
@@ -386,27 +388,26 @@ function builtInWebSocketError(): RelayProxyError {
  * Check, once, that a WebSocket class forwards its options: build one socket
  * with a stand-in agent that never connects, and see whether the request `ws`
  * recorded carries it. The runtime's built-in WebSocket cannot be checked this
- * way and is refused outright. Any other class that cannot be checked (it
- * records no request, or refuses the check address) is accepted here and not
- * covered by the check on each dial either, which also needs the recorded
- * request.
+ * way and is refused. Any other class that cannot be checked (it records no
+ * request, or refuses the check address) is accepted here and not covered by
+ * the check on each dial either, which also needs the recorded request.
  */
 function assertAgentForwarded(
 	Base: WebSocketConstructor,
 	options: Record<string, unknown>,
 ): void {
-	if (isBuiltInWebSocket(Base)) {
-		throw builtInWebSocketError();
-	}
 	const standIn = { addRequest(): void {} };
-	let probe: object;
+	let probe: object | undefined;
 	try {
 		probe = new Base(CHECK_ADDRESS, undefined, { ...options, agent: standIn });
 	} catch {
-		return;
+		// Not checkable, like a class that records no request.
 	}
-	const req = recordedRequest(probe);
-	if (!req) {
+	const req = probe && recordedRequest(probe);
+	if (!probe || !req) {
+		if (isBuiltInWebSocket(Base)) {
+			throw builtInWebSocketError();
+		}
 		return;
 	}
 	abandonRequest(probe, req);
