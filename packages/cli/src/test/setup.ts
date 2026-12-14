@@ -2,7 +2,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll } from "vitest";
-import { profileSchema } from "../lib/config.js";
 import { runtime, setRuntimeForTests } from "../lib/runtime.js";
 import { failTestsThatConnect } from "./default-relay-guard.js";
 
@@ -56,9 +55,10 @@ setRuntimeForTests({
  * test that tried fails. A test that needs a relay sets the profile's `relays`
  * itself, to one it starts on port 0 (or to none).
  */
-failTestsThatConnect(
-	profileSchema.parse({}).relays.map((url) => Number(new URL(url).port)),
-);
+// The port is written out here because importing the config module from this file
+// would load it before a test file can fake the modules it uses.
+// default-relay-guard.test.ts fails if it no longer matches the stock profile.
+failTestsThatConnect([7447]);
 
 afterAll(() => {
 	rmSync(home, { recursive: true, force: true });
