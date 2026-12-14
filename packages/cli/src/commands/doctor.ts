@@ -27,6 +27,7 @@ import {
 } from "../lib/paths.js";
 import { runtime } from "../lib/runtime.js";
 import { FileSeenStore, loadState } from "../lib/state.js";
+import { askRelayVersion, localRelayHttpUrl } from "../lib/relay-information.js";
 import { AGX_CLI_VERSION, isOlderRelease } from "../lib/version.js";
 
 /** A login closer to expiry than this is worth a warning. */
@@ -323,6 +324,38 @@ function probeRelay(url: string, timeoutMs = 4000): Promise<RelayProbe> {
 	});
 }
 
+/**
+ * A relay started before an upgrade keeps its old code too. Asks a configured relay
+ * that runs on this machine and answered the probe what it is, and warns when it is
+ * an agx older than this one. A relay that sends nothing back in time is also
+ * reported: an agx relay from before this check does exactly that, and so does any
+ * other relay that leaves a plain request open. One that answers with another
+ * status, or closes the connection, is not. Never more than a warning.
+ */
+async function localRelayCheck(relay: string): Promise<Check | null> {
+	const url = localRelayHttpUrl(relay);
+	if (!url) {
+		return null;
+	}
+	const answer = await askRelayVersion(url);
+	if (answer.kind === "other" || (answer.kind === "agx" && answer.version && !isOlderRelease(answer.version, AGX_CLI_VERSION))) {
+		return null;
+	}
+	const says =
+		answer.kind === "unanswered"
+			? "did not say what version it runs (an agx relay from before this check does not answer)"
+			: answer.kind === "agx" && answer.version
+				? `runs agx ${answer.version}`
+				: "did not report its version in a form this agx can read";
+	return {
+		name: "local relay",
+		verdict: "warn",
+		detail: `${relay} ${says}; the installed agx is ${AGX_CLI_VERSION}`,
+		remediation:
+			"Restart it: stop `agx relay`, then run it again with the same agx you ran doctor with.",
+	};
+}
+
 /** The lock file's host is printed only when it looks like a host name. */
 const PLAIN_HOST_NAME = /^[A-Za-z0-9._-]{1,253}$/;
 
@@ -402,8 +435,12 @@ export async function doctorCommand(options: DoctorOptions): Promise<void> {
 	}
 
 	// 3. Relays.
+	const answering: string[] = [];
 	for (const relay of profile.relays) {
 		const { verdict, reason, reasonKind } = await probeRelay(relay);
+		if (verdict === "pass") {
+			answering.push(relay);
+		}
 		checks.push({
 			name: `relay ${relay}`,
 			verdict,
@@ -426,6 +463,13 @@ export async function doctorCommand(options: DoctorOptions): Promise<void> {
 					? "agx relay\n(run it in another terminal and leave it running)"
 					: undefined,
 		});
+	}
+
+	for (const relay of answering) {
+		const older = await localRelayCheck(relay);
+		if (older) {
+			checks.push(older);
+		}
 	}
 
 	const running = runningAgxCheck(profileName);

@@ -160,6 +160,25 @@ export interface RequestOptions extends SendOptions {
 	room?: string;
 }
 
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+/** The longest delay a Node timer holds; a larger one fires after 1 ms. */
+const MAX_REQUEST_TIMEOUT_MS = 2_147_483_647;
+
+/** `--timeout` as whole milliseconds, 1 to 2147483647. Anything else would hang the wait or end it at once. */
+export function parseRequestTimeout(value: string | undefined): number {
+	if (value === undefined) {
+		return DEFAULT_REQUEST_TIMEOUT_MS;
+	}
+	const text = value.trim();
+	const ms = /^[0-9]+$/.test(text) ? Number(text) : Number.NaN;
+	if (!(ms >= 1 && ms <= MAX_REQUEST_TIMEOUT_MS)) {
+		throw new AgxCliError("--timeout must be a whole number of milliseconds from 1 to 2147483647.", {
+			exitCode: EXIT.usage,
+		});
+	}
+	return ms;
+}
+
 /**
  * Invoke a capability on another agent and wait for the correlated result.
  *
@@ -173,11 +192,11 @@ export async function requestCommand(
 	capability: string,
 	options: RequestOptions,
 ): Promise<void> {
+	const timeoutMs = parseRequestTimeout(options.timeout);
 	const profileName = resolveProfileName(options.profile);
 	const profile = effectiveProfile(profileName);
 	const identity = loadIdentity(profileName);
 	const to = toHexPubkey(peer, "recipient");
-	const timeoutMs = Number(options.timeout ?? 30_000);
 
 	let payload: unknown = {};
 	if (options.payload) {

@@ -709,10 +709,35 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		// is bounded: a chatty room must not become an infinite echo chamber.
 		const MAX_ROOM_REPLIES = 20;
 		let roomReplies = 0;
+		// The relay sends what the room already holds, then EOSE, and does both
+		// again after a reconnect. What was there when serve started is history;
+		// after that, each message is handled once.
+		const seenRoomEvents = new Set<string>();
+		// Far more than a relay replays (Buzz sends its newest 1000), so past
+		// this the oldest id can be forgotten.
+		const MAX_SEEN_ROOM_EVENTS = 10_000;
+		let roomHistoryDone = false;
 		subscribeRoom(roomClient, {
 			h: roomId,
+			onEose: () => {
+				roomHistoryDone = true;
+			},
+			onClosed: (reason) => {
+				warn(
+					`       the room relay ended the subscription: ${neutralizeControls(reason.slice(0, 200))}. Not listening to the room until the connection is made again or serve restarts.`,
+				);
+			},
 			onMessage: (message) => {
-				if (!shouldReactToRoomMessage(message, identity.publicKey)) {
+				// Only messages meant for this serve are remembered: its own
+				// status lines would otherwise fill the set.
+				if (!shouldReactToRoomMessage(message, identity.publicKey) || seenRoomEvents.has(message.eventId)) {
+					return;
+				}
+				seenRoomEvents.add(message.eventId);
+				if (seenRoomEvents.size > MAX_SEEN_ROOM_EVENTS) {
+					seenRoomEvents.delete(seenRoomEvents.values().next().value as string);
+				}
+				if (!roomHistoryDone) {
 					return;
 				}
 				const npub = toDisplayNpub(message.pubkey);

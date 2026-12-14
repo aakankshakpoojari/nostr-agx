@@ -18,9 +18,9 @@ import { effectiveProfile } from "../config.js";
 import { loadIdentity } from "../identity.js";
 import { createCollector } from "../inbox.js";
 import { acquireLock } from "../lock.js";
-import { profileDir } from "../paths.js";
+import { gatewayRequesterSeenPath, profileDir } from "../paths.js";
 import { isPastedSecretKey, toHexPubkey } from "../peer.js";
-import { FileSeenStore, loadState, updateState } from "../state.js";
+import { FileSeenStore, loadRequesterState, loadState, saveRequesterState, updateState } from "../state.js";
 import { MessageStore } from "../store/message-store.js";
 import { createTransport } from "../transport.js";
 import { AGX_CLI_VERSION } from "../version.js";
@@ -212,6 +212,12 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 			onFailure: (subscription, eventId, detail) =>
 				log(`DROP  delivery of ${eventId.slice(0, 8)} to ${subscription.id} failed: ${detail}`),
 		});
+		const requesterState = loadRequesterState(name);
+		const requesterSeen = new FileSeenStore(name, {
+			path: gatewayRequesterSeenPath(name),
+			cursor: requesterState.cursor,
+		});
+		let requesterCursor = requesterState.cursor;
 		const requester = new Requester(
 			transport,
 			options.logger,
@@ -224,6 +230,16 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 					(options.maxBackgroundTasksInFlight ?? MAX_BACKGROUND_TASKS_IN_FLIGHT),
 				taskOperations.list().length,
 			),
+			{
+				seen: requesterSeen,
+				cursorStore: {
+					load: () => requesterCursor,
+					save: (nextCursor) => {
+						requesterCursor = nextCursor;
+						saveRequesterState(name, { version: 1, cursor: nextCursor });
+					},
+				},
+			},
 		);
 		const deps: OperationDeps = {
 			npub: identity.npub,

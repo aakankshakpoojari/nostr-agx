@@ -3,7 +3,7 @@ import { existsSync, linkSync, readFileSync, renameSync, rmSync, statSync, utime
 import { hostname } from "node:os";
 import { AgxCliError, EXIT, type ExitCode } from "./errors.js";
 import { ensureDir, lockPath, profileDir } from "./paths.js";
-import { AGX_CLI_VERSION } from "./version.js";
+import { AGX_CLI_VERSION, readReleaseVersion } from "./version.js";
 
 /** The holder refreshes the lock file's mtime this often... */
 export const LOCK_HEARTBEAT_MS = 10_000;
@@ -21,9 +21,6 @@ interface LockRecord {
 	version?: string;
 }
 
-/** Anything else in the file's `version` is ignored, so it is never printed. */
-const RELEASE_VERSION = /^\d{1,9}\.\d{1,9}\.\d{1,9}([-+][0-9A-Za-z.+-]{1,64})?$/;
-
 function readRecord(path: string): LockRecord | null {
 	try {
 		const text = readFileSync(path, "utf8").trim();
@@ -37,7 +34,7 @@ function readRecord(path: string): LockRecord | null {
 			pid,
 			host: typeof host === "string" ? host : "",
 			token: typeof token === "string" ? token : "",
-			version: typeof version === "string" && RELEASE_VERSION.test(version) ? version : undefined,
+			version: readReleaseVersion(version),
 		};
 	} catch {
 		return null;

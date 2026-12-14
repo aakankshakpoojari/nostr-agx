@@ -367,7 +367,13 @@ export async function settleRoom(
  */
 export function subscribeRoom(
 	client: BuzzClient,
-	params: { h: string; onMessage: (message: RoomMessage) => void | Promise<void>; onClosed?: (reason: string) => void },
+	params: {
+		h: string;
+		onMessage: (message: RoomMessage) => void | Promise<void>;
+		onClosed?: (reason: string) => void;
+		/** The relay has sent what it had stored; what follows is new. */
+		onEose?: () => void;
+	},
 ): { id: string; close(): void } {
 	const sub = client.subscribe(
 		{ kinds: [ROOM_CHAT_KIND], "#h": [params.h] },
@@ -376,6 +382,7 @@ export function subscribeRoom(
 				void params.onMessage(toRoomMessage(event));
 			},
 			onclosed: params.onClosed,
+			oneose: params.onEose,
 		},
 	);
 	return sub;
