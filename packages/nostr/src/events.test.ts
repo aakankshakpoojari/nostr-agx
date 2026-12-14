@@ -109,13 +109,16 @@ describe("message size guard (NIP-44 plaintext cap)", () => {
 	});
 
 	it("models NIP-44 padding as the spec does, not as powers of two", async () => {
-		// The spec's own test vector. A next-power-of-two model answers 131072
-		// here, and this repo shipped one — described in prose as a "step
-		// function" with nothing in between, which is how a 2x-pessimistic bound
-		// became the justification for cutting MAX_BODY. Overhead above a power of
-		// two is capped at 12.5%.
+		// A mid-size example, not one of the spec's own vectors (those are pinned
+		// in "nip44PaddedLen against the NIP-44 spec" below). A next-power-of-two
+		// model answers 131072 here, and this repo shipped one — described in
+		// prose as a "step function" with nothing in between, which is how a
+		// 2x-pessimistic bound became the justification for cutting MAX_BODY. The
+		// chunk is one eighth of the next power of two, so above 256 bytes the
+		// padding stays under 12.5% of that next power of two.
 		expect(nip44PaddedLen(74_123)).toBe(81_920);
-		// The boundary that claim got wrong: 32769 does not double to 87892.
+		// Just above a power of two: 32769 pads to 40960, not to the next power
+		// of two (65536).
 		expect(nip44PaddedLen(32_769)).toBe(40_960);
 	});
 
@@ -360,5 +363,68 @@ describe("NIP-09 deletion (Agent Card retraction)", () => {
 		});
 		expect(event.content).toBe("");
 		expect(verifyEvent(event)).toBe(true);
+	});
+});
+
+describe("nip44PaddedLen against the NIP-44 spec", () => {
+	// [plaintext length, padded length] pairs copied from the spec's own test
+	// vectors: `v2.valid.calc_padded_len` in
+	// https://raw.githubusercontent.com/paulmillr/nip44/main/nip44.vectors.json
+	// (read 2026-12-08), plus the 65537 -> 81920 row from the table in
+	// https://raw.githubusercontent.com/nostr-protocol/nips/master/44.md
+	// The vectors file was last changed on 2023-12-19 and still lists a message
+	// length of 65536 as invalid, so it predates the larger maximum. The 65537
+	// row, and the sizes above 2^30 further down, rest on the NIP-44 page alone:
+	// it allows up to 2^32 - 1 bytes since nostr-protocol/nips commit
+	// 733a047180 (2026-06-28).
+	const SPEC_VECTORS: Array<[number, number]> = [
+		[16, 32],
+		[32, 32],
+		[33, 64],
+		[37, 64],
+		[45, 64],
+		[49, 64],
+		[64, 64],
+		[65, 96],
+		[100, 128],
+		[111, 128],
+		[200, 224],
+		[250, 256],
+		[320, 320],
+		[383, 384],
+		[384, 384],
+		[400, 448],
+		[500, 512],
+		[512, 512],
+		[515, 640],
+		[700, 768],
+		[800, 896],
+		[900, 1024],
+		[1020, 1024],
+		[65_536, 65_536],
+		[65_537, 81_920],
+	];
+
+	it.each(SPEC_VECTORS)(
+		"spec vector: %i bytes pads to %i",
+		(plaintextBytes, padded) => {
+			expect(nip44PaddedLen(plaintextBytes)).toBe(padded);
+		},
+	);
+
+	// The spec allows a plaintext of up to 2^32 - 1 bytes and says
+	// `calc_padded_len` can return values up to 2^32, so implementations must use
+	// 64-bit arithmetic. JavaScript's `<<` works on 32-bit signed integers and
+	// wraps from 2^30 + 1 bytes up, so the chunk came out as 32 instead of
+	// next_power / 8. A few exact sizes, such as 2^32 - 1, still came out right
+	// by coincidence, and 2^30 itself was never affected; the 2^30 + 1 and
+	// 2^31 + 1 cases below are the ones that fail before the fix.
+	it.each([
+		[2 ** 30, 2 ** 30],
+		[2 ** 30 + 1, 1_342_177_280],
+		[2 ** 31 + 1, 2_684_354_560],
+		[2 ** 32 - 1, 2 ** 32],
+	])("pads %i bytes to %i at or above 2^30 bytes", (plaintextBytes, padded) => {
+		expect(nip44PaddedLen(plaintextBytes)).toBe(padded);
 	});
 });

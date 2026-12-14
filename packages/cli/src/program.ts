@@ -45,6 +45,19 @@ import {
 } from "./commands/peers.js";
 import { registerCommand } from "./commands/register.js";
 import { relayCommand } from "./commands/relay.js";
+import {
+	roomCloseCommand,
+	roomCreateCommand,
+	roomListCommand,
+	roomPostCommand,
+	roomStaffCommand,
+} from "./commands/room.js";
+import {
+	tailscaleDisableCommand,
+	tailscaleEnableCommand,
+	tailscaleStatusCommand,
+	tailscaleUpCommand,
+} from "./commands/tailscale.js";
 import { searchCommand } from "./commands/search.js";
 import { heldDecideCommand, heldListCommand } from "./commands/held.js";
 import { inboxCommand } from "./commands/inbox.js";
@@ -85,6 +98,19 @@ const PARSER_ERROR_WITH_SECRET_KEY =
 /** Printed instead of ANY parser error of `identity import`: its argument can only be a secret, in any format (hex looks like a public key everywhere else). */
 const PARSER_ERROR_OF_IMPORT =
 	"error: `agx identity import` could not read its arguments, so they are not shown (they may hold a secret key). Usage: agx identity import [secret] [--stdin] [--force]; see `agx identity import --help`.\n";
+
+/**
+ * The mistaken-command case of `agx send`: the caller put their text into
+ * `--subject` (or quoted only part of it) and left the message positional
+ * empty. Commander's own line is technically right and practically useless —
+ * name the actual mistake and show the shape.
+ */
+function missingMessageLine(text: string): string | null {
+	if (!/^error: missing required argument 'message'/.test(text)) {
+		return null;
+	}
+	return "error: `agx send` needs the message as its SECOND argument, after the peer, in quotes. --subject is optional metadata, not the message:\n    agx send <peer> 'Your message text.'\n    agx send <peer> --subject 'Subject' 'Your message text.'\n";
+}
 
 /**
  * Build a fresh `agx` program. A factory, not a module-level singleton,
@@ -210,7 +236,7 @@ export function buildProgram(): Command {
 	config
 		.command("set <key> [value]")
 		.description(
-			"set apiBaseUrl | apiKey | orgSlug | relays | org | nip05 (apiKey: pipe it with --stdin)",
+			"set apiBaseUrl | apiKey | orgSlug | relays | roomRelay | roomRelayCa | org | nip05 (apiKey: pipe it with --stdin)",
 		)
 		.option("--stdin", "read the value from stdin (one line)")
 		.action((key, value, options) =>
@@ -529,6 +555,25 @@ export function buildProgram(): Command {
 			"--handler <file>",
 			"JS module default-exporting { capability: handler } — the runtime binding",
 		)
+		.option("--room <channel-id>", "post status transitions for the room's task into this Buzz room (NIP-29; coordination only)")
+		.option("--room-relay <url>", "the Buzz relay for --room (default: the profile's roomRelay)")
+		.option(
+			"--room-events <all|log|status>",
+			"which emissions the room sees: 'log' (default) is lifecycle + handler info/progress; 'all' adds debug — an LLM's thinking trace; 'status' is lifecycle only. Default: the profile's roomEvents",
+		)
+		.option("--room-ca <path>", "PEM file to trust for a wss:// room relay with a private CA (default: the profile's roomRelayCa)")
+		.option(
+			"--room-listen",
+			"with --room: also listen for human-typed messages and answer through the handler's `room.message` hook",
+		)
+		.option(
+			"--spawn-new",
+			"create sub-agents on demand: a ctx.spawn with no peer and no advertised capability mints a throwaway profile, serves on it, and tears it down with the task",
+		)
+		.option(
+			"--spawn-handler <file>",
+			"handler template spawned sub-agents run (default: the built-in stand-in answering the spawned capability)",
+		)
 		.option("--poll-interval <ms>", "poll interval in milliseconds", "3000")
 		.option(
 			"--no-reply",
@@ -558,6 +603,14 @@ export function buildProgram(): Command {
 		)
 		.option("--once", "run a single poll and exit")
 		.option("--reset-cursor", "re-read the inbox from the beginning")
+		.option(
+			"--tailscale",
+			"route relay WebSockets through a bundled Tailscale proxy (opt-in)",
+		)
+		.option(
+			"--without-tailscale",
+			"ignore the profile's Tailscale opt-in for this run",
+		)
 		.option("-v, --verbose", "log transport activity")
 		.action((options) => serveCommand(withGlobals(options)));
 
@@ -569,6 +622,14 @@ export function buildProgram(): Command {
 		.option("--host <address>", "interface to listen on (put a TLS proxy in front of anything but 127.0.0.1)", "127.0.0.1")
 		.option("--port <port>", "port to listen on", "8787")
 		.option("--poll-interval <ms>", "inbox poll interval in milliseconds", "3000")
+		.option(
+			"--tailscale",
+			"route the gateway's relay WebSockets through a bundled Tailscale proxy (opt-in)",
+		)
+		.option(
+			"--without-tailscale",
+			"ignore the profile's Tailscale opt-in for this run",
+		)
 		.option("-v, --verbose", "log transport activity")
 		.action((options) => gatewayCommand(withGlobals(options)));
 	const gatewayKey = gateway
@@ -652,6 +713,19 @@ export function buildProgram(): Command {
 			"after",
 			'\nA message that starts with "-" goes after "--", with every option before it:\n  agx send --context-id <id> --subject <text> -- <peer> "- migration done"',
 		)
+		// The message is the SECOND positional; --subject is optional decoration.
+		// Commander's own line ("missing required argument 'message'") reads as a
+		// parse bug when the caller put their text into --subject, so name the
+		// actual mistake.
+		.configureOutput({
+			outputError: (text, write) => {
+				const replacement = missingMessageLine(text);
+				write(
+					replacement ??
+						(holdsSecretKey(text) ? PARSER_ERROR_WITH_SECRET_KEY : text),
+				);
+			},
+		})
 		.action((peer, message, options) =>
 			sendCommand(peer, message, withGlobals(options)),
 		);
@@ -672,7 +746,11 @@ export function buildProgram(): Command {
 		.command("request <peer> <capability>")
 		.description("invoke a capability on another agent and await the result")
 		.option("--payload <json>", "JSON payload", "{}")
-		.option("--timeout <ms>", "how long to wait", "30000")
+		.option("--timeout <ms>", "how long to wait, in milliseconds (1 to 2147483647)", "30000")
+		.option(
+			"--room <mode>",
+			"`auto`: create a Buzz room for this task and staff the peer before requesting",
+		)
 		.option("-v, --verbose")
 		.action((peer, capability, options) =>
 			requestCommand(peer, capability, withGlobals(options)),
@@ -683,6 +761,7 @@ export function buildProgram(): Command {
 		.description("read an agent's published Agent Card from the relays")
 		.option("--relay <url...>", "override the relays to query")
 		.option("--raw", "also print the raw signed event")
+		.option("--skill <id>", "print one typed skill and its input/output schemas")
 		.option(
 			"--verify",
 			"check the card's claimed NIP-05 against the domain itself",
@@ -704,6 +783,117 @@ export function buildProgram(): Command {
 		.option("--regenerate-cert", "replace the stored certificate")
 		.option("-v, --verbose", "log every event and request")
 		.action((options) => relayCommand(withGlobals(options)));
+
+	// ------------------------------------------------------------------ room
+
+	/**
+	 * NIP-29 room collaboration on a self-hosted Buzz relay. Rooms carry
+	 * coordination only: status transitions, handoffs, summaries. Task payloads
+	 * stay on the 1:1 transport (`agx request` / `agx send`) — a task envelope is
+	 * never published into a room.
+	 */
+	const room = program
+		.command("room")
+		.description(
+			"coordinate a task in a Buzz room (NIP-29): create, staff, post status, archive",
+		);
+	room
+		.command("create <taskId>")
+		.description("spawn a room for a task (kind 9007: private, h = new UUID)")
+		.option("--topic <topic>", "one word in the room name task:<taskId>:<topic>", "general")
+		.option("--name <name>", "override the room name")
+		.option(
+			"--channel-type <type>",
+			"Buzz channel type (default: workflow — the AGX convention; use stream until Buzz Desktop learns workflow channels)",
+			"workflow",
+		)
+		.option("--participant <npub...>", "initial participants, npub or hex (repeatable)")
+		.option("--ttl <seconds>", "ephemeral channel ttl ≈ task timeout + grace")
+		.option("--relay <url>", "the Buzz relay (default: the profile's roomRelay)")
+		.option("--ca <path>", "PEM file to trust for a wss:// relay with a private CA (default: the profile's roomRelayCa)")
+		.action((taskId, options) => roomCreateCommand(taskId, withGlobals(options)));
+	room
+		.command("staff <channelId> <participants...>")
+		.description("add participants (kind 9000); prints the relay's added/rejected report")
+		.option("--role <role>", "NIP-29 role for every named participant")
+		.option("--relay <url>", "the Buzz relay (default: the profile's roomRelay)")
+		.option("--ca <path>", "PEM file to trust for a wss:// relay with a private CA (default: the profile's roomRelayCa)")
+		.action((channelId, participants, options) =>
+			roomStaffCommand(channelId, participants, withGlobals(options)),
+		);
+	room
+		.command("post <channelId> <message>")
+		.description("post a coordination/status line into the room (kind 9; never a task payload)")
+		.option("--status <word>", "machine-readable status word, tagged as `status`")
+		.option("--relay <url>", "the Buzz relay (default: the profile's roomRelay)")
+		.option("--ca <path>", "PEM file to trust for a wss:// relay with a private CA (default: the profile's roomRelayCa)")
+		.action((channelId, message, options) =>
+			roomPostCommand(channelId, message, withGlobals(options)),
+		);
+	room
+		.command("close <channelId>")
+		.description("settle the room: archive it (kind 9002, archived=true); never deletes")
+		.option("--relay <url>", "the Buzz relay (default: the profile's roomRelay)")
+		.option("--ca <path>", "PEM file to trust for a wss:// relay with a private CA (default: the profile's roomRelayCa)")
+		.action((channelId, options) => roomCloseCommand(channelId, withGlobals(options)));
+	room
+		.command("list")
+		.description("list this profile's task↔room mappings and their states")
+		.option("--full-ids", "print full channel ids")
+		.action((options) => roomListCommand(withGlobals(options)));
+
+	// ------------------------------------------------------------ tailscale
+
+	const tailscale = program
+		.command("tailscale")
+		.description(
+			"opt in to Tailscale routing (bundled tsnet SOCKS5 proxy; transport stays Nostr)",
+		);
+	tailscale
+		.command("enable")
+		.description("configure Tailscale auth for this profile and verify the proxy")
+		.option("--auth-key <key>", "Tailscale auth key (prefer --auth-key-stdin)")
+		.option("--auth-key-stdin", "read the Tailscale auth key from stdin")
+		.option("--oauth-url <url>", "OAuth token URL of the authentication service")
+		.option("--oauth-client-id <id>", "OAuth client id")
+		.option("--oauth-client-secret <secret>", "OAuth client secret (prefer stdin)")
+		.option("--oauth-client-secret-stdin", "read the OAuth client secret from stdin")
+		.option("--oauth-scope <scope>", "OAuth scope to request")
+		.option("--oauth-tailnet <tailnet>", "tailnet for a minted key (default -)")
+		.addOption(
+			new Option("--oauth-token-auth <method>", "how to present the client secret").choices([
+				"basic",
+				"post",
+			]),
+		)
+		.option("--oauth-api-base-url <url>", "Tailscale API base for minting a key")
+		.option("--ellaworx", "mint an OAuth client for this org's Ellaworx tailnet with the stored login key (no manual secret)")
+		.option("--tailnet <name>", "--ellaworx: which tailnet assignment to mint for (name or id; prompted when there are several)")
+		.option("--tag <tag...>", "tag for a minted key (repeatable, default tag:agx-agent)")
+		.option("--hostname <name>", "hostname to request from Tailscale")
+		.option("--state-dir <path>", "persistent tsnet state dir (default: fresh dir under AGX_HOME per run)")
+		.option("--control-url <url>", "control server URL, for a Headscale or other non-Tailscale tailnet (https, or http on loopback; empty clears)")
+		.option("--no-up", "store the configuration without starting a proxy")
+		.option("-v, --verbose", "log transport activity")
+		.action((options) => tailscaleEnableCommand(withGlobals(options)));
+	tailscale
+		.command("up")
+		.description("verify the profile can start its bundled Tailscale proxy")
+		.option("--auth-key <key>", "one-off Tailscale auth key (not stored)")
+		.option("--auth-key-stdin", "read a one-off Tailscale auth key from stdin")
+		.option("--hostname <name>", "hostname to request from Tailscale")
+		.option("--state-dir <path>", "persistent tsnet state dir (default: fresh dir under AGX_HOME per run)")
+		.option("-v, --verbose", "log transport activity")
+		.action((options) => tailscaleUpCommand(withGlobals(options)));
+	tailscale
+		.command("status")
+		.description("show the opt-in, auth readiness and proxy settings (never a key)")
+		.action((options) => tailscaleStatusCommand(withGlobals(options)));
+	tailscale
+		.command("disable")
+		.description("stop starting a Tailscale proxy for this profile")
+		.option("--forget", "also delete this profile's stored Tailscale secrets")
+		.action((options) => tailscaleDisableCommand(withGlobals(options)));
 
 	program
 		.command("doctor")

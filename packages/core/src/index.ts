@@ -8,15 +8,18 @@
  * result). The Nostr binding lives in `@nostr-agx/nostr`.
  */
 
-export const AGX_CORE_VERSION = "0.6.0";
+export const AGX_CORE_VERSION = "0.8.0";
 
+export * from "./agent-card";
 export * from "./auto-reply-guard";
 export * from "./capability";
 export * from "./client";
 export * from "./errors";
 export * from "./id";
+export * from "./json-schema";
 export * from "./logger";
 export * from "./seen-store";
+export * from "./pending-request-store";
 export * from "./task";
 export * from "./transport";
 export * from "./wire";

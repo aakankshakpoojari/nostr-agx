@@ -1,7 +1,9 @@
 import {
+	type AgentSkill,
 	CARD_KIND,
 	fetchByAuthor,
 	fetchNip05Pubkey,
+	parseAgentCardMetadata,
 	parseNip05,
 	RELAY_LIST_KIND,
 	verifyEvent,
@@ -9,7 +11,10 @@ import {
 import kleur from "kleur";
 import { effectiveProfile, resolveProfileName } from "../lib/config.js";
 import { AgxCliError, EXIT } from "../lib/errors.js";
-import { neutralizeControls } from "../lib/inbound-lines.js";
+import {
+	neutralizeBodyControls,
+	neutralizeControls,
+} from "../lib/inbound-lines.js";
 import {
 	escapeLineBreakers,
 	heading,
@@ -20,6 +25,7 @@ import {
 	warn,
 } from "../lib/output.js";
 import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
+import { HANDSHAKE_TIMEOUT_MS, withHandshakeTimeout } from "../lib/transport.js";
 
 /**
  * Read an agent's published Agent Card (kind 11337) and relay list (kind 10002)
@@ -40,6 +46,7 @@ export interface CardOptions {
 	relay?: string[];
 	raw?: boolean;
 	verify?: boolean;
+	skill?: string;
 }
 
 type VerdictKind = "verified" | "mismatch" | "unreachable" | "none";
@@ -131,6 +138,26 @@ function peerList(values: unknown[] | undefined): string {
 	return peerText((values ?? []).join(", ")) || "—";
 }
 
+function printSkill(skill: AgentSkill): void {
+	say("");
+	heading(`Skill — ${peerText(skill.id)}`);
+	kv("description", peerText(skill.description));
+	kv("tags", peerList(skill.tags));
+	kv("input modes", peerList(skill.inputModes));
+	kv("output modes", peerList(skill.outputModes));
+	kv("features", peerList(skill.features));
+	if (skill.inputSchema) {
+		say("");
+		heading("Input schema");
+		say(neutralizeBodyControls(JSON.stringify(skill.inputSchema, null, 2)));
+	}
+	if (skill.outputSchema) {
+		say("");
+		heading("Output schema");
+		say(neutralizeBodyControls(JSON.stringify(skill.outputSchema, null, 2)));
+	}
+}
+
 export async function cardCommand(
 	peer: string,
 	options: CardOptions,
@@ -147,13 +174,16 @@ export async function cardCommand(
 	}
 	const pubkey = toHexPubkey(peer, "agent identity");
 
+	// Node 20 has no global WebSocket, so the connection is passed in.
+	const ws = withHandshakeTimeout(HANDSHAKE_TIMEOUT_MS);
 	const [cardEvents, relayEvents] = await Promise.all([
-		fetchByAuthor({ relays, author: pubkey, kinds: [CARD_KIND], limit: 1 }),
+		fetchByAuthor({ relays, author: pubkey, kinds: [CARD_KIND], limit: 1, ws }),
 		fetchByAuthor({
 			relays,
 			author: pubkey,
 			kinds: [RELAY_LIST_KIND],
 			limit: 1,
+			ws,
 		}),
 	]);
 
@@ -183,6 +213,20 @@ export async function cardCommand(
 		);
 	}
 
+	const typedMetadata = parseAgentCardMetadata(card);
+	const selectedSkill = options.skill
+		? typedMetadata.skills?.find((skill) => skill.id === options.skill)
+		: undefined;
+	if (options.skill && !selectedSkill) {
+		const warning = typedMetadata.warnings
+			? ` ${peerText(typedMetadata.warnings.map((entry) => entry.message).join(" "))}`
+			: "";
+		throw new AgxCliError(
+			`No valid typed skill "${options.skill}" found on this Agent Card.${warning}`,
+			{ exitCode: EXIT.remote },
+		);
+	}
+
 	heading(card.org ? `Agent Card — ${peerText(card.org)}` : "Agent Card");
 	kv("npub", toDisplayNpub(pubkey));
 	kv("capabilities", peerList(card.capabilities));
@@ -202,6 +246,28 @@ export async function cardCommand(
 		warn(
 			"The signature does not verify. Anything on this card is unattributable.",
 		);
+	}
+	for (const warning of typedMetadata.warnings ?? []) {
+		warn(peerText(warning.message));
+	}
+	if (typedMetadata.skills?.length) {
+		say("");
+		heading("Skills");
+		for (const skill of typedMetadata.skills) {
+			say(`  ${peerText(skill.id)} — ${peerText(skill.description)}`);
+		}
+	}
+	if (typedMetadata.extensions?.length) {
+		say("");
+		heading("Extensions");
+		for (const extension of typedMetadata.extensions) {
+			say(
+				`  ${peerText(extension.uri)} (${extension.required ? "required" : "optional"})`,
+			);
+		}
+	}
+	if (selectedSkill) {
+		printSkill(selectedSkill);
 	}
 
 	let verdict: Nip05Verdict | null = null;
@@ -282,5 +348,12 @@ export async function cardCommand(
 		),
 	);
 
-	json({ card, event: cardEvent, signatureValid, nip05: verdict });
+	json({
+		card,
+		typedMetadata,
+		selectedSkill,
+		event: cardEvent,
+		signatureValid,
+		nip05: verdict,
+	});
 }

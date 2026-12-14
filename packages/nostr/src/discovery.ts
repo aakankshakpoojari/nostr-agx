@@ -1,3 +1,4 @@
+import type { AgxPeerCard } from "@nostr-agx/core";
 import type { Event } from "nostr-tools";
 import { z } from "zod";
 import { toNpub } from "./address";
@@ -5,6 +6,13 @@ import { CARD_KIND, RELAY_LIST_KIND } from "./kinds";
 import { fetchByAuthor, fetchByAuthorWithStatus } from "./relay-pool";
 import type { AgxSigner } from "./signer";
 import { assertPublicUrl } from "./ssrf";
+import {
+	type AgentCardExtension,
+	type AgentCardMetadataWarning,
+	type AgentSkill,
+	parseAgentCardMetadata,
+} from "./typed-card";
+import type { WebSocketImpl } from "./ws";
 
 /**
  * NIP-AGX discovery: publish/resolve a signed, UNENCRYPTED Agent Card + NIP-65
@@ -13,6 +21,7 @@ import { assertPublicUrl } from "./ssrf";
  */
 
 export const CARD_VERSION = "1.0.0";
+export const TYPED_CARD_VERSION = "1.1.0";
 /** Cap peer-advertised relays we'll accept (SSRF blast-radius + fan-out). */
 const MAX_PEER_RELAYS = 10;
 /** Cap DISTINCT peer-advertised relay candidates we'll even DNS-check, so a card
@@ -41,10 +50,11 @@ export interface AgentCard {
 	payloadTypes: string[];
 	encryption: string[];
 	version: string;
+	skills?: AgentSkill[];
+	extensions?: AgentCardExtension[];
 }
 
-/** Build an Agent Card object for the given identity/metadata. */
-export function buildCard(params: {
+type BuildCardParams = {
 	org: string;
 	pubkey: string;
 	nip05?: string | null;
@@ -52,17 +62,47 @@ export function buildCard(params: {
 	capabilities: string[];
 	payloadTypes: string[];
 	encryption?: string[];
-}): AgentCard {
+	skills?: AgentSkill[];
+	extensions?: AgentCardExtension[];
+};
+
+/** Build an Agent Card object for the given identity/metadata. Typed metadata
+ * the card rules refuse is left off (see {@link buildCardWithWarnings}); the
+ * legacy fields are always published. */
+export function buildCard(params: BuildCardParams): AgentCard {
+	return buildCardWithWarnings(params).card;
+}
+
+/** {@link buildCard}, plus why any typed metadata was left off. An invalid
+ * skill is dropped rather than stopping the card, so the legacy capabilities
+ * stay discoverable. */
+export function buildCardWithWarnings(params: BuildCardParams): {
+	card: AgentCard;
+	warnings: AgentCardMetadataWarning[];
+} {
+	const declaredExtensions = new Set(
+		(params.extensions ?? []).map((extension) => extension.uri),
+	);
+	const typed = parseAgentCardMetadata(params, declaredExtensions);
+	const hasTypedMetadata =
+		typed.skills !== undefined || typed.extensions !== undefined;
 	return {
-		v: 1,
-		org: params.org,
-		npub: toNpub(params.pubkey),
-		nip05: params.nip05 ?? null,
-		relays: params.relays,
-		capabilities: params.capabilities,
-		payloadTypes: params.payloadTypes,
-		encryption: params.encryption ?? ["nip44"],
-		version: CARD_VERSION,
+		card: {
+			v: 1,
+			org: params.org,
+			npub: toNpub(params.pubkey),
+			nip05: params.nip05 ?? null,
+			relays: params.relays,
+			capabilities: params.capabilities,
+			payloadTypes: params.payloadTypes,
+			encryption: params.encryption ?? ["nip44"],
+			version: hasTypedMetadata ? TYPED_CARD_VERSION : CARD_VERSION,
+			...(typed.skills === undefined ? {} : { skills: typed.skills }),
+			...(typed.extensions === undefined
+				? {}
+				: { extensions: typed.extensions }),
+		},
+		warnings: typed.warnings ?? [],
 	};
 }
 
@@ -94,15 +134,27 @@ export function signRelayListEvent(
 	});
 }
 
+/** Peer relays plus the public addresses they were vetted against. */
+export interface ResolvedPeerRelays {
+	relays: string[];
+	/** hostname → public addresses from the SSRF guard. A caller dialing through
+	 * a remote-DNS SOCKS proxy must pin these; otherwise the proxy can resolve
+	 * the hostname again to a tailnet/private address (DNS rebinding). */
+	pins: Map<string, string[]>;
+}
+
 /** Resolve a peer's advertised relays (NIP-65). SSRF-guarded (public `wss://`)
- * and capped, since each becomes an outbound dial. */
-export async function resolvePeerRelays(
+ * and capped, since each becomes an outbound dial. Also returns the addresses
+ * the guard approved, so a proxied transport can avoid a second DNS lookup. */
+export async function resolvePeerRelaysWithPins(
 	pubkey: string,
 	relays: string[],
 	signer?: AgxSigner,
-): Promise<string[]> {
+	ws?: WebSocketImpl,
+): Promise<ResolvedPeerRelays> {
+	const empty = { relays: [] as string[], pins: new Map<string, string[]>() };
 	if (relays.length === 0) {
-		return [];
+		return empty;
 	}
 	const events = await fetchByAuthor({
 		relays,
@@ -110,10 +162,11 @@ export async function resolvePeerRelays(
 		kinds: [RELAY_LIST_KIND],
 		limit: 1,
 		signer,
+		ws,
 	});
 	const latest = events[0];
 	if (!latest) {
-		return [];
+		return empty;
 	}
 	// Dedupe + CAP the candidate set BEFORE the guard, so a card advertising
 	// thousands of failing `r` tags can't fan out into thousands of DNS lookups.
@@ -130,30 +183,48 @@ export async function resolvePeerRelays(
 		}
 	}
 	const safe: string[] = [];
+	const pins = new Map<string, string[]>();
 	for (const url of candidates) {
 		if (safe.length >= MAX_PEER_RELAYS) {
 			break;
 		}
 		const check = await assertPublicUrl(url, { protocols: ["wss:"] });
-		if (check.ok) {
-			safe.push(url);
+		if (!check.ok || !check.addresses?.length) {
+			continue;
 		}
+		safe.push(url);
+		let host: string;
+		try {
+			host = new URL(url).hostname.toLowerCase();
+		} catch {
+			// assertPublicUrl already parsed it; this is only a defensive guard.
+			continue;
+		}
+		const existing = pins.get(host);
+		pins.set(host, existing ? [...existing, ...check.addresses] : check.addresses);
 	}
-	return safe;
+	return { relays: safe, pins };
+}
+
+/** Resolve only the URLs. Kept for callers that do not dial through a proxy. */
+export async function resolvePeerRelays(
+	pubkey: string,
+	relays: string[],
+	signer?: AgxSigner,
+	ws?: WebSocketImpl,
+): Promise<string[]> {
+	return (await resolvePeerRelaysWithPins(pubkey, relays, signer, ws)).relays;
 }
 
 /** A peer's Agent Card, as {@link resolvePeerCard} returns it. */
-export interface PeerCard {
-	displayName: string | null;
-	capabilities: string[];
-	nip05: string | null;
-}
+export type PeerCard = AgxPeerCard;
 
 /** Resolve a peer's Agent Card. Best-effort; null when none/malformed. */
 export async function resolvePeerCard(
 	pubkey: string,
 	relays: string[],
 	signer?: AgxSigner,
+	ws?: WebSocketImpl,
 ): Promise<PeerCard | null> {
 	if (relays.length === 0) {
 		return null;
@@ -164,6 +235,7 @@ export async function resolvePeerCard(
 		kinds: [CARD_KIND],
 		limit: 1,
 		signer,
+		ws,
 	});
 	return parsePeerCard(events[0]);
 }
@@ -178,6 +250,7 @@ export async function resolvePeerCardWithStatus(
 	pubkey: string,
 	relays: string[],
 	signer?: AgxSigner,
+	ws?: WebSocketImpl,
 ): Promise<{ card: PeerCard | null; reachable: boolean }> {
 	if (relays.length === 0) {
 		return { card: null, reachable: false };
@@ -188,11 +261,15 @@ export async function resolvePeerCardWithStatus(
 		kinds: [CARD_KIND],
 		limit: 1,
 		signer,
+		ws,
 	});
 	return { card: parsePeerCard(events[0]), reachable: answered > 0 };
 }
 
-function parsePeerCard(latest: Event | undefined): PeerCard | null {
+/** Parse a card EVENT (kind 11337) into a {@link PeerCard}. Null when absent
+ * or malformed. Exported for the capability scan (dispatch by kind needs the
+ * same validated parsing a per-author lookup uses). */
+export function parsePeerCard(latest: Event | undefined): PeerCard | null {
 	if (!latest) {
 		return null;
 	}
@@ -210,10 +287,18 @@ function parsePeerCard(latest: Event | undefined): PeerCard | null {
 		return null;
 	}
 	const c = parsed.data;
+	const typed = parseAgentCardMetadata(raw);
 	return {
 		displayName: c.org ? c.org.slice(0, 120) : null,
 		capabilities: c.capabilities ?? [],
 		nip05: c.nip05 ?? null,
+		...(typed.skills === undefined ? {} : { skills: typed.skills }),
+		...(typed.extensions === undefined
+			? {}
+			: { extensions: typed.extensions }),
+		...(typed.warnings === undefined
+			? {}
+			: { typedMetadataWarnings: typed.warnings }),
 	};
 }
 
@@ -226,6 +311,7 @@ export async function resolveNip05(params: {
 	pubkey: string;
 	relays: string[];
 	signer?: AgxSigner;
+	ws?: WebSocketImpl;
 }): Promise<{
 	nip05: string;
 	nip05Domain: string;
@@ -235,6 +321,7 @@ export async function resolveNip05(params: {
 		params.pubkey,
 		params.relays,
 		params.signer,
+		params.ws,
 	);
 	const claimed = card?.nip05;
 	if (!claimed) {

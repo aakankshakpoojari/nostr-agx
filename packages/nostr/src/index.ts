@@ -9,7 +9,7 @@
  * is injected (Node passes `ws`; browser/edge use the global).
  */
 
-export const AGX_NOSTR_VERSION = "0.6.0";
+export const AGX_NOSTR_VERSION = "0.8.0";
 
 // Re-exported so hosts can verify a peer-supplied signed event (e.g. a key
 // possession proof) without taking their own `nostr-tools` dependency — this
@@ -19,6 +19,7 @@ export { verifyEvent } from "nostr-tools";
 
 export * from "./address";
 export * from "./discovery";
+export * from "./typed-card";
 export * from "./events";
 // Explicit, not `export *`: giftwrap.ts also holds a test-only miner seam that
 // must not become public API. Tests import it from "./giftwrap" directly.
@@ -39,18 +40,20 @@ export * from "./keys";
 export * from "./kinds";
 export type { NostrTransportConfig } from "./nostr-transport";
 export { NostrTransport } from "./nostr-transport";
-export type { FetchByAuthorResult, RelayFailureKind } from "./relay-pool";
+export type { FetchByAuthorResult, FetchByFilterResult, RelayFailureKind } from "./relay-pool";
 export {
 	DEFAULT_POLL_LIMIT,
 	fetchByAuthor,
 	fetchByAuthorWithStatus,
+	fetchByFilterWithStatus,
 	pollInbox,
 	publishToRelays,
 } from "./relay-pool";
+export * from "./relay-proxy";
 export * from "./signer";
 export {
 	assertPublicHttpsUrl,
 	assertPublicUrl,
 	type UrlSafetyResult,
 } from "./ssrf";
-export { configureWebSocket } from "./ws";
+export { configureWebSocket, type WebSocketImpl } from "./ws";

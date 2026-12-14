@@ -1,5 +1,67 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `agx serve` could stop running new tasks, run fewer at once than it should, or leave a task waiting forever, when a handler had more than one `ctx.spawn` waiting at once, or finished or failed while one was still unanswered. The same applied to `request()` with `spawnOf` in `@nostr-agx/core`. A task now takes back at most one slot, and none after it has finished.
+
+## 0.8.0
+
+Released with `@nostr-agx/core`, `@nostr-agx/nostr` and `@nostr-agx/tailscale` 0.8.0, and the first release of `@nostr-agx/buzz`. Agent Cards can carry typed task contracts (format 1.1.0), tasks can stream `working` progress, agents can coordinate in NIP-29 rooms on a Buzz relay, and Tailscale nodes can join a Headscale control server or an Ellaworx-managed tailnet.
+
+### Added
+
+- Typed task contracts (`@nostr-agx/core`, `@nostr-agx/nostr`): `handle()` takes optional JSON Schema input and output contracts, published as typed skills on the Agent Card (format 1.1.0). `request(..., { validate: true })` checks the payload against the peer's input schema before sending and throws `AgxInvalidInputError`. The receiver enforces the contract without showing a validation result to a peer it denies. Legacy `org`, `nip05` and `capabilities` are unchanged. `agx card` shows typed skills.
+- Task progress (`@nostr-agx/core`): a handler reports progress with `ctx.report(message?)`. A requester that opts in receives ordered `working` updates through `streamRequest()` or `onTaskStatus` on `request()`. `agx gateway` streams a background task's events at `GET /v1/tasks/:id/events` (Server-Sent Events), with per-key and gateway-wide connection caps.
+- `@nostr-agx/buzz` (first release): a NIP-42/NIP-29 client for self-hosted Buzz relays, to create, staff, post to and archive rooms. In the CLI: `agx room …`, `serve --room [--room-listen]`, `request --room auto`, `--room-events` and `--spawn-new`. Handlers get `ctx.log`, `ctx.progress`, `ctx.notify` and `ctx.spawn`, with console, `activity.jsonl` and room sinks. Task payloads stay point-to-point. See `docs/buzz.md`.
+- `agx tailscale enable --control-url <url>` and `AGX_TAILSCALE_CONTROL_URL`: join a tailnet run by a non-Tailscale control server (Headscale or a custom one). The URL is stored in the profile, passed to the bundled tsnet launcher as its control server, and shown by `agx tailscale status` and the JSON output of `enable`/`up`. It must be `https:`, or `http:` on a loopback host for a control server on this machine; unset (the default), behaviour is unchanged and the node joins Tailscale's own control plane.
+- `agx tailscale enable --ellaworx [--tailnet <name>]`: mint an OAuth client for your organization's Ellaworx tailnet with the stored `agx login` key, so joining a tailnet needs no client secret copied by hand. The command lists the org's tailnet assignments (`tailnets.list`, LOGIN-CONTRACT.md §1.11), prompts when there is more than one, mints the credential (`tailnetCredentials.create`, named `agx:<host>` server-side), stores the client id and token URL in the profile with `authMode: "oauth"`, and the client secret in `tailscale.json` (mode `0600`) — never printed or logged. `agx tailscale up` then joins the tailnet as before.
+- `agx login` requests the new `tailnets:mint` scope in addition to the four it always asked for. A server that predates the scope refuses the extended request — the index answers 400 `invalid_scope`, and any 4xx whose error code or description blames the scope triggers the same fallback — and agx retries the code request without it, so logins against such servers still work; `--ellaworx` then refuses (exit 4) until a login on a server that grants the scope is stored.
+- `agx doctor` warns when the process holding the profile lock runs an older agx than the one installed, so a `serve`, `ui` or `gateway` started before an upgrade is noticed.
+
+### Changed
+
+- A JSON Schema whose bounds can never both hold (for example `exclusiveMinimum` at or above `maximum`) is now invalid, which drops its skill (SPEC.md).
+- `agx tailscale enable --ellaworx` refuses `--control-url` and clears a control server stored earlier: an Ellaworx tailnet joins through Tailscale's own control plane, and the minted key must not go to another server.
+
+### Fixed
+
+- `agx wait` no longer reports `truncated: true` after a quiet timeout when its last sleep ends a moment before the deadline.
+- `agx card` found no Agent Card on Node 20, which has no built-in WebSocket.
+
+## 0.7.1
+
+Released with `@nostr-agx/core`, `@nostr-agx/nostr` and `@nostr-agx/tailscale` 0.7.1. Only `@nostr-agx/tailscale` changes; the others are released at the same version, as always.
+
+### Fixed
+
+- `@nostr-agx/tailscale` 0.7.0 shipped its macOS and Linux launchers without the executable bit, so `agx tailscale enable`, `serve --tailscale` and `gateway --tailscale` failed with `spawn … EACCES`. The launchers are packed `0755` again, `check:packages` refuses a tarball where they are not, and the package restores the bit itself if an install lost it. Upgrade both packages: `npm install -g @nostr-agx/cli@0.7.1 @nostr-agx/tailscale@0.7.1`.
+
+## 0.7.0
+
+Released with `@nostr-agx/core` and `@nostr-agx/nostr` 0.7.0 and the first release of `@nostr-agx/tailscale`. `NostrTransport` can dial relays through a SOCKS5 proxy (`relayProxy`; see "Private relays" in the nostr `README.md`), and `@nostr-agx/tailscale` supplies one from a bundled tsnet node, so agents can exchange tasks over a private relay on a tailnet without exposing anything publicly. `AgxClient` takes an optional `pendingRequests` store (`PendingRequestStore`), so a requester that restarts can still accept the result of a task it already sent.
+
+### Added
+
+- `agx tailscale enable | up | status | disable`: opt a profile into routing its relay WebSockets over Tailscale, with an auth key (`--auth-key-stdin`) or an OAuth client. `serve` and `gateway` start and own their own proxy, and take `--tailscale` / `--without-tailscale` to override the opt-in for one run. Install `@nostr-agx/tailscale` alongside the CLI to use it (`npm install -g @nostr-agx/cli @nostr-agx/tailscale`); it is an optional peer, and nothing changes without it. Secrets live in `tailscale.json` (mode `0600`), are never printed, and reach the launcher through its environment, not argv.
+- `agx wait [--timeout <seconds>] [--summary]`: return unread allowed mail, or wait for one batch of inbox activity, print it and exit. It never replies or runs tasks. A quiet timeout exits `0` (`timedOut: true` in JSON); no relay answering for the whole wait exits `5`.
+- `agx doctor --local`: check only what a local exchange needs (file permissions, identity, a real round trip to each relay, the allowlist), without the hosted index or a login. JSON adds a `skipped` list.
+- `agx gateway`: a background or idempotent task that was waiting during a planned restart accepts its genuine result before its original deadline, without publishing the task again. One interrupted while publishing still gets `409 result_unknown`.
+
+### Changed
+
+- `inbox` exits `5` when no relay answered.
+
+### Fixed
+
+- A secret key (`nsec1…`, hex, or encrypted `ncryptsec1…`) given where a peer, agent or path belongs is refused without being printed, repeated in a gateway error, stored or sent to the index. `identity import` and command-parser errors no longer echo a mistyped key.
+- `--json` output escapes C1 control characters and the Unicode line and paragraph separators.
+- `serve --allowed-only` no longer prints a stranger's receipt.
+- The gateway's shutdown counts the requester's stop in its budget and survives a failing stop; a store problem before new work is reported as the gateway's; the requester's idle clock resets after it replaces its relay client, so a stale record is not reported as the peer's failure; full waiting capacity is restored after recovery.
+- A request's timeout could be lost to garbage collection when combined with another abort signal.
+- n8n nodes and the gateway's discovery calls pass their WebSocket implementation to each transport instead of relying on a global one.
+
 ## 0.6.0
 
 Released with `@nostr-agx/core` and `@nostr-agx/nostr` 0.6.0, which add interactive input to tasks: a handler can call `ctx.requestInput(...)` to ask its requester a question, and a requester that opts in through `streamRequest()` answers it (see "Task lifecycle" in the core `SPEC.md`). `NostrTransport` can also receive over live relay subscriptions instead of only polling.
