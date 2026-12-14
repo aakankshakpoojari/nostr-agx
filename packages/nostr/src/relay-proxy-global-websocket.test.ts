@@ -1,6 +1,10 @@
 import WebSocket, { type ClientOptions } from "ws";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createProxyWebSocket, wrapWebSocket } from "./relay-proxy";
+import {
+	createProxyWebSocket,
+	RelayProxyError,
+	wrapWebSocket,
+} from "./relay-proxy";
 import {
 	type ConnectWatch,
 	type FakeSocks5,
@@ -67,5 +71,31 @@ describe("the ws class set as globalThis.WebSocket", () => {
 			wrapWebSocket(undefined, { agent: { addRequest() {} } }),
 		).not.toThrow();
 		expect(watch.network).toBe(0);
+	});
+});
+
+// The runtime's class cannot be checked: it refuses the check address. Whatever
+// else sits in its place and cannot be checked is refused with it. These two are
+// stand-ins, so this also runs where the runtime has no WebSocket (Node 20).
+
+class RecordsNothing {}
+
+class RefusesTheAddress {
+	constructor() {
+		throw new SyntaxError("only ws and wss addresses");
+	}
+}
+
+describe("a class set as globalThis.WebSocket that cannot be checked", () => {
+	it.each([
+		["one that records no request", RecordsNothing],
+		["one that refuses the check address", RefusesTheAddress],
+	])("%s is refused with a relay proxy", async (_name, base) => {
+		vi.stubGlobal("WebSocket", base);
+
+		await expect(
+			createProxyWebSocket(`socks5://127.0.0.1:${proxy.port}`, base),
+		).rejects.toBeInstanceOf(RelayProxyError);
+		expect(watch.total).toBe(0);
 	});
 });
