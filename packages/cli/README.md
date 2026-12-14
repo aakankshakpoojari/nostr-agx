@@ -530,7 +530,9 @@ hook for untagged prose typed by a human in Buzz (its own posts, status lines an
 addressed elsewhere are ignored). Return `{ text, status?, to? }` to post a reply —
 addressed to the sender, tagged `status: "agent"` — or `undefined` to post nothing.
 `room.message` is never advertised as a task capability. Each serve posts at most 20
-such replies.
+such replies. Messages already in the room when `serve` starts are neither printed nor
+answered. Each later message is handled once, including one posted while the
+connection was down.
 
 Setup, demo scripts and the interconnection guide: [`docs/buzz.md`](../../docs/buzz.md).
 
@@ -947,6 +949,18 @@ A process that was already running keeps its old code after an upgrade.
 holding the profile (`serve`, `ui` or `gateway`, say) is an older agx than the
 `agx` you run `doctor` with, or did not record its version. Check that the pid
 it names is an agx, then restart it with that same `agx`.
+
+The same goes for a relay. `agx relay` answers a plain HTTP request that asks
+for `application/nostr+json` (NIP-11) with its `software` and `version`. It
+leaves out the `Access-Control-*` headers NIP-11 asks for, so a page on another
+site cannot read the answer; a page that rebinds its DNS name to this machine
+still can, until the relay checks `Host`. For each
+`ws://` relay in your profile that runs on this machine and passed the probe,
+`doctor` asks, and warns when the relay is an older agx. It also warns when
+nothing at all comes back within 2 seconds: an `agx relay` from before this
+answer existed does that, and so does any other relay that leaves such a request
+open without answering it. A relay that answers with a status other than 200
+(`426 Upgrade Required`, say), or closes the connection instead, is not reported.
 
 ### Only the local exchange: `agx doctor --local`
 

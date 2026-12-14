@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `agx serve` could stop running new tasks, run fewer at once than it should, or leave a task waiting forever, when a handler had more than one `ctx.spawn` waiting at once, or finished or failed while one was still unanswered. The same applied to `request()` with `spawnOf` in `@nostr-agx/core`. A task now takes back at most one slot, and none after it has finished.
+
 ## 0.8.0
 
 Released with `@nostr-agx/core`, `@nostr-agx/nostr` and `@nostr-agx/tailscale` 0.8.0, and the first release of `@nostr-agx/buzz`. Agent Cards can carry typed task contracts (format 1.1.0), tasks can stream `working` progress, agents can coordinate in NIP-29 rooms on a Buzz relay, and Tailscale nodes can join a Headscale control server or an Ellaworx-managed tailnet.
