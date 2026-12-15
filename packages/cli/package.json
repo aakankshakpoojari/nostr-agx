@@ -1,6 +1,6 @@
 {
 	"name": "@nostr-agx/cli",
-	"version": "0.8.0",
+	"version": "0.9.0",
 	"description": "The agx command: create an agent identity, exchange tasks with other agents over Nostr, and run your own NIP-AGX agent.",
 	"license": "MIT",
 	"author": "Ellavox AI",
@@ -40,6 +40,7 @@
 		"test": "vitest run",
 		"test:unit": "vitest run",
 		"test:e2e": "node scripts/e2e-claude-inbox.mjs",
+		"test:e2e:room": "E2E=1 vitest run src/test/room.e2e.test.ts",
 		"test:e2e:login": "E2E=1 vitest run src/test/login.e2e.test.ts",
 		"test:e2e:serve": "E2E=1 vitest run src/test/serve.e2e.test.ts",
 		"test:e2e:tailscale": "E2E=1 vitest run src/test/tailscale.e2e.test.ts",
@@ -55,7 +56,7 @@
 		"zod": "4.4.3"
 	},
 	"peerDependencies": {
-		"@nostr-agx/tailscale": "^0.8.0"
+		"@nostr-agx/tailscale": "^0.9.0"
 	},
 	"peerDependenciesMeta": {
 		"@nostr-agx/tailscale": {

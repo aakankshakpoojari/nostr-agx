@@ -1,3 +1,26 @@
+/*
+ * Marks that let the client recognise AgxPublicError and AgxTaskDeclined made by
+ * another copy of this package. `Symbol.for` keys are shared by the whole
+ * runtime, so every copy gets the same symbol. The mark sits on the class
+ * prototype, not on each instance: copying an error's own properties onto
+ * another object (`Object.assign`, `{...err}`) does not copy it, and subclasses
+ * inherit it.
+ */
+const PUBLIC_ERROR_MARK = Symbol.for("@nostr-agx/core:AgxPublicError");
+const TASK_DECLINED_MARK = Symbol.for("@nostr-agx/core:AgxTaskDeclined");
+
+function mark(cls: { prototype: object }, key: symbol): void {
+	Object.defineProperty(cls.prototype, key, { value: true });
+}
+
+function hasMark(value: unknown, key: symbol): boolean {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		(value as Record<symbol, unknown>)[key] === true
+	);
+}
+
 /**
  * A task-handler error whose message is SAFE to send across the trust boundary to
  * the requesting peer. By default a thrown handler error is reported to the peer
@@ -13,10 +36,25 @@
  *   });
  */
 export class AgxPublicError extends Error {
+	static {
+		mark(this, PUBLIC_ERROR_MARK);
+	}
 	constructor(message: string) {
 		super(message);
 		this.name = "AgxPublicError";
 	}
+}
+
+/**
+ * Whether `value` is an {@link AgxPublicError}, from this copy of
+ * `@nostr-agx/core` or another one. A handler loaded from its own install
+ * (`agx serve --handler x.mjs`) imports a different copy of the class than the
+ * client that runs it, and `instanceof` does not match across copies. Only the
+ * class, or code that sets this registry key on purpose, carries the mark, so
+ * an error merely NAMED "AgxPublicError" is not one.
+ */
+export function isAgxPublicError(value: unknown): value is AgxPublicError {
+	return value instanceof AgxPublicError || hasMark(value, PUBLIC_ERROR_MARK);
 }
 
 /**
@@ -54,10 +92,21 @@ export class AgxInvalidInputError extends Error {
  * decline only a task something else will answer.
  */
 export class AgxTaskDeclined extends Error {
+	static {
+		mark(this, TASK_DECLINED_MARK);
+	}
 	constructor(reason = "task declined") {
 		super(reason);
 		this.name = "AgxTaskDeclined";
 	}
+}
+
+/**
+ * Whether `value` is an {@link AgxTaskDeclined}, from this copy of
+ * `@nostr-agx/core` or another one (see {@link isAgxPublicError}).
+ */
+export function isAgxTaskDeclined(value: unknown): value is AgxTaskDeclined {
+	return value instanceof AgxTaskDeclined || hasMark(value, TASK_DECLINED_MARK);
 }
 
 /**
