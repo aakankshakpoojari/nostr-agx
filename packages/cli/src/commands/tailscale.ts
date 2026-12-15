@@ -642,13 +642,15 @@ export async function tailscaleDisableCommand(
 	options: TailscaleDisableOptions,
 ): Promise<void> {
 	const profileName = resolveProfileName(options.profile);
+	// The profile is switched off first. If it cannot be (config.json is not valid, or another command
+	// keeps the config lock) this stops here, and the stored secret is still there.
+	const next = updateProfile(profileName, (profile) => ({
+		tailscale: { ...profile.tailscale, enabled: false },
+	}));
 	let forgot = false;
 	if (options.forget) {
 		forgot = forgetTailscaleSecret(profileName);
 	}
-	const next = updateProfile(profileName, (profile) => ({
-		tailscale: { ...profile.tailscale, enabled: false },
-	}));
 	heading("agx tailscale disable");
 	kv("profile", profileName);
 	kv("opted in", "no");
