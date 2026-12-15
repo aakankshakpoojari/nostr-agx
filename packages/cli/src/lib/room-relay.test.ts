@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { mintOwnerAttestation } from "@nostr-agx/buzz";
 import { type Profile, effectiveProfile, updateProfile } from "./config.js";
-import { resolveRoomEvents, resolveRoomKey, resolveRoomKeyText, resolveRoomSocket } from "./room-relay.js";
+import { resolveRoomEvents, resolveRoomKey, resolveRoomKeyText, resolveRoomSocket, resolveVerifiedRoomAttestation } from "./room-relay.js";
 import { setTailscaleStarterForTests } from "./tailscale/index.js";
 import { sandbox } from "../test/helpers.js";
 
@@ -26,8 +27,7 @@ const HEX = "ab".repeat(32); // 32 bytes as 64 hex characters
 const BASE64 = Buffer.from(new Uint8Array(32).fill(7)).toString("base64");
 
 describe("resolveRoomKeyText", () => {
-	it("resolves the same precedence as resolveRoomKey, as the raw text the spawn provider carries to the child's environment", () => {
-		const profileKey = "44".repeat(32);
+	it("resolves the same precedence as resolveRoomKey, as the raw text the spawn provider carries to the child's environment", () => {		const profileKey = "44".repeat(32);
 		// Flag wins.
 		process.env.AGX_ROOM_KEY = "55".repeat(32);
 		expect(resolveRoomKeyText("66".repeat(32), { roomKey: profileKey } as Profile)).toBe("66".repeat(32));
@@ -180,5 +180,26 @@ describe("resolveRoomSocket", () => {
 		const profile = { ...base, tailscale: { ...base.tailscale, enabled: true } };
 		const { wsImpl } = await resolveRoomSocket("default", profile, { withoutTailscale: true });
 		expect(wsImpl).toBeUndefined();
+	});
+});
+
+describe("resolveVerifiedRoomAttestation", () => {
+	const agent = "11".repeat(32);
+	const ownerSecret = "22".repeat(32);
+
+	it("accepts an attestation minted for THIS profile's key", () => {
+		const att = mintOwnerAttestation(agent, ownerSecret, "kind=9");
+		expect(resolveVerifiedRoomAttestation({ roomAttestation: att } as Profile, agent)).toEqual(att);
+	});
+
+	it("refuses one minted for another profile's key, with the re-mint remediation", () => {
+		const att = mintOwnerAttestation("33".repeat(32), ownerSecret);
+		expect(() => resolveVerifiedRoomAttestation({ roomAttestation: att } as Profile, agent)).toThrow(
+			/does not verify for this profile's key/,
+		);
+	});
+
+	it("a profile without an attestation resolves to undefined", () => {
+		expect(resolveVerifiedRoomAttestation({ roomAttestation: null } as Profile, agent)).toBeUndefined();
 	});
 });

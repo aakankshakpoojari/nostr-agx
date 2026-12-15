@@ -39,7 +39,7 @@ import {
 	type ActivitySink,
 	type HandlerActivityContext,
 } from "../lib/activity.js";
-import { loadRoomCa, resolveRoomAttestation, resolveRoomEvents, resolveRoomKey, resolveRoomKeyText, resolveRoomRelayUrl } from "../lib/room-relay.js";
+import { loadRoomCa, resolveVerifiedRoomAttestation, resolveRoomEvents, resolveRoomKey, resolveRoomKeyText, resolveRoomRelayUrl } from "../lib/room-relay.js";
 import {
 	capabilitiesToServe,
 	noTasksConflicts,
@@ -394,7 +394,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	const boundReporters: { capability?: string; room: string; reporter: RoomStatusReporter }[] = [];
 	if (options.room) {
 		const roomRelayUrl = resolveRoomRelayUrl(options.roomRelay, profile);
-		const ownerAttestation = resolveRoomAttestation(profile);
+		const ownerAttestation = resolveVerifiedRoomAttestation(profile, identity.publicKey);
 		roomClient = new BuzzClient({
 			url: roomRelayUrl,
 			signer: identity.signer,
@@ -446,7 +446,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 					ca: loadRoomCa(options.roomCa, profile),
 					roomCipher: resolveRoomKey(options.roomKey, profile),
 					pubkey: identity.publicKey,
-					ownerAttestation: resolveRoomAttestation(profile),
+					ownerAttestation: resolveVerifiedRoomAttestation(profile, identity.publicKey),
 					wsImpl: transport.webSocket,
 				});
 				roomClients.push(bindingClient);
