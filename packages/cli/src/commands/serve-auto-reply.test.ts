@@ -90,4 +90,11 @@ describe("agx serve --max-auto-depth", () => {
 			expect(run.stderr).toContain("--max-auto-depth");
 		}
 	}, 60_000);
+
+	it("does not repeat the refused value back", async () => {
+		const run = await agx("serve", "--once", "--no-tasks", "--max-auto-depth", "not-a-depth-xyz");
+
+		expect(run.code).toBe(2);
+		expect(run.stdout + run.stderr).not.toContain("not-a-depth-xyz");
+	}, 60_000);
 });

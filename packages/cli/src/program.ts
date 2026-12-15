@@ -645,7 +645,7 @@ export function buildProgram(): Command {
 		)
 		.option(
 			"--max-auto-depth <n>",
-			"stop auto-replying once a conversation reaches this automated-reply depth (0-255; 0 never auto-replies)",
+			"stop auto-replying once a conversation reaches this automated-reply depth (0-255; 0 never auto-replies to a direct message)",
 			"4",
 		)
 		.option("--reply-text <text>", "fixed reply body")

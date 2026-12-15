@@ -473,10 +473,12 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		onError: (error) => warn(`A message could not be stored and will be retried: ${error instanceof Error ? error.message : String(error)}`),
 	});
 	const stats = { ...state.stats };
-	/** The local bounds the SPEC requires alongside the sender-declared depth:
-	 * automated replies per conversation AND per peer, for the process's
-	 * lifetime. The same guard the gateway uses; per peer is the half a peer
-	 * cannot reset by opening a new conversation for every message. */
+	/** The local bounds the SPEC requires alongside the sender-declared depth on
+	 * automated replies to direct messages: per conversation for the process's
+	 * lifetime, and per peer in any rolling hour. The same guard the gateway
+	 * uses; per peer is the half a peer cannot reset by opening a new
+	 * conversation for every message. Counts are in memory, so each serve
+	 * process (each `--once` run) starts them over. */
 	const autoReplies = new AutoReplyGuard();
 	const autoReplyLimits: AutoReplyLimits = { ...DEFAULT_AUTO_REPLY_LIMITS, maxDepth: maxAutoDepth };
 
@@ -609,7 +611,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 				autoReplyLimits,
 			);
 			if (admission.refused !== null) {
-				say(kleur.yellow(`       no reply sent: ${admission.refused}`));
+				say(kleur.yellow(`       ${admission.refused.replace(/\.$/, "")} — no reply sent.`));
 				return;
 			}
 
@@ -619,8 +621,9 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			// The inbound `contextId` is reused, never minted. A fresh one makes the
 			// published event and the peer's filed thread row disagree, forking the
 			// conversation — which reads as a bug in the platform, not in the demo.
-			const res = await transport
-				.publishMessage(msg.from, {
+			let res: Awaited<ReturnType<typeof transport.publishMessage>>;
+			try {
+				res = await transport.publishMessage(msg.from, {
 					text,
 					subject: msg.subject ? `Re: ${msg.subject}` : null,
 					contextId: msg.contextId,
@@ -629,11 +632,11 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 					// that honours the ceiling will stop; one that does not is bounded by
 					// the per-conversation and per-peer caps above.
 					autoDepth: depth + 1,
-				})
-				.catch((error: unknown) => {
-					admission.release();
-					throw error;
 				});
+			} catch (error) {
+				admission.release();
+				throw error;
+			}
 			if (res.ok) {
 				stats.replied += 1;
 				say(
