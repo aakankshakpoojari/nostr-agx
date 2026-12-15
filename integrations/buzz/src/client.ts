@@ -1,8 +1,11 @@
 import type { AgxLogger } from "@nostr-agx/core";
-import { type AgxSigner } from "@nostr-agx/nostr";
+import { type AgxSigner, type UnwrappedRumor } from "@nostr-agx/nostr";
 import { type Event, type EventTemplate, type Filter, getEventHash, verifyEvent } from "nostr-tools";
 import WebSocket from "ws";
 import type { RoomCipher } from "./cipher.js";
+import { decodeRoomKey } from "./cipher.js";
+import { openKeyShareRumor } from "./key-share.js";
+import { RoomKeyring, roomKeyringFromEntries } from "./keyring.js";
 import { attestationAuthTag, type OwnerAttestation } from "./owner-attestation.js";
 
 /**
@@ -100,6 +103,54 @@ export interface BuzzClientOptions {
 	 * no per-agent admission at the relay, room staffing governs the rest.
 	 * Reused on every (re)connect. */
 	ownerAttestation?: OwnerAttestation;
+	/**
+	 * Per-room key-share ingestion over the host's 1:1 transport (AGX room
+	 * collaboration). The transport is injected, and stays agnostic: it only
+	 * reports every gift-wrap rumor that opened for this identity but did not
+	 * route as a message or a receipt (`NostrTransport.onGiftWrap`); THIS
+	 * client owns the format and the policy — recognize the key share, refuse
+	 * senders outside the allowlist, arm the key live, and hand the decision
+	 * to the host for durable storage. Sealed with `seed`, the client also
+	 * replaces `roomCipher` with its own live {@link RoomKeyring}, so an
+	 * imported (or rotated) key takes effect on the next body without a
+	 * reconnect.
+	 */
+	giftWraps?: {
+		/** The injected transport — anything with the transport's generic
+		 * `onGiftWrap(handler)` hook. */
+		source: GiftWrapSource;
+		/** Hex pubkeys whose key shares THIS client accepts (default-deny). */
+		allowlist: string[];
+		/** This client's existing per-room keys, room id → hex/base64 — the
+		 * seed the live keyring starts from. */
+		seed?: Record<string, string>;
+		/** A share was decided on: accepted (`changed` = the room's seal key
+		 * actually changed) or refused. The HOST persists; key material stays
+		 * out of the callback unless the host asks for it. */
+		onShare?: (decision: {
+			accepted: boolean;
+			changed: boolean;
+			from: string;
+			room: string;
+			/** 64-hex — what was accepted (refusals carry no key). */
+			key?: string;
+			wrapId: string;
+			reason?: string;
+		}) => void | Promise<void>;
+	};
+}
+
+/** A synchronous or asynchronous unsubscribe, as the transport's
+ * `onGiftWrap` hook returns. */
+export type Unsubscribe = () => void;
+
+/** The transport-side hook a key-share-ingesting client needs: the host's
+ * 1:1 transport (`NostrTransport`) implements it with `onGiftWrap`. Kept as a
+ * structural interface — the Buzz client does not import the transport. */
+export interface GiftWrapSource {
+	onGiftWrap(
+		handler: (unwrapped: UnwrappedRumor) => boolean | Promise<boolean>,
+	): Unsubscribe | Promise<Unsubscribe>;
 }
 
 type SocketLike = {
@@ -212,7 +263,8 @@ export class BuzzClient {
 	readonly url: string;
 	/** The room cipher, when this client was built with one. Read by the room
 	 * layer (`room.ts`); see {@link BuzzClientOptions.roomCipher}. */
-	readonly roomCipher: RoomCipher | undefined;
+	/** The room's cipher, swappable live (see {@link setRoomCipher}). */
+	roomCipher: RoomCipher | undefined;
 	/** The signer's hex pubkey, when provided (see BuzzClientOptions.pubkey). */
 	readonly pubkey: string | undefined;
 	private readonly signer: AgxSigner;
@@ -245,9 +297,26 @@ export class BuzzClient {
 	private reconnectAttempts = 0;
 	private reconnectTimer: NodeJS.Timeout | null = null;
 
+	/** The live keyring behind gift-wrap ingestion (`giftWraps` option). */
+	private keyring?: RoomKeyring;
+	private giftWraps?: BuzzClientOptions["giftWraps"];
+	private giftWrapUnsubscribe?: Unsubscribe | Promise<Unsubscribe>;
+
 	constructor(options: BuzzClientOptions) {
 		this.url = options.url;
-		this.roomCipher = options.roomCipher;
+		if (options.giftWraps) {
+			// Key-share ingestion owns the cipher: a live RoomKeyring seeded with
+			// the host's per-room keys, so an imported (or rotated) key arms
+			// itself — set() retains the outgoing key for decryption — and every
+			// later body seals under the current key. An EMPTY seed keeps the
+			// host's cipher until the first key arrives: a keyring with no key
+			// must not start sealing (every post would fail), it must wait.
+			this.keyring = roomKeyringFromEntries(options.giftWraps.seed ?? {});
+			this.roomCipher = this.keyring.size > 0 ? this.keyring : options.roomCipher;
+			this.giftWraps = options.giftWraps;
+		} else {
+			this.roomCipher = options.roomCipher;
+		}
 		this.pubkey = options.pubkey;
 		this.ownerAttestation = options.ownerAttestation;
 		this.signer = options.signer;
@@ -255,6 +324,92 @@ export class BuzzClient {
 		this.wsImpl = options.wsImpl ?? WebSocket;
 		this.ca = options.ca;
 		this.reconnectEnabled = options.reconnect !== false;
+		if (this.giftWraps) {
+			// Registered for the lifetime of the client: the injected transport
+			// reports every unrouted gift-wrap rumor; this client recognizes the
+			// key shares among them and claims them (the transport neither
+			// counts nor discards a claimed rumor).
+			this.giftWrapUnsubscribe = this.giftWraps.source.onGiftWrap((unwrapped) =>
+				this.onGiftWrapRumor(unwrapped),
+			);
+		}
+	}
+
+	/** One unrouted gift-wrap rumor from the injected transport. Returns true
+	 * (claims the rumor) when it was a key share — decided or refused. */
+	private async onGiftWrapRumor(unwrapped: UnwrappedRumor): Promise<boolean> {
+		const share = openKeyShareRumor(unwrapped);
+		if (!share || !this.giftWraps) {
+			return false;
+		}
+		const { allowlist, onShare } = this.giftWraps;
+		if (!allowlist.includes(share.from)) {
+			// Claimed and refused: this wrap is ours to decide on, and the
+			// decision is final — the host hears the refusal, never the key.
+			await onShare?.({
+				accepted: false,
+				changed: false,
+				from: share.from,
+				room: share.room,
+				wrapId: share.wrapId,
+				reason: `key share from a peer not on this client's allowlist (${share.from.slice(0, 8)}…) — dropped, never stored`,
+			});
+			return true;
+		}
+		let key: Uint8Array;
+		try {
+			key = decodeRoomKey(share.key);
+		} catch {
+			await onShare?.({
+				accepted: false,
+				changed: false,
+				from: share.from,
+				room: share.room,
+				wrapId: share.wrapId,
+				reason: "the share did not carry a valid room key",
+			});
+			return true;
+		}
+		// A stale re-delivery — an old share arriving again AFTER a rotation
+		// (nothing marks a live-claimed wrap seen across reconnects) — must
+		// not re-arm the retired key over the current one. It is acknowledged
+		// (claimed, already-armed) and dropped.
+		if (this.keyring?.isRetired(share.room, key)) {
+			await onShare?.({
+				accepted: true,
+				changed: false,
+				from: share.from,
+				room: share.room,
+				key: share.key,
+				wrapId: share.wrapId,
+			});
+			return true;
+		}
+		const changed = this.keyring?.set(share.room, key) ?? false;
+		// The keyring now holds a key: promote it to the live cipher (a no-op
+		// when it already is). `set` above re-armed the client with it either
+		// way — the next body seals under the current key.
+		this.roomCipher = this.keyring;
+		await onShare?.({
+			accepted: true,
+			changed,
+			from: share.from,
+			room: share.room,
+			key: share.key,
+			wrapId: share.wrapId,
+		});
+		return true;
+	}
+
+	/**
+	 * Swap the room cipher on a LIVE client — how a key rotation or a freshly
+	 * imported key share takes effect without reconnecting. The next body this
+	 * client seals or opens uses the new cipher; nothing in flight changes.
+	 * `undefined` disarms sealing (the room runs unsealed, warned at the room
+	 * layer).
+	 */
+	setRoomCipher(cipher: RoomCipher | undefined): void {
+		this.roomCipher = cipher;
 	}
 
 	/** Whether the current connection has answered the relay's challenge. */
@@ -631,6 +786,13 @@ export class BuzzClient {
 	/** Close the socket and stop reconnecting. Subscriptions are forgotten. */
 	close(): void {
 		this.closedByUser = true;
+		const unsubscribe = this.giftWrapUnsubscribe;
+		this.giftWrapUnsubscribe = undefined;
+		if (typeof unsubscribe === "function") {
+			unsubscribe();
+		} else {
+			void unsubscribe?.then((off) => off()).catch(() => undefined);
+		}
 		if (this.reconnectTimer) {
 			clearTimeout(this.reconnectTimer);
 			this.reconnectTimer = null;
