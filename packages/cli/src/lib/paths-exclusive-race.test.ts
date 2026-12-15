@@ -68,11 +68,13 @@ process.stdout.write(JSON.stringify({ index: Number(index), outcome }));
 
 beforeAll(() => {
 	work = mkdtempSync(join(tmpdir(), "agx-exclusive-race-"));
-	const source = readFileSync(fileURLToPath(new URL("./paths.ts", import.meta.url)), "utf8");
-	const { outputText } = ts.transpileModule(source, {
-		compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-	});
-	writeFileSync(join(work, "paths.mjs"), outputText);
+	const translate = (name: string) =>
+		ts.transpileModule(readFileSync(fileURLToPath(new URL(`./${name}.ts`, import.meta.url)), "utf8"), {
+			compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+		}).outputText;
+	// paths.ts imports ./errors.js, so the children get a translated copy of that file too.
+	writeFileSync(join(work, "paths.mjs"), translate("paths").replace('"./errors.js"', '"./errors.mjs"'));
+	writeFileSync(join(work, "errors.mjs"), translate("errors"));
 	writeFileSync(join(work, "child.mjs"), CHILD);
 });
 
