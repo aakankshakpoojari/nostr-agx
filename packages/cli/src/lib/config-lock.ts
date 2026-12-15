@@ -20,7 +20,11 @@ import { configPath, ensureDir } from "./paths.js";
 export const CONFIG_LOCK_WAIT_MS = 5_000;
 /** A lock file older than this is abandoned, whatever its pid says: the section it guards takes milliseconds. The age counts from when its owner started waiting for it, not from when it got it. */
 export const CONFIG_LOCK_STALE_MS = 30_000;
-/** A record that cannot be read is only judged abandoned once the file is this old. A lock is linked in whole, so a live holder's is never unreadable. */
+/**
+ * A record that cannot be read is only judged abandoned once the file is this old. Where hard links work a
+ * lock is linked in whole, so a live holder's is never unreadable; where they do not (see `put`) it is
+ * created empty and filled a moment later, and this age is what keeps anyone from taking it in between.
+ */
 export const CONFIG_LOCK_UNREADABLE_MS = 1_000;
 const POLL_MS = 10;
 
@@ -154,6 +158,27 @@ export function clearUnderBreaker(path: string, judged: LockRecord | null): void
 	}
 }
 
+/** The codes `link()` gives when the file system cannot make hard links at all: FAT, exFAT, some network mounts. */
+const NO_HARD_LINKS = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
+
+/**
+ * Put the lock at `path`, or fail with EEXIST when something is already there. Normally that is a hard
+ * link to `mine`, a file written beforehand, so the lock appears whole or not at all. A file system that
+ * cannot make hard links gets the lock created directly instead (`wx` also fails with EEXIST): it is
+ * empty for a moment before its record is written, which counts as unreadable for CONFIG_LOCK_UNREADABLE_MS
+ * and so is never taken from the process that is still writing it.
+ */
+function put(mine: string, path: string, record: string): void {
+	try {
+		linkSync(mine, path);
+	} catch (error) {
+		if (!NO_HARD_LINKS.has((error as NodeJS.ErrnoException).code ?? "")) {
+			throw error;
+		}
+		writeFileSync(path, record, { flag: "wx", mode: 0o600 });
+	}
+}
+
 const sleeper = new Int32Array(new SharedArrayBuffer(4));
 
 /** Block this thread for `ms`. `updateProfile` and its callers are synchronous, so the wait must be too. */
@@ -166,13 +191,13 @@ function acquire(waitMs: number): { token: string; release: () => void } {
 	ensureDir(dirname(path));
 	const token = randomUUID();
 	const mine = `${path}.${process.pid}.${token.slice(0, 8)}`;
-	writeFileSync(mine, `${JSON.stringify({ pid: process.pid, host: hostname(), token })}\n`, { mode: 0o600 });
+	const record = `${JSON.stringify({ pid: process.pid, host: hostname(), token })}\n`;
+	writeFileSync(mine, record, { mode: 0o600 });
 	const deadline = Date.now() + waitMs;
 	try {
 		for (;;) {
 			try {
-				// A hard link is created whole or not at all, so no one ever sees a half-written lock.
-				linkSync(mine, path);
+				put(mine, path, record);
 				// Only our own record means we hold it.
 				if (readRecord(path)?.token === token) {
 					return {

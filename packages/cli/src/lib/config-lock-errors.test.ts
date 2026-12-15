@@ -5,6 +5,7 @@ import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { configLockPath, withConfigLock } from "./config-lock.js";
+import { getProfile, updateProfile } from "./config.js";
 import { PATIENT_WAIT_MS } from "../test/config-lock-helpers.js";
 import { AgxCliError } from "./errors.js";
 
@@ -44,8 +45,9 @@ function linkFailsWith(code: string): void {
 	});
 }
 
+// EPERM is not in this list: Linux vfat gives it for "no hard links", and that case has its own tests below.
 describe("taking the config lock when the file system refuses the link", () => {
-	it.each(["EPERM", "EACCES", "ENOSPC"])("raises the %s error as it is, and does not wait for the lock", (code) => {
+	it.each(["EACCES", "ENOSPC", "EIO"])("raises the %s error as it is, and does not wait for the lock", (code) => {
 		linkFailsWith(code);
 		let ran = false;
 		let error: unknown;
@@ -68,7 +70,7 @@ describe("taking the config lock when the file system refuses the link", () => {
 	});
 
 	it("still takes the lock normally once the file system works again", () => {
-		linkFailsWith("EPERM");
+		linkFailsWith("EACCES");
 		expect(() => withConfigLock(() => "ran", { waitMs: 300 })).toThrow();
 		vi.mocked(fs.linkSync).mockReset();
 		expect(withConfigLock(() => "ran", { waitMs: PATIENT_WAIT_MS })).toBe("ran");
@@ -135,6 +137,14 @@ describe("taking the config lock on a file system that cannot make hard links", 
 		expect((error as AgxCliError).message).toMatch(/config lock/i);
 		expect(JSON.parse(readFileSync(configLockPath(), "utf8"))).toEqual(theirs);
 		expect(lockFiles()).toEqual(["config.json.lock"]);
+	});
+
+	it("lets updateProfile store a change, which is what config set, identity allow and login do", () => {
+		linkFailsWith("ENOTSUP");
+		updateProfile("default", { orgSlug: "acme" });
+		updateProfile("default", (profile) => ({ allow: [...profile.allow, "a".repeat(64)] }));
+		expect(getProfile("default")).toMatchObject({ orgSlug: "acme", allow: ["a".repeat(64)] });
+		expect(lockFiles()).toEqual([]);
 	});
 
 	it("takes the lock over from a holder that has exited", () => {
