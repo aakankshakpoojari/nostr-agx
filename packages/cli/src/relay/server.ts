@@ -19,13 +19,12 @@ import { NIP11_MEDIA_TYPE, relayInformation } from "../lib/relay-information.js"
  * it cannot mask a scheme bug against a real host).
  *
  * Implements only what `@nostr-agx/nostr`'s relay pool uses: EVENT publish with an OK
- * reply, REQ with filters + EOSE and live matching events, CLOSE, and NIP-40
- * (expired events are not served). It is a permissive fake: no kind allow-list,
- * no NIP-13 proof-of-work or expiration-required check — those belong to a
- * production relay's write policy. Notably it does NOT implement
- * replaceable-event semantics for kind 11337, nor does it apply kind-5
- * deletions — whether a given relay honours a deletion is not ours to decide,
- * which is exactly why a de-list is reported as "requested".
+ * reply, REQ with filters + EOSE and live matching events, CLOSE, NIP-01
+ * replaceable events (kinds 0, 3, and 10000–19999 such as 11337 cards and 10002
+ * relay lists), NIP-09 deletions (kind 5), and NIP-40 (expired events are not
+ * served). It is a permissive fake: no kind allow-list, no NIP-13
+ * proof-of-work or expiration-required check — those belong to a production
+ * relay's write policy.
  */
 
 export interface RelayEvent {
@@ -46,6 +45,87 @@ interface Filter {
 	until?: number;
 	limit?: number;
 	[tagFilter: string]: unknown;
+}
+
+function isReplaceableKind(kind: number): boolean {
+	return kind === 0 || kind === 3 || (kind >= 10_000 && kind < 20_000);
+}
+
+/** NIP-01 tie-breaker: newer `created_at` wins; on equal timestamp, lowest `id` wins. */
+function isNewerReplaceable(candidate: RelayEvent, existing: RelayEvent): boolean {
+	if (candidate.created_at !== existing.created_at) {
+		return candidate.created_at > existing.created_at;
+	}
+	return candidate.id < existing.id;
+}
+
+function applyDeletion(stored: RelayEvent[], deletion: RelayEvent): void {
+	const deletedIds = new Set<string>();
+	const deletedAddresses: Array<{ kind: number; dTag: string }> = [];
+	for (const tag of deletion.tags) {
+		if (tag[0] === "e" && tag[1]) {
+			deletedIds.add(tag[1]);
+		} else if (tag[0] === "a" && tag[1]) {
+			const parts = tag[1].split(":");
+			const kind = Number(parts[0]);
+			if (
+				parts.length >= 3 &&
+				Number.isInteger(kind) &&
+				parts[1] === deletion.pubkey
+			) {
+				deletedAddresses.push({ kind, dTag: parts.slice(2).join(":") });
+			}
+		}
+	}
+	if (deletedIds.size === 0 && deletedAddresses.length === 0) {
+		return;
+	}
+	for (let i = stored.length - 1; i >= 0; i -= 1) {
+		const ev = stored[i];
+		if (ev.pubkey !== deletion.pubkey) {
+			continue;
+		}
+		if (deletedIds.has(ev.id)) {
+			stored.splice(i, 1);
+			continue;
+		}
+		if (ev.created_at <= deletion.created_at) {
+			const evDTag = ev.tags.find((t) => t[0] === "d")?.[1] ?? "";
+			const matchedAddr = deletedAddresses.some(
+				(addr) => addr.kind === ev.kind && addr.dTag === evDTag,
+			);
+			if (matchedAddr) {
+				stored.splice(i, 1);
+			}
+		}
+	}
+}
+
+/** Store an event according to NIP-01/NIP-09 rules; returns false if superseded/duplicate. */
+function storeEvent(stored: RelayEvent[], ev: RelayEvent): boolean {
+	if (stored.some((existing) => existing.id === ev.id)) {
+		return false;
+	}
+	if (isReplaceableKind(ev.kind)) {
+		for (const existing of stored) {
+			if (existing.pubkey === ev.pubkey && existing.kind === ev.kind) {
+				if (!isNewerReplaceable(ev, existing)) {
+					return false;
+				}
+			}
+		}
+		for (let i = stored.length - 1; i >= 0; i -= 1) {
+			const existing = stored[i];
+			if (existing.pubkey === ev.pubkey && existing.kind === ev.kind) {
+				stored.splice(i, 1);
+			}
+		}
+	}
+	if (ev.kind === 5) {
+		applyDeletion(stored, ev);
+	}
+	stored.unshift(ev);
+	return true;
 }
 
 /** NIP-40: a relay must not serve an event past its `expiration`. Every AGX
@@ -160,8 +240,11 @@ function attach(
 
 			if (verb === "EVENT") {
 				const ev = msg[1] as RelayEvent;
-				stored.unshift(ev);
+				const accepted = storeEvent(stored, ev);
 				socket.send(JSON.stringify(["OK", ev.id, true, ""]));
+				if (!accepted) {
+					return;
+				}
 				options.onEvent?.(ev);
 				for (const subscription of subscriptions) {
 					if (
