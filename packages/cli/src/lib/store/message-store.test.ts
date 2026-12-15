@@ -95,6 +95,45 @@ describe("messages", () => {
 		expect(stored?.text).toBe("l1\nl2�[2Jx�y\ttab");
 	});
 
+	it("neutralizes the bidirectional formatting controls in a stored subject and body", () => {
+		const store = open();
+		store.addInbound(msg({ subject: "a\u202eb\u2066c", text: "x\u202ey\u2069z\ntab\there \u05e9\u05dc\u05d5\u05dd" }));
+		const [stored] = store.listMessages();
+		expect(stored?.subject).toBe("a\uFFFDb\uFFFDc");
+		expect(stored?.text).toBe("x\uFFFDy\uFFFDz\ntab\there \u05e9\u05dc\u05d5\u05dd");
+	});
+
+	it("neutralizes legacy inbound text when the store loads it", () => {
+		const controls = "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069";
+		const legacy = {
+			...msg({ subject: `subject ${controls} \\u202e`, text: `body ${controls} \\u202e` }),
+			direction: "in",
+			contextIdWithheld: false,
+			deliveryStatus: null,
+			readAt: null,
+		};
+		writeFileSync(join(dir, MESSAGES_FILE), `${JSON.stringify(legacy)}\n`);
+
+		const [stored] = open().listMessages();
+		expect(stored?.subject).toBe(`subject ${"\uFFFD".repeat(9)} \\u202e`);
+		expect(stored?.text).toBe(`body ${"\uFFFD".repeat(9)} \\u202e`);
+	});
+
+	it("preserves valid Unicode while loading legacy inbound text", () => {
+		const legacy = {
+			...msg({ subject: "שלום مرحبا 🙂", text: "café मी\u200cخواهم 10\u202f000" }),
+			direction: "in",
+			contextIdWithheld: false,
+			deliveryStatus: null,
+			readAt: null,
+		};
+		writeFileSync(join(dir, MESSAGES_FILE), `${JSON.stringify(legacy)}\n`);
+
+		const [stored] = open().listMessages();
+		expect(stored?.subject).toBe(legacy.subject);
+		expect(stored?.text).toBe(legacy.text);
+	});
+
 	it("withholds an unsafe contextId instead of storing it", () => {
 		const store = open();
 		store.addInbound(msg({ contextId: "x; rm -rf ~" }));
@@ -173,6 +212,13 @@ describe("held senders", () => {
 		expect(open().listHeld()[0]?.messages).toHaveLength(2);
 	});
 
+	it("replaces bidirectional formatting controls in a held sender's text", () => {
+		const store = open();
+		expect(store.hold(MALLORY, msg({ id: "hb", text: "x\u202ey\u2069z" }))).toBe("kept");
+		const [held] = store.listHeld();
+		expect(held?.messages.map((m) => m.text)).toEqual(["x�y�z"]);
+	});
+
 	it("never mixes held text into the history", () => {
 		const store = open();
 		store.hold(MALLORY, msg({ id: "h1" }));
@@ -214,6 +260,35 @@ describe("held senders", () => {
 			[MALLORY, "second", null],
 		]);
 		expect(store.releaseHeld(MALLORY)).toBe(0);
+	});
+
+	it("neutralizes legacy held subject and text when releasing them", () => {
+		const controls = "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069";
+		const legacy = {
+			npub: MALLORY,
+			status: "held",
+			firstSeenAt: "2026-10-07T10:00:00.000Z",
+			count: 1,
+			messages: [
+				{
+					id: "legacy-held",
+					at: "2026-10-07T10:00:00.000Z",
+					receivedAt: "2026-10-07T10:00:00.000Z",
+					subject: `held ${controls} \\u202e`,
+					contextId: "ctx-1",
+					contextIdWithheld: false,
+					text: `body ${controls} \\u202e`,
+				},
+			],
+		};
+		writeFileSync(join(dir, HELD_FILE), `${JSON.stringify(legacy)}\n`);
+		const store = open();
+
+		expect(store.releaseHeld(MALLORY)).toBe(1);
+		expect(store.listMessages()[0]).toMatchObject({
+			subject: `held ${"\uFFFD".repeat(9)} \\u202e`,
+			text: `body ${"\uFFFD".repeat(9)} \\u202e`,
+		});
 	});
 
 	it("drops the text on ignore or block and then keeps later messages out", () => {

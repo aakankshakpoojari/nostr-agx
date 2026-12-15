@@ -1,3 +1,6 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { AgxClient } from "@nostr-agx/core";
 import { hexToBytes, localSigner, NostrTransport } from "@nostr-agx/nostr";
 import { BuzzClient } from "@nostr-agx/buzz";
 import kleur from "kleur";
@@ -6,6 +9,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { updateProfile } from "../lib/config.js";
 import { createIdentity, type IdentityFile, saveIdentity } from "../lib/identity.js";
 import { profileDir } from "../lib/paths.js";
+import { RoomStatusReporter } from "../lib/room-reporter.js";
 import { MessageStore } from "../lib/store/message-store.js";
 import { type RunningRelay, startRelay } from "../relay/server.js";
 import { agx, sandbox } from "../test/helpers.js";
@@ -149,5 +153,66 @@ describe("agx serve --once with room bindings", () => {
 		expect(run.code, run.stderr).toBe(0);
 		expect(closeSpy).toHaveBeenCalledTimes(1);
 		closeSpy.mockRestore();
+	}, 30_000);
+});
+
+describe("agx serve with a room bound and a failing handler", () => {
+	const INTERNAL = "connect ECONNREFUSED db.internal:5432 user=admin password=hunter2";
+
+	/** `from` sends `boom.work` to the receiver; resolves once the task is on
+	 * the relay. The requester is never started, so it never reads the result:
+	 * what the peer is told is core's concern and tested there. */
+	async function sendTask(from: IdentityFile): Promise<{ stop: () => Promise<void> }> {
+		const transport = await NostrTransport.create({
+			signer: localSigner(hexToBytes(from.secretKeyHex)),
+			relays: [relayUrl()],
+			ws: WebSocket,
+		});
+		const requester = new AgxClient({ transport });
+		const before = relay.events().length;
+		// Settles only by timing out or on stop(); nobody awaits it.
+		void requester
+			.request(receiver.publicKey, "boom.work", { echo: "payload text" }, { timeoutMs: 20_000 })
+			.catch(() => undefined);
+		const deadline = Date.now() + 10_000;
+		while (relay.events().length === before) {
+			if (Date.now() > deadline) {
+				throw new Error("the task never reached the relay");
+			}
+			await new Promise((r) => setTimeout(r, 25));
+		}
+		return {
+			stop: async () => {
+				await requester.stop().catch(() => undefined);
+				await transport.stop();
+			},
+		};
+	}
+
+	function failingHandler(): string {
+		const path = join(box.home, "boom-handler.mjs");
+		writeFileSync(
+			path,
+			`export default { "boom.work": async () => { throw new Error(${JSON.stringify(INTERNAL)}); } };\n`,
+		);
+		return path;
+	}
+
+	it("tells the room what the peer is told, never the thrown error's text", async () => {
+		updateProfile("default", { roomRelay: relayUrl() });
+		const failed = vi.spyOn(RoomStatusReporter.prototype, "failed");
+		const sent = await sendTask(ally);
+		try {
+			const run = await agx("serve", "--once", "--no-reply", "--handler", failingHandler(), "--room", "room-pinned");
+
+			expect(run.code, run.stderr).toBe(0);
+			expect(failed).toHaveBeenCalledTimes(1);
+			expect(failed.mock.calls[0]?.[1]).toBe("handler failed");
+			// The operator still sees the real error locally.
+			expect(run.stdout).toContain("handler error: connect ECONNREFUSED db.internal:5432");
+		} finally {
+			failed.mockRestore();
+			await sent.stop();
+		}
 	}, 30_000);
 });

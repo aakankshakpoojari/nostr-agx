@@ -1,4 +1,4 @@
-import { bodyLines, renderInboundLines } from "./inbound-lines.js";
+import { bodyLines, neutralizeControls, renderInboundLines } from "./inbound-lines.js";
 import { shortNpub } from "./output.js";
 import type { StoredMessage, ThreadSummary } from "./store/types.js";
 
@@ -31,7 +31,7 @@ export function buildThreadReport(contextId: string, messages: StoredMessage[]):
 export function threadRows(threads: ThreadSummary[], fullIds: boolean): string[][] {
 	return threads.map((t) => [
 		fullIds ? t.peer : shortNpub(t.peer),
-		t.subject ?? "—",
+		t.subject === null ? "—" : neutralizeControls(t.subject),
 		String(t.messages),
 		String(t.unread),
 		t.lastMessageAt,
