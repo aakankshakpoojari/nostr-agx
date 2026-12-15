@@ -1,4 +1,4 @@
-import { BuzzClient, aesRoomCipher, decodeRoomKey, verifyOwnerAttestation, type BuzzClientOptions, type OwnerAttestation, type RoomCipher, type TlsCa } from "@nostr-agx/buzz";
+import { BuzzClient, aesRoomCipher, decodeRoomKey, roomKeyringFromEntries, verifyOwnerAttestation, type BuzzClientOptions, type GiftWrapSource, type OwnerAttestation, type RoomCipher, type TlsCa } from "@nostr-agx/buzz";
 import { createProxyWebSocket, resolveRelayProxy } from "@nostr-agx/nostr";
 import type { AgxSigner } from "@nostr-agx/nostr";
 import { existsSync, readFileSync } from "node:fs";
@@ -6,6 +6,7 @@ import { type Profile, effectiveProfile } from "./config.js";
 import { configError } from "./errors.js";
 import type { RoomEvents } from "./room-reporter.js";
 import { rememberSecret } from "./secrets.js";
+import { toHexPubkey } from "./peer.js";
 import { warn } from "./output.js";
 import { HANDSHAKE_TIMEOUT_MS, withHandshakeTimeout } from "./transport.js";
 import { tailscaleRelayProxyForProfile } from "./tailscale/index.js";
@@ -110,6 +111,77 @@ export function resolveRoomKeyText(flag: string | undefined, profile: Profile): 
 }
 
 /**
+ * The per-room key entries the cipher is built from — the same record
+ * {@link resolveRoomCipher} consumes, exposed so a caller can seed a Buzz
+ * client's live keyring for gift-wrap ingestion (`giftWraps.seed`).
+ */
+export function resolveRoomKeyEntries(flag: string | undefined, profile: Profile, room?: string): Record<string, string> {
+	const single = resolveRoomKeyText(flag, profile);
+	const entries: Record<string, string> = { ...(profile.roomKeys ?? {}) };
+	if (single !== undefined && room !== undefined && !(room in entries)) {
+		entries[room] = single;
+	}
+	return entries;
+}
+
+/**
+ * The client-side room cipher, keyring-aware.
+ *
+ * Two key sources compose:
+ * - `roomKeys` (per-room, written by `agx room receive` / `agx room rotate`):
+ *   the room's `h` picks the key — a client in several sealed meetings holds
+ *   one key per meeting, and the deployment's other rooms learn nothing.
+ * - the single key (`--room-key` / `AGX_ROOM_KEY` / the profile's `roomKey`):
+ *   the deployment-wide key of the out-of-band ceremony. When a room id is
+ *   known (the command names the room it acts on) and no per-room key exists
+ *   for it, the single key arms THAT room — the historical behavior.
+ *
+ * With no keys at all the room runs UNSEALED (warned once). With keys, a
+ * {@link RoomKeyring} is returned: sealing/opening picks by AAD, and a body
+ * whose room the keyring does not know arrives `undecryptable`, never
+ * misread. A malformed key — either kind — fails here, at load time.
+ */
+export function resolveRoomCipher(flag: string | undefined, profile: Profile, room?: string): RoomCipher | undefined {
+	const entries = resolveRoomKeyEntries(flag, profile, room);
+	const single = resolveRoomKeyText(flag, profile);
+	if (Object.keys(entries).length === 0) {
+		if (single === undefined) {
+			if (!unsealedWarned) {
+				unsealedWarned = true;
+				warn(
+					"No room key resolved: room bodies travel UNSEALED. Anyone who can read the relay — its operator included — can read this room. Seal it with:\n    export AGX_ROOM_KEY=<key>        (or --room-key / config set roomKey; agx room keygen makes one)",
+				);
+			}
+			return undefined;
+		}
+		// The single-key path, unchanged: exactly the cipher aesRoomCipher built.
+		return buildCipher(single);
+	}
+	if (room !== undefined && !(room in entries) && single === undefined) {
+		// A room the keyring holds no key for — `room forget` dropped it, or it
+		// was never armed — runs UNSEALED, warned, rather than refusing every
+		// post in a room the profile never keyed.
+		if (!unsealedWarned) {
+			unsealedWarned = true;
+			warn(`No room key in the keyring for ${room}: this room's bodies travel UNSEALED. Arm it with: agx room receive (or --room-key / AGX_ROOM_KEY)`);
+		}
+		return undefined;
+	}
+	return roomKeyringFromEntries(entries);
+}
+
+function buildCipher(value: string): RoomCipher {
+	try {
+		return aesRoomCipher(decodeRoomKey(value));
+	} catch (error) {
+		throw configError(
+			`The room encryption key is malformed: ${error instanceof Error ? error.message : String(error)}`,
+			"Generate one with: agx room keygen\n  Then give every member the same key:\n    export AGX_ROOM_KEY=<key>   (or: agx config set roomKey <key>)",
+		);
+	}
+}
+
+/**
  * The client-side room cipher (BYO key). Precedence: an explicit `--room-key`,
  * the `AGX_ROOM_KEY` environment variable, then the profile's `roomKey` config
  * key. The key is generated OUTSIDE Buzz and shared out-of-band with every
@@ -136,14 +208,7 @@ export function resolveRoomKey(flag: string | undefined, profile: Profile): Room
 		}
 		return undefined;
 	}
-	try {
-		return aesRoomCipher(decodeRoomKey(value));
-	} catch (error) {
-		throw configError(
-			`The room encryption key is malformed: ${error instanceof Error ? error.message : String(error)}`,
-			"Generate one with: agx room keygen\n  Then give every member the same key:\n    export AGX_ROOM_KEY=<key>   (or: agx config set roomKey <key>)",
-		);
-	}
+	return buildCipher(value);
 }
 
 /**
@@ -201,11 +266,27 @@ export async function resolveRoomSocket(
  * authenticated and can publish. The caller owns `client.close()`. A `key`
  * (hex or base64, `agx room keygen` shape) arms client-side room encryption:
  * every kind:9 body this client sends is sealed and every inbound one opened.
+ * When `room` names the room being acted on, the profile's per-room keyring
+ * (`roomKeys`, written by key share / rotation) arms THAT room; the
+ * deployment-wide key arms any room without its own entry.
  */
 export async function connectRoomRelay(
 	profileName: string,
 	signer: AgxSigner,
-	options?: { relay?: string; ca?: string; key?: string; wsImpl?: BuzzClientOptions["wsImpl"] },
+	options?: {
+		relay?: string;
+		ca?: string;
+		key?: string;
+		room?: string;
+		wsImpl?: BuzzClientOptions["wsImpl"];
+		/** The host's 1:1 transport, for live key-share ingestion (see
+		 * `BuzzClientOptions.giftWraps`); omitted by the one-shot room
+		 * commands, which have no transport to inject. */
+		giftWrapSource?: GiftWrapSource;
+		/** Called with every share decision — the host persists (the client
+		 * has already applied the key to its live keyring). */
+		onShare?: NonNullable<NonNullable<BuzzClientOptions["giftWraps"]>["onShare"]>;
+	},
 ): Promise<{ client: BuzzClient; relayUrl: string }> {
 	const profile = effectiveProfile(profileName);
 	const relayUrl = resolveRoomRelayUrl(options?.relay, profile);
@@ -222,12 +303,21 @@ export async function connectRoomRelay(
 			);
 		}
 	}
+	const giftWraps = options?.giftWrapSource
+		? {
+				source: options.giftWrapSource,
+				allowlist: effectiveProfile(profileName).allow.map((p) => toHexPubkey(p, "allowlist entry")),
+				seed: resolveRoomKeyEntries(options?.key, profile, options?.room),
+				onShare: options?.onShare,
+			}
+		: undefined;
 	const client = new BuzzClient({
 		url: relayUrl,
 		signer,
 		reconnect: false,
 		ca: loadRoomCa(options?.ca, profile),
-		roomCipher: resolveRoomKey(options?.key, profile),
+		roomCipher: giftWraps ? undefined : resolveRoomCipher(options?.key, profile, options?.room),
+		giftWraps,
 		pubkey: agentPubkey,
 		wsImpl: options?.wsImpl,
 		ownerAttestation,

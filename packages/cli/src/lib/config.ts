@@ -125,6 +125,16 @@ export const profileSchema = z.object({
 	 * on-disk copy sits beside the profile in plain text. Null = rooms run in
 	 * plaintext. */
 	roomKey: z.string().nullable().default(null),
+	/** Per-room keyring: room id (`h`) → AES-256 key (hex/base64). A client in
+	 * several sealed meetings holds one key per room; the room's `h` picks the
+	 * key. Written by `agx room receive` (an imported share) and
+	 * `agx room rotate` (a fresh key) — prefer a secret store / env for the
+	 * single-room deployment key. This on-disk copy sits in plain text. */
+	roomKeys: z.record(z.string().min(1), z.string()).default({}),
+	/** Keys a rotation retired, still readable under: room id → old keys.
+	 * Sealed history stays openable after a rotation without the old key ever
+	 * sealing again. Cleared per room by `agx room forget`. */
+	roomKeysRetired: z.record(z.string().min(1), z.array(z.string())).default({}),
 	/** NIP-OA owner attestation (NIP-OA.md in the Buzz checkout): the OWNER
 	 * authorizes THIS profile's key to publish under its own authorship.
 	 * Carried on the NIP-42 AUTH event, so the relay's membership gate admits
@@ -725,6 +735,8 @@ const SETTABLE = [
 	"roomRelayCa",
 	"roomEvents",
 	"roomKey",
+	"roomKeys",
+	"roomKeysRetired",
 	"roomAttestation",
 	"rooms",
 	"org",
@@ -803,6 +815,51 @@ export function coerceSettableValue(
 			);
 		}
 		return { roomKey: value.trim() };
+	}
+	if (key === "roomKeys" || key === "roomKeysRetired") {
+		// A structured key: the value is JSON (or `null` to clear). Per-room
+		// keyring entries — room id → key (`roomKeys`, what `room receive` and
+		// `room rotate` write) and room id → retired keys (`roomKeysRetired`).
+		let raw: unknown;
+		try {
+			raw = JSON.parse(value);
+		} catch (error) {
+			throw usageError(
+				`--value is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+				key === "roomKeys"
+					? 'Expected {"<channelId>":"<64-hex room key>"} — or null to clear. Prefer agx room receive / agx room rotate.'
+					: 'Expected {"<channelId>":["<64-hex room key>", …]} — or null to clear.',
+			);
+		}
+		if (raw === null) {
+			return key === "roomKeys" ? { roomKeys: {} } : { roomKeysRetired: {} };
+		}
+		if (key === "roomKeys") {
+			const record = raw as Record<string, unknown>;
+			for (const [roomId, text] of Object.entries(record ?? {})) {
+				if (typeof text !== "string") {
+					throw usageError(`The roomKeys entry for "${roomId}" is not a key string.`);
+				}
+				try {
+					decodeRoomKey(text);
+				} catch (error) {
+					rememberSecret(text);
+					throw usageError(
+						`The roomKeys entry for "${roomId}" is not a room encryption key.`,
+						`(${error instanceof Error ? error.message : String(error)})`,
+					);
+				}
+			}
+			return { roomKeys: record as Record<string, string> };
+		}
+		const parsed = profileSchema.shape.roomKeysRetired.safeParse(raw);
+		if (!parsed.success) {
+			throw usageError(
+				"--value is not a valid roomKeysRetired record.",
+				'Expected {"<channelId>":["<64-hex room key>", …]} — or null to clear.',
+			);
+		}
+		return { roomKeysRetired: parsed.data };
 	}
 	if (key === "roomAttestation") {
 		// A structured key: the value is JSON (or `null` to clear). Prefer
