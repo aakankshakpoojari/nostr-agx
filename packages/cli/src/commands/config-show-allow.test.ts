@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_API_BASE_URL, profileSchema } from "../lib/config.js";
 import { EXIT } from "../lib/errors.js";
 import { createIdentity, toNsec } from "../lib/identity.js";
-import { escapeLineBreakers } from "../lib/output.js";
+import { escapeLineBreakers, maskKey } from "../lib/output.js";
 import { agx, sandbox } from "../test/helpers.js";
 
 // `agx config show --json` prints the profile as it is saved, and that includes the `allow` list (the
@@ -84,11 +84,18 @@ function leaked(shown: string, text: string): string | null {
 
 /**
  * The text `config show --json` prints for the profile `writeAllow` writes: the saved profile with
- * `allow` as given, then `credentials`, then (only when something was left out) `invalidPositions`.
+ * `allow` as given, then `roomKey` (masked; none is saved here), then `credentials`, then (only when
+ * something was left out) `invalidPositions`.
  */
 function expectedJson(allow: string[], invalidPositions?: number[], profileName = "default"): string {
-	const { apiKey: _key, ...profile } = profileSchema.parse({ relays: [], allow });
-	const doc = { profile: profileName, ...profile, credentials: null, ...(invalidPositions ? { invalidPositions } : {}) };
+	const { apiKey: _key, roomKey: _roomKey, ...profile } = profileSchema.parse({ relays: [], allow });
+	const doc = {
+		profile: profileName,
+		...profile,
+		roomKey: null,
+		credentials: null,
+		...(invalidPositions ? { invalidPositions } : {}),
+	};
 	return `${escapeLineBreakers(JSON.stringify(doc, null, 2))}\n`;
 }
 
@@ -103,6 +110,7 @@ function expectedHuman(count: number): string {
 		row("relays", "—") +
 		row("roomRelay", "—") +
 		row("roomEvents", "—") +
+		row("roomKey", "—") +
 		row("rooms", "—") +
 		row("org", "—") +
 		row("nip05", "—") +
@@ -382,6 +390,32 @@ describe("agx config show: other output that must not change", () => {
 		expect(json.stderr).toBe("");
 		expect(JSON.parse(json.stdout)).toMatchObject({ profile: "default", allow: [] });
 		expect(JSON.parse(json.stdout)).not.toHaveProperty("invalidPositions");
+	});
+
+	// A saved room encryption key is masked in both modes, and the masking and the leaving out of a bad
+	// allow entry hold together in one run.
+	it("masks a saved room key and leaves out a bad allow entry in the same run", async () => {
+		// 32 random bytes made when the test runs, used as the room key; used nowhere else.
+		const roomKey = createIdentity().secretKeyHex;
+		writeFileSync(
+			join(box.home, "config.json"),
+			JSON.stringify({ profiles: { default: { relays: [], allow: [a.publicKey, FAKE_NSEC, b.publicKey], roomKey } } }),
+		);
+		const json = await agx("config", "show", "--json");
+		expect(json.code).toBe(0);
+		expect(json.stderr).toBe("");
+		const doc = JSON.parse(json.stdout);
+		expect(doc.roomKey).toBe(maskKey(roomKey));
+		expect(doc.roomKey).not.toBeNull();
+		expect(doc.allow).toEqual([a.publicKey, b.publicKey]);
+		expect(doc.invalidPositions).toEqual([2]);
+		expect(leaked(json.stdout, roomKey)).toBeNull();
+		expect(leaked(json.stdout, FAKE_NSEC)).toBeNull();
+		const human = await agx("config", "show");
+		expect(human.code).toBe(0);
+		expect(human.stdout).toContain(`roomKey          ${maskKey(roomKey)} (room bodies sealed client-side)`);
+		expect(leaked(human.stdout, roomKey)).toBeNull();
+		expect(leaked(human.stdout, FAKE_NSEC)).toBeNull();
 	});
 
 	it("leaves config.json exactly as it was, bad entries included", async () => {
