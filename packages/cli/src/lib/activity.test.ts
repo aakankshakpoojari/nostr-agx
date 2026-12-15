@@ -120,6 +120,24 @@ describe("ActivityHub", () => {
 		expect(stop).toHaveBeenCalled();
 	});
 
+	it("an `auto` spawn that creates an agent still tells the dispatcher which task it parks", async () => {
+		const hub = new ActivityHub([]);
+		const dispatcher = vi.fn(async () => "made");
+		const stop = vi.fn(async () => undefined);
+		hub.setDispatcher(dispatcher);
+		hub.setDispatchResolver(async () => null);
+		hub.setSpawnProvider({ start: async () => ({ npub: "npub1spawned", stop }) });
+		const ctx = createActivityContext({ hub, task: { taskId: "t-1", from: "a".repeat(64) } });
+		await expect(ctx.spawn("invoice.audit", {})).resolves.toBe("made");
+		expect(dispatcher).toHaveBeenCalledWith(
+			"invoice.audit",
+			{},
+			{ peer: "npub1spawned" },
+			{ from: "a".repeat(64), taskId: "t-1" },
+		);
+		expect(stop).toHaveBeenCalled();
+	});
+
 	it("`new` without a provider says so — it never silently falls back", async () => {
 		const hub = new ActivityHub([]);
 		hub.setDispatchResolver(async () => "e".repeat(64)); // an existing agent COULD serve

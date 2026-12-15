@@ -73,4 +73,18 @@ describe("threadRows", () => {
 		expect(row?.slice(1)).toEqual(["—", "2", "1", "2026-10-07T10:00:00.000Z", "(withheld)"]);
 		expect(threadRows([thread], true)[0]?.[0]).toBe(BOB);
 	});
+
+	it("neutralizes a legacy subject without changing valid Unicode or escape text", () => {
+		const thread: ThreadSummary = {
+			contextId: "ctx-1",
+			contextIdWithheld: false,
+			peer: BOB,
+			subject: "a\u202eb\u2069c \\u202e שלום مرحبا 🙂",
+			messages: 1,
+			unread: 1,
+			lastMessageAt: "2026-10-07T10:00:00.000Z",
+		};
+		const [row] = threadRows([thread], false);
+		expect(row?.[1]).toBe("a\uFFFDb\uFFFDc \\u202e שלום مرحبا 🙂");
+	});
 });

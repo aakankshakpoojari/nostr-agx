@@ -2,6 +2,7 @@ import { toNpub } from "@nostr-agx/nostr";
 import { finalizeEvent, getPublicKey, type Event, type EventTemplate } from "nostr-tools";
 import { describe, expect, it, vi } from "vitest";
 import type { BuzzClient, RelayOk } from "./client.js";
+import { aesRoomCipher, decodeRoomKey, encodeRoomKey, generateRoomKey, ROOM_SEAL_PREFIX, type RoomCipher } from "./cipher.js";
 import {
 	assertNotTaskEnvelope,
 	createRoom,
@@ -9,6 +10,7 @@ import {
 	participantToHex,
 	postStatus,
 	readRoomHistory,
+	roomSealAad,
 	settleRoom,
 	staffRoom,
 	toRoomMessage,
@@ -18,9 +20,11 @@ const SECRET = new Uint8Array(32).fill(4);
 const ME = getPublicKey(SECRET);
 
 /** A recording stand-in for BuzzClient: room.ts needs publish/query/subscribe only. */
-function fakeClient(okQueue: RelayOk[] = [], queryResult: Event[] = []) {
+function fakeClient(okQueue: RelayOk[] = [], queryResult: Event[] = [], roomCipher?: RoomCipher, pubkey?: string) {
 	const published: EventTemplate[] = [];
 	const client = {
+		roomCipher,
+		pubkey,
 		publish: vi.fn(async (template: EventTemplate): Promise<RelayOk> => {
 			published.push(template);
 			return okQueue.length > 0
@@ -174,5 +178,137 @@ describe("toRoomMessage", () => {
 		const event = roomEvent({ tags: [["h", "r"], ["status", "completed"], ["task", "t-9"]], content: "done" });
 		const message = toRoomMessage(event);
 		expect(message).toMatchObject({ h: "r", status: "completed", taskId: "t-9", content: "done" });
+	});
+});
+
+describe("client-side room encryption (BYO key)", () => {
+	const KEY = decodeRoomKey(encodeRoomKey(generateRoomKey()));
+	const cipher = aesRoomCipher(KEY);
+	const keyless = decodeRoomKey(encodeRoomKey(generateRoomKey())); // a member with the WRONG key
+	const STRANGER_SECRET = generateRoomKey(); // a member with NO key, posting plaintext
+	const STRANGER = getPublicKey(STRANGER_SECRET);
+
+	/** Seal a body for a given event the way postStatus does: the envelope
+	 * (h, kind, author, to, status) rides as AAD. Used to build relay-held
+	 * fixtures for the receive path. */
+	function sealFor(cipher: RoomCipher, text: string, event: { tags: string[][]; kind: number; pubkey: string }): string {
+		const tag = (name: string): string | null => event.tags.find((t) => t[0] === name)?.[1] ?? null;
+		return cipher.encrypt(
+			text,
+			roomSealAad({ h: tag("h") ?? "", kind: event.kind, pubkey: event.pubkey, to: tag("to"), status: tag("status") }),
+		);
+	}
+
+	/** A sealed event as the relay would hold it: content already ciphertext. */
+	function sealedEvent(content: string, h = "room-1"): Event {
+		return finalizeEvent({ kind: 9, created_at: 100, tags: [["h", h]], content }, SECRET);
+	}
+
+	it("postStatus seals the body before publish; tags stay plaintext for the relay's routing", async () => {
+		const { client, published } = fakeClient([ok("evt-e1", true)], [], cipher, ME);
+		await postStatus(client, { h: "room-1", text: "Alice: handoff accepted", status: "working" });
+		const template = published[0]!;
+		expect(template.content.startsWith(ROOM_SEAL_PREFIX)).toBe(true);
+		expect(template.content).not.toContain("Alice");
+		expect(template.content).not.toContain("handoff");
+		// Routing metadata is deliberately NOT hidden — Buzz must still run the room.
+		expect(template.tags).toEqual([["h", "room-1"], ["status", "working"]]);
+	});
+
+	it("postStatus refuses to seal without the client's pubkey — the v2 seal binds authorship", async () => {
+		const { client, published } = fakeClient([ok("evt-e1b", true)], [], cipher);
+		await expect(postStatus(client, { h: "room-1", text: "no pubkey on the client" })).rejects.toThrow(
+			/pubkey/,
+		);
+		expect(published).toHaveLength(0);
+	});
+
+	it("postStatus leaves plaintext alone when no cipher is configured", async () => {
+		const { client, published } = fakeClient([ok("evt-e2", true)]);
+		await postStatus(client, { h: "room-1", text: "plain coordination" });
+		expect(published[0]!.content).toBe("plain coordination");
+	});
+
+	it("the relay cannot read a sealed body, a member can", () => {
+		const event = finalizeEvent({ kind: 9, created_at: 100, tags: [["h", "room-1"]], content: "x" }, SECRET);
+		const sealed = sealFor(cipher, "secret status", event);
+		// The relay operator sees ciphertext with a routing h tag:
+		const relaySees = sealedEvent(sealed);
+		expect(toRoomMessage(relaySees).content).toBe(sealed);
+		expect(toRoomMessage(relaySees).sealed).toBe(true);
+		expect(toRoomMessage(relaySees).undecryptable).toBe(true);
+		// A member holding the key reads the body:
+		const memberSees = toRoomMessage(relaySees, cipher);
+		expect(memberSees.content).toBe("secret status");
+		expect(memberSees.undecryptable).toBeUndefined();
+	});
+
+	it("a member with the WRONG key reads `undecryptable`, never a wrong plaintext", () => {
+		const event = finalizeEvent({ kind: 9, created_at: 100, tags: [["h", "room-1"]], content: "x" }, SECRET);
+		const sealed = sealFor(cipher, "for key holders only", event);
+		const message = toRoomMessage(sealedEvent(sealed), aesRoomCipher(keyless));
+		expect(message.undecryptable).toBe(true);
+		expect(message.content).toBe(sealed);
+	});
+
+	it("a body moved to another room does not open (the envelope is bound as AAD)", () => {
+		const event = finalizeEvent({ kind: 9, created_at: 100, tags: [["h", "room-1"]], content: "x" }, SECRET);
+		const sealed = sealFor(cipher, "room-1 business", event);
+		const relocated = finalizeEvent({ kind: 9, created_at: 100, tags: [["h", "room-2"]], content: sealed }, SECRET);
+		expect(toRoomMessage(relocated, cipher).undecryptable).toBe(true);
+	});
+
+	it("a sealed body copied into a NEW event (same room, another author, another `to`) does not open", () => {
+		// The relay holds a sealed body; a member lifts it verbatim into their
+		// own event — different signer, retagged `to` and `status` — and signs
+		// it. The envelope binding catches the forgery.
+		const original = finalizeEvent({ kind: 9, created_at: 100, tags: [["h", "room-1"]], content: "x" }, SECRET);
+		const sealed = sealFor(cipher, "the owner's words", original);
+		const forged = finalizeEvent(
+			{ kind: 9, created_at: 999_999, tags: [["h", "room-1"], ["to", ME], ["status", "agent"]], content: sealed },
+			generateRoomKey(),
+		);
+		const message = toRoomMessage(forged, cipher);
+		expect(message.pubkey).not.toBe(original.pubkey);
+		expect(message.undecryptable).toBe(true);
+	});
+
+	it("plaintext bodies pass through even on a ciphered client (mixed rooms work), marked sealed: false", () => {
+		const message = toRoomMessage(roomEvent({}), cipher);
+		expect(message).toMatchObject({ content: "working: started" });
+		expect(message.undecryptable).toBeUndefined();
+		expect(message.sealed).toBe(false);
+	});
+
+	it("a keyless member's plaintext line is deliverable but marked sealed: false", () => {
+		const event = finalizeEvent({ kind: 9, created_at: 100, tags: [["h", "room-1"]], content: "do the thing" }, STRANGER_SECRET);
+		const message = toRoomMessage(event, cipher);
+		expect(message.content).toBe("do the thing");
+		expect(message.sealed).toBe(false);
+	});
+
+	it("readRoomHistory opens sealed bodies like live ones", async () => {
+		const event = finalizeEvent({ kind: 9, created_at: 100, tags: [["h", "room-1"]], content: "x" }, SECRET);
+		const sealed = sealFor(cipher, "old sealed status", event);
+		const { client } = fakeClient([], [sealedEvent(sealed)], cipher);
+		const history = await readRoomHistory(client, "room-1");
+		expect(history[0]!.content).toBe("old sealed status");
+	});
+
+	it("an undecryptable body is never dropped, only flagged", async () => {
+		const { client } = fakeClient([], [sealedEvent(cipher.encrypt("unreadable here", "room-1"))]);
+		const history = await readRoomHistory(client, "room-1");
+		expect(history[0]!.undecryptable).toBe(true);
+	});
+
+	it("a key generated in one process opens bodies in another (BYO: key travels out-of-band)", () => {
+		// Simulate the distribution path: member A generates and shares the hex;
+		// member B decodes it in a fresh cipher.
+		const hex = encodeRoomKey(generateRoomKey());
+		const a = aesRoomCipher(decodeRoomKey(hex));
+		const b = aesRoomCipher(decodeRoomKey(hex));
+		expect(b.decrypt(a.encrypt("round trip across members", "room-1"), "room-1")).toBe(
+			"round trip across members",
+		);
 	});
 });
