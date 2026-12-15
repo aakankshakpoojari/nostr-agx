@@ -3,13 +3,16 @@
  *
  * Brings up (or reuses) the stack, mints throwaway profiles, creates and staffs
  * a room, starts the LLM agents from examples/ollama/runner.mjs, requests
- * `workflow.lead`, asks a human question into the room mid-task, verifies the
- * room's coordination and payload isolation, and archives the room.
+ * `workflow.lead`, and verifies the room's coordination and payload isolation.
+ * A human viewer staffed into the room watches passively in Buzz (ciphertext
+ * when DEMO_ROOM_KEY arms the seal). The room is archived only with
+ * DEMO_ARCHIVE=1.
  *
  * Prerequisites:
  *   1. Built CLI:             pnpm install && pnpm build
- *   2. A Buzz relay at DEMO_BUZZ_URL with its RELAY_URL set to the same URL
- *      (defaults to wss://localhost:3443)
+ *   2. A running Buzz relay   (detected at preflight: wss://localhost:3443 —
+ *      the terminator this script starts when :3443 is free — then plain
+ *      ws://localhost:3000; pin with DEMO_BUZZ_URL / DEMO_TLS_CERT)
  *   3. Ollama running with a tool-capable model pulled (default qwen3:8b)
  *   4. Node 22.6+ (runs .ts directly)
  *
@@ -26,6 +29,19 @@
  *
  *   node scripts/ollama-demo.ts
  *   DEMO_MODE=existing DEMO_HUMAN_NPUB=npub1… node scripts/ollama-demo.ts
+ *   DEMO_ROOM_KEY=1 node scripts/ollama-demo.ts    # seal the room (BYO AES-256 key)
+ *
+ * The full stack (shared across all demos — see scripts/lib/demo-setup.ts):
+ * DEMO_ATTEST_OWNER=<relay-member profile> (NIP-OA, bounded grants),
+ * DEMO_BUZZ_URL / DEMO_RELAY_URL / DEMO_TAILSCALE=1 + DEMO_TS_AUTHKEY (both
+ * transports through the bundled tsnet proxy; spawned on-demand sub-agents
+ * inherit the opt-in). Each flag is independent; combinations fine.
+ *
+ * One limitation on write-gated relays: the lead's ON-DEMAND sub-agents
+ * cannot inherit its owner attestation (NIP-OA binds it to the lead's key),
+ * so their room mirroring is refused and they run unattached — the task
+ * itself is unaffected (statuses come from the lead). Use DEMO_MODE=existing
+ * with pre-attested workers, or have the operator admit spawned keys.
  *
  * Everything prints live to stdout. The scratch AGX_HOME is deleted at the end
  * unless DEMO_KEEP=1.
@@ -38,16 +54,17 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import { demoSetup, wsImplFor } from "./lib/demo-setup.ts";
 
 const REPO = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const AGX = join(REPO, "packages/cli/dist/agx.js");
 const RUNNER = join(REPO, "examples/ollama/runner.mjs");
 const PROXY = join(REPO, "scripts/buzz-tls-proxy.mjs");
 
-const BUZZ_URL = process.env.DEMO_BUZZ_URL ?? "wss://localhost:3443";
+let BUZZ_URL = process.env.DEMO_BUZZ_URL ?? "";
 const DEFAULT_CERT = join(tmpdir(), "buzz-tls/server.pem");
 const DEFAULT_KEY = join(tmpdir(), "buzz-tls/server-key.pem");
-const TLS_CERT = process.env.DEMO_TLS_CERT ?? (existsSync(DEFAULT_CERT) ? DEFAULT_CERT : undefined);
+let TLS_CERT = process.env.DEMO_TLS_CERT ?? (existsSync(DEFAULT_CERT) ? DEFAULT_CERT : undefined);
 const TLS_KEY = process.env.DEMO_TLS_KEY ?? (existsSync(DEFAULT_KEY) ? DEFAULT_KEY : undefined);
 const OLLAMA_HOST = process.env.OLLAMA_HOST ?? "http://127.0.0.1:11434";
 const OLLAMA_MODEL = process.env.OLLAMA_MODEL ?? "qwen3:8b";
@@ -62,9 +79,16 @@ const APP_URL = process.env.DEMO_APP_URL ?? "http://localhost:1431";
 const AGX_RELAY_URL = "ws://127.0.0.1:7447";
 
 const require = createRequire(import.meta.url);
-const { BuzzClient, createRoom, postStatus, readRoomHistory } = require(
-	join(REPO, "integrations/buzz/dist/index.js"),
-);
+const {
+	BuzzClient,
+	aesRoomCipher,
+	createRoom,
+	decodeRoomKey,
+	encodeRoomKey,
+	generateRoomKey,
+	postStatus,
+	readRoomHistory,
+} = require(join(REPO, "integrations/buzz/dist/index.js"));
 const { localSigner, generateKeypair } = require(join(REPO, "packages/nostr/dist/index.js"));
 
 if (!existsSync(AGX)) {
@@ -79,6 +103,50 @@ if (MODE !== "ondemand" && MODE !== "existing") {
 	console.error(`DEMO_MODE must be "ondemand" or "existing" (got "${MODE}")`);
 	process.exit(1);
 }
+
+/**
+ * Client-side room encryption (BYO key), via DEMO_ROOM_KEY — or a shell
+ * AGX_ROOM_KEY, so the script always reads with the SAME key its agents seal
+ * with (a stale shell key with a keyless script was a "sealed — no room key"
+ * mystery):
+ *
+ *   DEMO_ROOM_KEY=1 | auto   generate a fresh AES-256 key (printed once)
+ *   DEMO_ROOM_KEY=<hex/b64>  use that key
+ *   DEMO_ROOM_KEY=0          force plaintext even if AGX_ROOM_KEY is set
+ *   (neither set)            AGX_ROOM_KEY if exported, else plaintext
+ *
+ * When armed, this script's own relay clients seal and open kind-9 bodies and
+ * every spawned `agx` command (and the sub-agents it mints) inherits the key,
+ * so every serve seals. The key never reaches the relay: the human viewer in
+ * Buzz — the operator's view — sees ciphertext.
+ */
+const DEMO_ROOM_KEY = process.env.DEMO_ROOM_KEY;
+let ROOM_CIPHER: ReturnType<typeof aesRoomCipher> | undefined;
+{
+	const wanted =
+		DEMO_ROOM_KEY !== undefined && DEMO_ROOM_KEY !== ""
+			? DEMO_ROOM_KEY === "0" || DEMO_ROOM_KEY === "false"
+				? undefined
+				: DEMO_ROOM_KEY
+			: process.env.AGX_ROOM_KEY;
+	if (wanted) {
+		const keyText =
+			wanted === "1" || wanted === "auto" || wanted === "generate"
+				? encodeRoomKey(generateRoomKey())
+				: wanted;
+		try {
+			ROOM_CIPHER = aesRoomCipher(decodeRoomKey(keyText));
+		} catch {
+			console.error(
+				`The room key (DEMO_ROOM_KEY${DEMO_ROOM_KEY ? "" : "/AGX_ROOM_KEY"}) is not valid: 64 hex characters, or 32 bytes of base64. Generate one with: agx room keygen`,
+			);
+			process.exit(1);
+		}
+		process.env.AGX_ROOM_KEY = keyText;
+	}
+}
+
+const SEALED = ROOM_CIPHER !== undefined;
 
 // ------------------------------------------------------------------ demo log
 
@@ -99,6 +167,14 @@ function note(text: string): void {
 
 const home = mkdtempSync(join(tmpdir(), "agx-ollama-flow-"));
 const children: ChildProcess[] = [];
+/** Cross-cutting setup (Tailscale / payload relay / NIP-OA attestation):
+ * shared with the other demos via scripts/lib/demo-setup.ts. */
+const setup = demoSetup();
+/** The preflight probe runs as its own (attested) profile on write-gated
+ * relays: its round-trip creates a room (kind 9007) and posts (kind 9). */
+const PROBE_PROFILE = "ollama-demo-probe";
+let scriptWs: unknown;
+let scriptNodeStop: () => Promise<void> = async () => {};
 /** The serve children, by name — their logs are the ONLY place a handler's
  * real error appears (the peer sees a generic "handler failed" by design). */
 const serveLogs: { name: string; output: () => string }[] = [];
@@ -108,6 +184,8 @@ let roomStreamClient: { close(): void } | null = null;
 interface RoomStreamMessage {
 	content: string;
 	status: string | null;
+	/** Set when the body was sealed and this stream has no matching key. */
+	undecryptable?: boolean;
 }
 
 interface Run {
@@ -231,6 +309,7 @@ async function cleanup(): Promise<void> {
 	} catch {
 		// already gone
 	}
+	await scriptNodeStop();
 	for (const child of children) {
 		if (child.exitCode === null) {
 			child.kill("SIGTERM");
@@ -281,6 +360,19 @@ function roomCa(): import("@nostr-agx/buzz").TlsCa | undefined {
 	return TLS_CERT ? readFileSync(TLS_CERT) : undefined;
 }
 
+/** Where a TLS trust anchor might live, best first. The mkcert root is
+ * resolved through `mkcert -CAROOT` when mkcert is installed. */
+function certCandidates(): string[] {
+	const candidates = [TLS_CERT, DEFAULT_CERT];
+	try {
+		const caroot = require("node:child_process").execSync("mkcert -CAROOT", { encoding: "utf8" }).trim();
+		if (caroot) candidates.push(join(caroot, "rootCA.pem"));
+	} catch {
+		// mkcert not installed — the file candidates still apply
+	}
+	return [...new Set(candidates.filter((candidate) => candidate && existsSync(candidate)))];
+}
+
 function signerFor(profile: string): unknown {
 	const identity = JSON.parse(readFileSync(join(home, "profiles", profile, "identity.json"), "utf8")) as {
 		secretKeyHex: string;
@@ -288,13 +380,21 @@ function signerFor(profile: string): unknown {
 	return localSigner(new Uint8Array(identity.secretKeyHex.match(/.{2}/g)!.map((h) => parseInt(h, 16))));
 }
 
-/** A write/read round-trip, not just an open port: the relay binds before its
- * startup probes finish, and events accepted in that window do not survive. */
-async function waitForBuzz(what: string): Promise<void> {
-	const deadline = Date.now() + 180_000;
+/** One NIP-42 write/read round-trip against an explicit URL + anchor. A write
+ * round-trip, not just an open port: the relay binds before its startup
+ * probes finish, and events accepted in that window do not survive. */
+async function probeRelay(url: string, cert: string | undefined, deadlineMs: number): Promise<void> {
+	const deadline = Date.now() + deadlineMs;
 	let lastError = "";
 	while (Date.now() < deadline) {
-		const client = new BuzzClient({ url: BUZZ_URL, signer: demoSigner(), reconnect: false, ca: roomCa() });
+		const client = new BuzzClient({
+			url,
+			signer: setup.attestOwner ? signerFor(PROBE_PROFILE) : demoSigner(),
+			reconnect: false,
+			ca: cert ? readFileSync(cert) : undefined,
+			wsImpl: wsImplFor(setup, scriptWs),
+			...(setup.attestOwner ? { ownerAttestation: attestationFor(PROBE_PROFILE) } : {}),
+		});
 		try {
 			await client.connect();
 			const probe = await createRoom(client, { name: `task:ollama-demo-probe:${Date.now().toString(36)}` });
@@ -310,12 +410,61 @@ async function waitForBuzz(what: string): Promise<void> {
 			await sleep(1_500);
 		}
 	}
-	throw new Error(`Buzz relay did not come back after ${what}: ${lastError}`);
+	throw new Error(lastError || "no answer");
+}
+
+/** Pick the URL + trust anchor that actually answers: the pinned URL first,
+ * then the TLS-fronted relay (the default this script may have just started),
+ * then plain. Every attempt is printed — a downed relay is loud, never a
+ * silent loop. */
+async function detectRelay(): Promise<void> {
+	if (BUZZ_URL) {
+		await probeRelay(BUZZ_URL, TLS_CERT, 15_000);
+		return;
+	}
+	const combos: { url: string; cert?: string }[] = [];
+	for (const cert of certCandidates()) {
+		combos.push({ url: "wss://localhost:3443", cert });
+	}
+	combos.push({ url: "ws://localhost:3000" });
+	for (const combo of combos) {
+		try {
+			await probeRelay(combo.url, combo.cert, 8_000);
+			BUZZ_URL = combo.url;
+			TLS_CERT = combo.cert;
+			console.log(
+				`> Relay detected: ${BUZZ_URL}${TLS_CERT ? ` (trusting ${TLS_CERT})` : " (plain)"}`,
+			);
+			if (combo.url.startsWith("ws:")) {
+				note("Fell back to PLAIN ws:// — fine for the agents, but the Buzz Desktop deep link needs wss:// (run scripts/buzz-tls-proxy.mjs).");
+			}
+			return;
+		} catch (error) {
+			console.error(
+				`[detect] ${combo.url} ${combo.cert ?? "(plain)"} → ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	}
+	throw new Error(
+		"Preflight requirement not met: no Buzz relay answered a NIP-42 round-trip on any known transport." +
+			"\nBring your relay up first (buzz checkout: `just relay`), keep the TLS terminator on :3443" +
+			" (this script starts scripts/buzz-tls-proxy.mjs when the port is free — its upstream must be a running relay on :3000)," +
+			" or pin it with DEMO_BUZZ_URL/DEMO_TLS_CERT.",
+	);
 }
 
 function demoSigner(): unknown {
 	const { secretKey } = generateKeypair() as { secretKey: Uint8Array };
 	return localSigner(secretKey);
+}
+
+/** The minted NIP-OA attestation stored in a demo profile's config. */
+function attestationFor(profile: string): unknown {
+	const att = setup.attestationFor(home, profile);
+	if (!att) {
+		throw new Error(`no owner attestation stored for ${profile} — did "room attest" run?`);
+	}
+	return att;
 }
 
 async function readRoom(profile: string, roomId: string): Promise<
@@ -324,7 +473,7 @@ async function readRoom(profile: string, roomId: string): Promise<
 	const deadline = Date.now() + 120_000;
 	let lastError = "";
 	while (Date.now() < deadline) {
-		const client = new BuzzClient({ url: BUZZ_URL, signer: signerFor(profile), reconnect: false, ca: roomCa() });
+		const client = new BuzzClient({ url: BUZZ_URL, signer: signerFor(profile), reconnect: false, ca: roomCa(), roomCipher: ROOM_CIPHER, wsImpl: wsImplFor(setup, scriptWs), ...(setup.attestOwner ? { ownerAttestation: attestationFor(profile) } : {}) });
 		try {
 			await client.connect();
 			const history = await readRoomHistory(client, roomId);
@@ -366,9 +515,29 @@ async function waitForOllama(): Promise<void> {
 async function main(): Promise<void> {
 	say("# AGX × Buzz × Ollama flow");
 	say("");
-	say(`Mode: ${MODE} · room relay: ${BUZZ_URL} · model: ${OLLAMA_MODEL}@${OLLAMA_HOST}`);
+	say(`Mode: ${MODE} · room relay: ${BUZZ_URL || "detected at preflight"} · model: ${OLLAMA_MODEL}@${OLLAMA_HOST}`);
 	say(`Scratch AGX_HOME: ${home}${process.env.DEMO_KEEP ? " (kept)" : ""}`);
+	if (!SEALED) {
+		note("Rooms are plaintext on the wire here. Run with DEMO_ROOM_KEY=1 to seal every room body client-side (AES-256-GCM): the relay operator and the human viewer in Buzz then see ciphertext — the agents still converse as usual, because they hold the key.");
+	}
 
+	if (setup.attestOwner) {
+		setup.ensureOwnerProfile(home);
+	}
+	if (setup.tailscale) {
+		const node = await setup.startScriptNode("agx-ollama");
+		scriptWs = node.wsImpl;
+		scriptNodeStop = node.stop;
+	}
+	if (setup.attestOwner) {
+		// The probe identity must exist and be attested BEFORE the probe: on a
+		// write-gated relay a fresh throwaway key cannot even answer the probe.
+		agxSync(PROBE_PROFILE, ["identity", "new"]);
+		if (setup.tailscale) {
+			agxSync(PROBE_PROFILE, ["tailscale", "enable", "--no-up", "--hostname", `agx-${PROBE_PROFILE}`]);
+		}
+		agxSync(PROBE_PROFILE, ["room", "attest", "--owner", setup.attestOwner, "--conditions", setup.attestConditions("any")]);
+	}
 	heading("Preflight — relay, TLS, payload transport, Ollama");
 	if (!(await portOpen(3443))) {
 		if (!TLS_CERT || !TLS_KEY) {
@@ -384,15 +553,24 @@ async function main(): Promise<void> {
 	} else {
 		note("Reusing the already-running TLS terminator on :3443.");
 	}
-	await waitForBuzz("preflight");
-	note(`Buzz relay answered a NIP-42 write round-trip at ${BUZZ_URL}.`);
-
-	if (await portOpen(7447)) {
-		note("Reusing the already-running AGX payload relay on 127.0.0.1:7447.");
+	await detectRelay();
+	note(`Buzz relay answered a NIP-42 write round-trip at ${BUZZ_URL}${TLS_CERT ? ` (trusting ${TLS_CERT})` : ""}.`);
+	if (setup.tailscale) {
+		await setup.probePayloadRelay(scriptWs, 120_000);
+		note(`Payload relay reachable at ${setup.payloadRelayUrl} (a kind-1059 REQ round-trip succeeded, through the same proxy).`);
 	} else {
-		startBackground("agx-relay", ["relay"]);
-		await until(() => portOpen(7447), 15_000, "the AGX payload relay");
-		note(`Started the AGX payload relay on ${AGX_RELAY_URL}.`);
+		// The payload relay must be OURS, and stay ours: the demos used to REUSE a
+		// relay already listening on 7447, but that relay is a child of whichever
+		// earlier run started it — when that run exits it takes the relay down, and
+		// this run's every later publish fails mid-flight (subtask publishes, the
+		// failure reply — a runaway of "publish failed" and a 300 s timeout).
+		// Aim this run's relay at a port WE own — the default 7447 when free, the
+		// next free port otherwise. A relay some other process left listening is
+		// never killed: it is not ours to kill.
+		await setup.ownLocalRelay();
+		startBackground("agx-relay", ["relay", "--port", String(setup.localRelayPort)]);
+		await until(() => portOpen(setup.localRelayPort), 15_000, "the AGX payload relay");
+		note(`Started the AGX payload relay on ${setup.payloadRelayUrl} (a port this run owns; nothing of anyone else's was killed).`);
 	}
 	await waitForOllama();
 	note(`Ollama answered at ${OLLAMA_HOST} with model ${OLLAMA_MODEL}.`);
@@ -409,10 +587,26 @@ async function main(): Promise<void> {
 		: ["ollama-requester", "ollama-lead"];
 	for (const profile of profiles) {
 		agxSync(profile, ["identity", "new"]);
-		agxSync(profile, ["config", "set", "relays", AGX_RELAY_URL]);
+		agxSync(profile, ["config", "set", "relays", setup.payloadRelayUrl]);
 		agxSync(profile, ["config", "set", "roomRelay", BUZZ_URL]);
 		agxSync(profile, ["config", "set", "org", displayNames[profile] ?? profile]);
 		if (TLS_CERT) agxSync(profile, ["config", "set", "roomRelayCa", TLS_CERT]);
+		if (setup.tailscale) {
+			// Opt in per profile; each agx child starts its own tsnet node
+			// lazily. Spawned on-demand sub-agents inherit the opt-in.
+			agxSync(profile, ["tailscale", "enable", "--no-up", "--hostname", `agx-${profile}`]);
+		}
+		if (setup.attestOwner) {
+			// The requester creates/staffs/posts — a time-bounded any-kind
+			// grant; the workers post kind 9 only.
+			const kinds = profile === "ollama-requester" ? "any" : "kind=9";
+			agxSync(profile, ["room", "attest", "--owner", setup.attestOwner, "--conditions", setup.attestConditions(kinds)]);
+		}
+	}
+	if (setup.tailscale) {
+		heading("The tailnet is verified");
+		// One enrollment check — the other profiles use the identical path.
+		agxSync("ollama-lead", ["tailscale", "up"]);
 	}
 	const npubOf = (profile: string): string => {
 		const run = agxSync(profile, ["identity", "show"]);
@@ -468,7 +662,10 @@ async function main(): Promise<void> {
 					"  and watch whether the conversation starts streaming live.",
 			);
 		} else {
-			note(`Human viewer: ${HUMAN_NPUB} — staffed right before the traffic starts (late staffing keeps their app's live route in step).`);
+			note(
+				`Human viewer: ${HUMAN_NPUB} — staffed right before the traffic starts (late staffing keeps their app's live route in step).` +
+					(SEALED ? " Their app renders the room as ciphertext — the operator's view, which is the point: an agent holding the key would report readable status through its own channels." : ""),
+			);
 		}
 	} else {
 		note("NO HUMAN STAFFED: rooms are member-only. A Buzz viewer who is not staffed sees the room and its participants but NOT A SINGLE MESSAGE. To watch as a human, rerun with: DEMO_HUMAN_NPUB=<your Buzz viewer npub>");
@@ -486,16 +683,26 @@ async function main(): Promise<void> {
 		signer: signerFor("ollama-requester"),
 		reconnect: true,
 		ca: roomCa(),
+		wsImpl: wsImplFor(setup, scriptWs),
+		...(setup.attestOwner ? { ownerAttestation: attestationFor("ollama-requester") } : {}),
+		// Ground truth for THIS script: the requester holds the room key, so
+		// sealed bodies print plain. The relay stored ciphertext.
+		roomCipher: ROOM_CIPHER,
 	});
 	await roomStreamClient.connect();
 	subscribeRoom(roomStreamClient, {
 		h: roomId,
 		onMessage: (message) => {
-			const preview = message.content.replace(/\s+/g, " ").slice(0, 140);
+			const preview = message.undecryptable
+				? "[sealed — no room key]"
+				: message.content.replace(/\s+/g, " ").slice(0, 140);
 			console.log(`[room] ${message.status ?? "chat"}  ${preview}`);
 		},
 	});
 	note("Streaming the room live ([room] lines = ground truth of the room's contents).");
+	if (SEALED) {
+		note(`The room is SEALED client-side (AES-256-GCM): this stream reads plain because the requester holds the key; the relay stores ciphertext only. Room key (share out-of-band, never with the relay): ${process.env.AGX_ROOM_KEY}`);
+	}
 
 	heading(`Start the agents (${MODE})`);
 	const serves: { child: ChildProcess; output: () => string }[] = [];
@@ -509,6 +716,7 @@ async function main(): Promise<void> {
 					// into the Buzz thread live, next to the lead's.
 					"--room", roomId,
 					"--handler", RUNNER,
+					...(setup.tailscale ? ["--tailscale"] : []),
 				]),
 			);
 		}
@@ -528,8 +736,12 @@ async function main(): Promise<void> {
 			"--profile", "ollama-lead",
 			"serve",
 			"--room", roomId,
-			"--room-listen",
+			...(setup.tailscale ? ["--tailscale"] : []),
 			...(MODE === "ondemand" ? ["--spawn-new", "--spawn-handler", RUNNER] : []),
+			// The spawned sub-agents must be ADMITTED by the room relay too:
+			// give each a fresh time-bounded attestation of its own (the
+			// parent's is signed for the parent's key and would not verify).
+			...(setup.attestOwner ? ["--spawn-owner", setup.attestOwner] : []),
 			"--handler", RUNNER,
 		]),
 	);
@@ -538,10 +750,10 @@ async function main(): Promise<void> {
 	note(
 		MODE === "ondemand"
 			? "Lead up with --spawn-new: peerless ctx.spawn calls will CREATE the sub-agents."
-			: "Lead up in the room with --room-listen.",
+			: "Lead up and attached to the room.",
 	);
 
-	heading("Request workflow.lead; ask a human question mid-task");
+	heading("Request workflow.lead");
 	if (HUMAN_NPUB && process.env.DEMO_STAFF_HUMAN !== "0") {
 		// Staffed NOW, seconds before the traffic: the app's live route starts
 		// when the member-added notice arrives while the viewer's app is
@@ -558,10 +770,6 @@ async function main(): Promise<void> {
 		"--timeout", "300000",
 	]);
 	await sleep(8_000); // the task lands; the model starts planning
-	const question = "what is the status of this task?";
-	const asked = agxSync("ollama-requester", ["room", "post", roomId, question]);
-	if (asked.code !== 0) throw new Error(`the human question failed: ${asked.stderr}`);
-	note("Untagged question posted into the room — the lead's room.message hook should answer it.");
 
 	const requestRun = await requestStarted;
 	if (requestRun.code !== 0) {
@@ -576,10 +784,6 @@ async function main(): Promise<void> {
 	note(`Room history: ${history.length} message(s); statuses = ${JSON.stringify(statuses)}.`);
 	if (!statuses.includes("completed")) {
 		throw new Error(`the room is missing a "completed" status: ${JSON.stringify(statuses)}`);
-	}
-	const answered = history.some((m) => m.status === "agent" && !m.content.includes("lead:"));
-	if (!answered) {
-		throw new Error("the lead never answered the human's question in the room");
 	}
 	for (const message of history) {
 		if (message.content.includes("4200") || message.content.includes("Pixel Partners")) {

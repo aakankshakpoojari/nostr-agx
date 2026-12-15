@@ -3,7 +3,7 @@ import { resolveApiCredentials, resolveProfileName } from "../lib/config.js";
 import { usageError } from "../lib/errors.js";
 import { heading, info, json, say, table } from "../lib/output.js";
 import { isPastedSecretKey } from "../lib/peer.js";
-import { renderListingRows } from "./listing.js";
+import { indexText, renderListingRows } from "./listing.js";
 
 export interface SearchOptions {
 	profile?: string;
@@ -55,7 +55,7 @@ export async function searchCommand(
 	}
 
 	heading(
-		`${result.total} result${result.total === 1 ? "" : "s"} — searching as "${creds.orgSlug}"`,
+		`${indexText(result.total)} result${result.total === 1 ? "" : "s"} — searching as "${indexText(creds.orgSlug)}"`,
 	);
 	table(renderListingRows(result.listings), [
 		"NAME",

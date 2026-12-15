@@ -11,6 +11,7 @@ import {
 import { BuzzClient, postStatus, publishProfile, staffRoom, subscribeRoom } from "@nostr-agx/buzz";
 import kleur from "kleur";
 import { effectiveProfile, resolveProfileName } from "../lib/config.js";
+import { getCredential } from "../lib/credentials.js";
 import { AgxCliError, EXIT } from "../lib/errors.js";
 import { loadIdentity } from "../lib/identity.js";
 import { createCollector } from "../lib/inbox.js";
@@ -23,17 +24,19 @@ import {
 import { heading, info, kv, say, shortNpub, warn } from "../lib/output.js";
 import { profileDir } from "../lib/paths.js";
 import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
-import { RoomStatusReporter, shouldReactToRoomMessage } from "../lib/room-reporter.js";
+import { RoomStatusReporter, roomFailureReason, shouldReactToRoomMessage } from "../lib/room-reporter.js";
+import { redactSecrets, rememberSecret } from "../lib/secrets.js";
 import {
 	ActivityHub,
 	ConsoleActivitySink,
 	JsonlActivitySink,
 	createActivityContext,
 	activityJournalPath,
+	type ActivityEvent,
 	type ActivitySink,
 	type HandlerActivityContext,
 } from "../lib/activity.js";
-import { loadRoomCa, resolveRoomEvents, resolveRoomRelayUrl } from "../lib/room-relay.js";
+import { loadRoomCa, resolveRoomAttestation, resolveRoomEvents, resolveRoomKey, resolveRoomKeyText, resolveRoomRelayUrl } from "../lib/room-relay.js";
 import {
 	capabilitiesToServe,
 	noTasksConflicts,
@@ -118,6 +121,10 @@ export interface ServeOptions {
 	roomEvents?: string;
 	/** PEM file to trust for a wss:// room relay with a private CA. */
 	roomCa?: string;
+	/** Client-side room encryption key (hex/base64, `agx room keygen` shape).
+	 * Seals every kind:9 body this serve posts and opens inbound ones; the
+	 * relay never sees the key. Default: AGX_ROOM_KEY, then roomKey. */
+	roomKey?: string;
 	/**
 	 * Also LISTEN to the room: human-typed messages (prose without a `status`
 	 * tag, not the serve's own) are handed to the handler module's reserved
@@ -125,6 +132,14 @@ export interface ServeOptions {
 	 * Without it, serve only writes status transitions.
 	 */
 	roomListen?: boolean;
+	/**
+	 * With a room key held, act on SEALED room messages only: a plaintext
+	 * kind:9 (from a member without the key) is shown but never run as a
+	 * prompt. Plaintext from an unkeyed member cannot be attributed or bound
+	 * the way a sealed body is, so a paranoid room turns it off entirely.
+	 * Without a key this has nothing to act on and does nothing.
+	 */
+	roomSealedOnly?: boolean;
 	/** Create sub-agents on demand when `ctx.spawn` has no peer and no agent
 	 * advertises the capability. The spawned agent is a throwaway profile that
 	 * serves only this one, and is torn down with its task. */
@@ -132,6 +147,12 @@ export interface ServeOptions {
 	/** Handler template every spawned sub-agent runs (default: serve's built-in
 	 * stand-in answering the spawned capability). */
 	spawnHandler?: string;
+	/** A profile on this host whose identity is a relay member: every spawned
+	 * sub-agent mints its own bounded NIP-OA attestation from it. The parent's
+	 * attestation is signed for the parent's key and would not verify for the
+	 * child's, so on a relay that admits by membership a spawned child is
+	 * refused until it holds an attestation of its own. */
+	spawnOwner?: string;
 }
 
 /** What a `--handler` module default-exports: capability key → implementation.
@@ -222,6 +243,12 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	const tasksEnabled = options.tasks !== false;
 	const profileName = resolveProfileName(options.profile);
 	const profile = effectiveProfile(profileName);
+	rememberSecret(profile.apiKey);
+	try {
+		rememberSecret(getCredential(profileName)?.apiKey);
+	} catch {
+		// Relay-only commands do not require readable API credentials.
+	}
 	const identity = loadIdentity(profileName);
 	const logger = makeLogger(options.verbose ?? false);
 	const releaseLock = acquireLock(profileName);
@@ -296,6 +323,16 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		new ConsoleActivitySink((line) => say(kleur.dim(`ACT   ${neutralizeControls(line)}`))),
 		new JsonlActivitySink(activityJournalPath(profileDir(profileName))),
 	];
+	// The durable activity journal, held out so the room reporters can record
+	// a LOST room post in it (see RoomStatusReporterOptions.lost).
+	const activityJournal = activitySinks[1] as JsonlActivitySink;
+	/** A room post that was refused or failed: the room is the shared record,
+	 * so the gap must be visible somewhere durable — stderr AND the journal,
+	 * regardless of --verbose (the reporter's logger is off by default). */
+	const reportLostRoomLine = async (event: ActivityEvent): Promise<void> => {
+		warn(neutralizeControls(event.text));
+		await activityJournal.emit(event);
+	};
 
 	// Room coordination: a pinned `--room` (every task) or the profile's local
 	// `rooms` bindings (capability → room, consulted per task). Bindings are
@@ -328,10 +365,14 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	const boundReporters: { capability?: string; room: string; reporter: RoomStatusReporter }[] = [];
 	if (options.room) {
 		const roomRelayUrl = resolveRoomRelayUrl(options.roomRelay, profile);
+		const ownerAttestation = resolveRoomAttestation(profile);
 		roomClient = new BuzzClient({
 			url: roomRelayUrl,
 			signer: identity.signer,
 			ca: loadRoomCa(options.roomCa, profile),
+			roomCipher: resolveRoomKey(options.roomKey, profile),
+			pubkey: identity.publicKey,
+			ownerAttestation,
 			// On the tailnet the room relay is dialed through the SAME proxied
 			// WebSocket the payload transport uses — one tsnet node, one route.
 			wsImpl: transport.webSocket,
@@ -357,6 +398,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			logger,
 			events: resolveRoomEvents(options.roomEvents, profile),
 			name: displayName,
+			lost: reportLostRoomLine,
 		});
 		await publishRoomProfile(roomClient);
 		boundReporters.push({ room: options.room, reporter: roomReporter });
@@ -373,6 +415,9 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 					url: roomRelayUrl,
 					signer: identity.signer,
 					ca: loadRoomCa(options.roomCa, profile),
+					roomCipher: resolveRoomKey(options.roomKey, profile),
+					pubkey: identity.publicKey,
+					ownerAttestation: resolveRoomAttestation(profile),
 					wsImpl: transport.webSocket,
 				});
 				roomClients.push(bindingClient);
@@ -386,6 +431,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 					logger,
 					events: binding.events ?? profileEvents,
 					name: displayName,
+					lost: reportLostRoomLine,
 				});
 				boundReporters.push({ capability: binding.capability, room: binding.room, reporter });
 				await publishRoomProfile(bindingClient);
@@ -577,7 +623,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			} else {
 				say(
 					kleur.red(
-						`REPLY failed: ${(res.errors ?? []).join("; ") || "no relay accepted the event"}`,
+						`REPLY failed: ${neutralizeControls(redactSecrets((res.errors ?? []).join("; "))) || "no relay accepted the event"}`,
 					),
 				);
 			}
@@ -633,6 +679,16 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			handler: options.spawnHandler,
 			roomRelay: profile.roomRelay ?? undefined,
 			roomRelayCa: profile.roomRelayCa ?? undefined,
+			// The room key TEXT (whatever precedence resolved it — flag, env or
+			// profile) carried to the child's serve BY ENVIRONMENT (never into
+			// the spawned profile). Without this a sub-agent posts its lifecycle
+			// lines UNSEALED whenever the parent's key came from --room-key or
+			// the profile: it inherits the key only when AGX_ROOM_KEY rode the
+			// environment.
+			roomKey: resolveRoomKeyText(options.roomKey, profile),
+			// Admission on a membership-gated relay: mint each child its own
+			// attestation from an owner profile on this host.
+			attestOwner: options.spawnOwner,
 			tailscale: profile.tailscale,
 			roomEvents: resolveRoomEvents(options.roomEvents, profile),
 			// The sub-agent JOINS the room(s) live: staffed by this serve (it
@@ -676,12 +732,15 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	// --room-listen: subscribe to the room's kind 9 traffic and let the handler
 	// run the conversation. The module may reserve a `room.message` hook:
 	//   room.message: (message, ctx) => string | { text, status?, to? } | undefined
-	// `message` = { text, from, npub, eventId, channelId, status, to }; `ctx` is
-	// the same activity context the capability handlers get (log, progress,
-	// notify, spawn). Whatever the hook returns is posted back into the room —
-	// addressed to the sender and tagged `agent`, so the addressee can react
-	// while other listeners stay quiet. Undefined posts nothing. Actual task
-	// payloads still travel the 1:1 transport, never the room.
+	// `message` = { text, from, npub, eventId, channelId, status, to, sealed };
+	// `ctx` is the same activity context the capability handlers get (log,
+	// progress, notify, spawn). `sealed` says whether the body was sealed (and
+	// opened under this serve's room key) — the room is the shared record, so
+	// a handler that forwards lines onward should carry the mark. Whatever the
+	// hook returns is posted back into the room — addressed to the sender and
+	// tagged `agent`, so the addressee can react while other listeners stay
+	// quiet. Undefined posts nothing. Actual task payloads still travel the
+	// 1:1 transport, never the room.
 	const roomListenerHook = options.roomListen === true ? handlers[ROOM_LISTENER_HOOK] : undefined;
 	if (options.roomListen === true && !roomListenerHook) {
 		warn(
@@ -699,6 +758,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 						channelId: string;
 						status: string | null;
 						to: string | null;
+						sealed: boolean;
 					},
 					ctx: HandlerActivityContext,
 			  ) => unknown)
@@ -709,14 +769,59 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		// is bounded: a chatty room must not become an infinite echo chamber.
 		const MAX_ROOM_REPLIES = 20;
 		let roomReplies = 0;
+		// The relay sends what the room already holds, then EOSE, and does both
+		// again after a reconnect. What was there when serve started is history;
+		// after that, each message is handled once.
+		const seenRoomEvents = new Set<string>();
+		// Far more than a relay replays (Buzz sends its newest 1000), so past
+		// this the oldest id can be forgotten.
+		const MAX_SEEN_ROOM_EVENTS = 10_000;
+		let roomHistoryDone = false;
 		subscribeRoom(roomClient, {
 			h: roomId,
+			onEose: () => {
+				roomHistoryDone = true;
+			},
+			onClosed: (reason) => {
+				warn(
+					`       the room relay ended the subscription: ${neutralizeControls(reason.slice(0, 200))}. Not listening to the room until the connection is made again or serve restarts.`,
+				);
+			},
 			onMessage: (message) => {
-				if (!shouldReactToRoomMessage(message, identity.publicKey)) {
+				// Only messages meant for this serve are remembered: its own
+				// status lines would otherwise fill the set.
+				if (!shouldReactToRoomMessage(message, identity.publicKey) || seenRoomEvents.has(message.eventId)) {
+					return;
+				}
+				seenRoomEvents.add(message.eventId);
+				if (seenRoomEvents.size > MAX_SEEN_ROOM_EVENTS) {
+					seenRoomEvents.delete(seenRoomEvents.values().next().value as string);
+				}
+				if (!roomHistoryDone) {
 					return;
 				}
 				const npub = toDisplayNpub(message.pubkey);
 				say("");
+				if (message.undecryptable) {
+					// A sealed body this serve cannot open: never shown to the
+					// handler (ciphertext is not prose), never echoed as noise.
+					say(`${kleur.cyan("ROOM ")} from ${shortNpub(npub)}  ${kleur.dim("[sealed — no room key, or a key that does not match]")}`);
+					return;
+				}
+				// A keyed serve receiving PLAINTEXT: anyone admitted to the room
+				// can post a line a keyed agent would otherwise run as a prompt.
+				// `--room-sealed-only` refuses to act on it; otherwise act, but
+				// say so — the operator sees exactly what was trusted.
+				const holdingKey = roomClient?.roomCipher !== undefined;
+				if (holdingKey && !message.sealed) {
+					if (options.roomSealedOnly === true) {
+						say(
+							`${kleur.cyan("ROOM ")} from ${shortNpub(npub)}  ${kleur.yellow("[plaintext ignored — sealed-only]")}`,
+						);
+						return;
+					}
+					warn(`       plaintext room line from ${shortNpub(npub)} acted on while a room key is held (use --room-sealed-only to refuse unsealed prompts)`);
+				}
 				say(
 					`${kleur.cyan("ROOM ")} from ${shortNpub(npub)}  ${kleur.dim(neutralizeControls(message.content.slice(0, 120)))}`,
 				);
@@ -739,6 +844,10 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 								channelId: roomId,
 								status: message.status,
 								to: message.to,
+								// Was this line sealed (and opened under the room key)?
+								// The room is the shared record: a handler that forwards
+								// lines onward should carry the mark.
+								sealed: message.sealed === true,
 							},
 							createActivityContext({
 								hub: activityHub,
@@ -852,8 +961,12 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 										String(error instanceof Error ? error.message : error),
 									).slice(0, 500)}`,
 						);
+						// The room is told what the peer is told, never the raw error:
+						// it may carry internals or echo the payload, and the room is a
+						// wider audience than the peer.
+						const reason = roomFailureReason(error, withhold);
 						for (const reporter of taskReports) {
-							await reporter.failed(task, error instanceof Error ? error.message : String(error));
+							await reporter.failed(task, reason);
 						}
 						throw error;
 					}

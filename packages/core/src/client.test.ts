@@ -2679,6 +2679,162 @@ describe("AgxClient task request/response", () => {
 		await expect(p2).rejects.not.toThrow(/db-host/);
 	});
 
+	describe("an error class from another copy of @nostr-agx/core", () => {
+		// A handler loaded from its own install (`agx serve --handler x.mjs`)
+		// imports a different copy of these classes than the client that runs it,
+		// and `instanceof` does not match across copies.
+		let copy: typeof import("./errors");
+		beforeEach(async () => {
+			vi.resetModules();
+			copy = await import("./errors");
+			expect(copy.AgxPublicError).not.toBe(AgxPublicError);
+			expect(copy.AgxTaskDeclined).not.toBe(AgxTaskDeclined);
+		});
+
+		/** Run one request whose handler throws `thrown()`. Returns the message
+		 * the requester's promise rejected with and the replies Bob sent. The
+		 * short timeout turns a dropped result into a fast, labelled failure. */
+		async function outcome(thrown: () => unknown) {
+			const alice = new AgxClient({ transport: bus.transport(ALICE) });
+			const bob = new AgxClient({
+				transport: bus.transport(BOB),
+				authorize: "accept-all",
+			});
+			bob.handle("x.y", () => {
+				throw thrown();
+			});
+			const pending = alice.request(BOB, "x.y", {}, { timeoutMs: 200 });
+			await bob.pump();
+			const replies = (bus.inbox.get(ALICE) ?? []).map((m) =>
+				parseTaskEnvelope(m.text),
+			);
+			await alice.pump();
+			const error = await pending.then(
+				() => new Error("request unexpectedly completed"),
+				(e: unknown) => e as Error,
+			);
+			return { message: error.message, replies };
+		}
+
+		it("forwards the message of an AgxPublicError from another copy", async () => {
+			const got = await outcome(() => new copy.AgxPublicError("invoice not found"));
+			expect(got.message).toBe("invoice not found");
+			expect(got.replies).toEqual([
+				expect.objectContaining({ t: "res", status: "failed", error: "invoice not found" }),
+			]);
+		});
+
+		it("forwards the message of a subclass of another copy's AgxPublicError", async () => {
+			class NotFound extends copy.AgxPublicError {}
+			const got = await outcome(() => new NotFound("invoice not found"));
+			expect(got.message).toBe("invoice not found");
+		});
+
+		it("still forwards the message of a subclass of this copy's AgxPublicError", async () => {
+			class NotFound extends AgxPublicError {}
+			const got = await outcome(() => new NotFound("invoice not found"));
+			expect(got.message).toBe("invoice not found");
+		});
+
+		it("keeps the 2000-character limit for another copy's AgxPublicError", async () => {
+			const got = await outcome(() => new copy.AgxPublicError("x".repeat(2001)));
+			expect(got.message).toBe("x".repeat(2000));
+		});
+
+		it("sends nothing back for another copy's AgxTaskDeclined and records the task as handled", async () => {
+			const alice = new AgxClient({ transport: bus.transport(ALICE) });
+			const bob = new AgxClient({
+				transport: bus.transport(BOB),
+				authorize: "accept-all",
+			});
+			const handler = vi.fn(() => {
+				throw new copy.AgxTaskDeclined("another instance has it");
+			});
+			bob.handle("x.y", handler);
+			void alice.request(BOB, "x.y", {}, { timeoutMs: 0 });
+			await new Promise((r) => setTimeout(r, 0));
+			const { complete } = await bob.pump();
+			expect(complete).toBe(true);
+			expect(bus.inbox.get(ALICE) ?? []).toHaveLength(0);
+			await bob.pump();
+			expect(handler).toHaveBeenCalledTimes(1);
+		});
+
+		it("hides an Error that is only named AgxPublicError", async () => {
+			const got = await outcome(() =>
+				Object.assign(new Error("connection to db-host:5432 failed"), {
+					name: "AgxPublicError",
+				}),
+			);
+			expect(got.message).toBe("handler failed");
+			expect(got.replies).toEqual([
+				expect.objectContaining({ status: "failed", error: "handler failed" }),
+			]);
+		});
+
+		it("hides a plain object shaped like an AgxPublicError", async () => {
+			const got = await outcome(() => ({
+				name: "AgxPublicError",
+				message: "connection to db-host:5432 failed",
+			}));
+			expect(got.message).toBe("handler failed");
+		});
+
+		it("hides an AgxPublicError from a copy that has no mark (an older release)", async () => {
+			class OlderAgxPublicError extends Error {
+				constructor(message: string) {
+					super(message);
+					this.name = "AgxPublicError";
+				}
+			}
+			const got = await outcome(() => new OlderAgxPublicError("invoice not found"));
+			expect(got.message).toBe("handler failed");
+		});
+
+		it("hides an error that only copied an AgxPublicError's own properties", async () => {
+			const assigned = await outcome(() =>
+				Object.assign(
+					new Error("connection to db-host:5432 failed"),
+					new copy.AgxPublicError("invoice not found"),
+				),
+			);
+			expect(assigned.message).toBe("handler failed");
+			const spread = await outcome(() => ({
+				...new AgxPublicError("invoice not found"),
+				message: "connection to db-host:5432 failed",
+			}));
+			expect(spread.message).toBe("handler failed");
+		});
+
+		it("reports an Error that is only named AgxTaskDeclined as a failure", async () => {
+			const got = await outcome(() =>
+				Object.assign(new Error("connection to db-host:5432 failed"), {
+					name: "AgxTaskDeclined",
+				}),
+			);
+			expect(got.message).toBe("handler failed");
+			expect(got.replies).toEqual([
+				expect.objectContaining({ status: "failed", error: "handler failed" }),
+			]);
+		});
+
+		it("sends the generic failure, as a string, for a public error whose message is not a string", async () => {
+			for (const make of [
+				() => new copy.AgxPublicError("invoice not found"),
+				() => new AgxPublicError("invoice not found"),
+			]) {
+				bus = new MemoryBus();
+				const got = await outcome(() =>
+					Object.assign(make(), { message: { host: "db-host:5432" } }),
+				);
+				expect(got.message).toBe("handler failed");
+				expect(got.replies).toEqual([
+					expect.objectContaining({ status: "failed", error: "handler failed" }),
+				]);
+			}
+		});
+	});
+
 	describe("a public error message longer than the 2000-character result limit", () => {
 		/** Run one request whose handler throws `AgxPublicError(message)` and return
 		 * what the requester's promise settled with. The short timeout turns a
