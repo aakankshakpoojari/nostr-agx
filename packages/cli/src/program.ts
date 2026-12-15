@@ -48,6 +48,8 @@ import { relayCommand } from "./commands/relay.js";
 import {
 	roomCloseCommand,
 	roomCreateCommand,
+	roomKeygenCommand,
+	roomAttestCommand,
 	roomListCommand,
 	roomPostCommand,
 	roomStaffCommand,
@@ -91,6 +93,34 @@ import { AGX_CLI_VERSION } from "./lib/version.js";
 const CATEGORY_HELP =
 	"category slug (repeatable): finance, sales, marketing, customer-support, hr, legal, operations, engineering, devops, data, research, productivity, communication, commerce, security";
 
+/**
+ * An unknown-command or unknown-option parser error (the two that quote only the
+ * typed token) whose token holds a run of 56 or more hex digits, in any case. 56
+ * rather than exactly 64 so a key pasted a few digits short, long or doubled is
+ * hidden too, while a 40-digit commit id and a 55-digit run stay visible. Matched
+ * anywhere in the token, so also behind `--`, `-`, a quote or a line break, or
+ * with `=value` after it. A real command or option name never holds such a run.
+ * NOT handled, by choice: a key with a separator inside it (dash, space,
+ * zero-width character), which breaks the run. This is the narrow part of the
+ * open question whether agx should hide ANY long hex string (issue #57): every
+ * other parser error, including "too many arguments" that shows a hex public key,
+ * is left as it is.
+ */
+const UNKNOWN_NAME_WITH_HEX_KEY = /^error: unknown (?:command|option) '[\s\S]*[0-9a-f]{56,}/i;
+
+/**
+ * The "too many arguments" parser error, which quotes EVERY extra word typed. Only
+ * `gateway` gets this match (see where it is set): it is the one command with its own
+ * action and subcommands, so there a mistyped subcommand word is "too many arguments",
+ * not "unknown command". Everywhere else this error may legitimately show a hex public
+ * key (`agx send <pubkey> hello world`), which is the open question of issue #57.
+ */
+const EXCESS_ARGUMENTS_WITH_HEX_KEY = /^error: too many arguments[\s\S]*[0-9a-f]{56,}/i;
+
+/** Printed instead of a parser error that quotes a long hex string where a command or option name belongs. */
+const PARSER_ERROR_WITH_HEX_KEY =
+	"error: a long hex string that may be a secret key sits where a command or option name belongs, so the error that quotes it is not shown. Check the arguments with `agx --help`.\n";
+
 /** Printed instead of a parser error that quotes a secret key. */
 const PARSER_ERROR_WITH_SECRET_KEY =
 	"error: the command line contains a secret key (nsec1…), so the error that quotes it is not shown. Check the arguments with `agx --help`.\n";
@@ -124,14 +154,28 @@ export function buildProgram(): Command {
 	// Set before any subcommand exists: subcommands copy it when created.
 	program.exitOverride();
 
+	/**
+	 * What to print for a parser error: the text itself, or a fixed message when it quotes a
+	 * secret key (nsec1 first, then a hex key typed as a command or option name). The
+	 * excess-arguments match is opt-in, for `gateway` only.
+	 */
+	function parserErrorText(text: string, excessArgumentsToo = false): string {
+		if (holdsSecretKey(text)) {
+			return PARSER_ERROR_WITH_SECRET_KEY;
+		}
+		if (UNKNOWN_NAME_WITH_HEX_KEY.test(text) || (excessArgumentsToo && EXCESS_ARGUMENTS_WITH_HEX_KEY.test(text))) {
+			return PARSER_ERROR_WITH_HEX_KEY;
+		}
+		return text;
+	}
+
 	// The parser writes its own usage errors straight to stderr and quotes what was typed
 	// (`unknown command '<arg>'`, `too many arguments …: <all args>`), so they never pass
 	// through redactSecrets. A secret key typed where a command or argument belongs must
 	// not come back: the message is replaced, not edited, so no part of it survives.
+	// A long hex string (56+ digits) typed as a command or option name gets the same treatment.
 	// Set before any subcommand exists: subcommands copy it when created.
-	program.configureOutput({
-		outputError: (text, write) => write(holdsSecretKey(text) ? PARSER_ERROR_WITH_SECRET_KEY : text),
-	});
+	program.configureOutput({ outputError: (text, write) => write(parserErrorText(text)) });
 
 	program
 		.name("agx")
@@ -563,8 +607,16 @@ export function buildProgram(): Command {
 		)
 		.option("--room-ca <path>", "PEM file to trust for a wss:// room relay with a private CA (default: the profile's roomRelayCa)")
 		.option(
+			"--room-key <key>",
+			"seal room bodies client-side (AES-256; default: AGX_ROOM_KEY, then the profile's roomKey — every member needs the same key, the relay never gets it)",
+		)
+		.option(
 			"--room-listen",
 			"with --room: also listen for human-typed messages and answer through the handler's `room.message` hook",
+		)
+		.option(
+			"--room-sealed-only",
+			"with --room-key: act on sealed room messages only — plaintext lines from unkeyed members are shown but never run as prompts",
 		)
 		.option(
 			"--spawn-new",
@@ -573,6 +625,10 @@ export function buildProgram(): Command {
 		.option(
 			"--spawn-handler <file>",
 			"handler template spawned sub-agents run (default: the built-in stand-in answering the spawned capability)",
+		)
+		.option(
+			"--spawn-owner <profile>",
+			"with --spawn-new: a relay-member profile on this host; every spawned sub-agent mints its own time-bounded NIP-OA attestation from it (the parent's attestation is signed for the parent's key)",
 		)
 		.option("--poll-interval <ms>", "poll interval in milliseconds", "3000")
 		.option(
@@ -648,6 +704,9 @@ export function buildProgram(): Command {
 		.command("revoke <id>")
 		.description("revoke an API key; a running gateway refuses it at once")
 		.action((id: string, options) => gatewayKeyRevokeCommand(id, withGlobals(options)));
+	// Only now, after `key` and its subcommands exist: configureOutput builds a NEW object, and
+	// commands created earlier keep the root's, so `gateway key new <hex>` is deliberately unchanged.
+	gateway.configureOutput({ outputError: (text, write) => write(parserErrorText(text, true)) });
 
 	program
 		.command("inbox")
@@ -656,7 +715,7 @@ export function buildProgram(): Command {
 		.option("--unread", "list every unread message, not only the new ones")
 		.option("--thread <contextId>", "list one thread")
 		.option("--full-ids", "print full npubs and ids")
-		.option("--summary", "counts only, no peer text (safe for a hook)")
+		.option("--summary", "counts only, no peer text (safe for a hook; works while serve runs)")
 		.option("-v, --verbose", "log transport activity")
 		.action((options) => inboxCommand(withGlobals(options)));
 
@@ -722,7 +781,7 @@ export function buildProgram(): Command {
 				const replacement = missingMessageLine(text);
 				write(
 					replacement ??
-						(holdsSecretKey(text) ? PARSER_ERROR_WITH_SECRET_KEY : text),
+						(parserErrorText(text)),
 				);
 			},
 		})
@@ -746,7 +805,7 @@ export function buildProgram(): Command {
 		.command("request <peer> <capability>")
 		.description("invoke a capability on another agent and await the result")
 		.option("--payload <json>", "JSON payload", "{}")
-		.option("--timeout <ms>", "how long to wait", "30000")
+		.option("--timeout <ms>", "how long to wait, in milliseconds (1 to 2147483647)", "30000")
 		.option(
 			"--room <mode>",
 			"`auto`: create a Buzz room for this task and staff the peer before requesting",
@@ -827,6 +886,7 @@ export function buildProgram(): Command {
 		.option("--status <word>", "machine-readable status word, tagged as `status`")
 		.option("--relay <url>", "the Buzz relay (default: the profile's roomRelay)")
 		.option("--ca <path>", "PEM file to trust for a wss:// relay with a private CA (default: the profile's roomRelayCa)")
+		.option("--room-key <key>", "seal the body client-side (AES-256; default: AGX_ROOM_KEY, then the profile's roomKey — every member needs the same key, the relay never gets it)")
 		.action((channelId, message, options) =>
 			roomPostCommand(channelId, message, withGlobals(options)),
 		);
@@ -841,6 +901,20 @@ export function buildProgram(): Command {
 		.description("list this profile's task↔room mappings and their states")
 		.option("--full-ids", "print full channel ids")
 		.action((options) => roomListCommand(withGlobals(options)));
+	room
+		.command("keygen")
+		.description(
+			"generate a fresh AES-256 room key (client-side encryption the relay cannot read); share it out-of-band with the room's members only",
+		)
+		.action((options) => roomKeygenCommand(withGlobals(options)));
+	room
+		.command("attest")
+		.description(
+			"owner-attest THIS profile (NIP-OA): the owner profile signs a reusable credential this profile's room connections present on their NIP-42 AUTH, so the relay admits the agent through its owner's membership — no per-agent relay admission; room staffing governs the rest",
+		)
+		.option("--owner <profile>", "the owner profile (same AGX_HOME) whose membership backs this agent")
+		.option("--conditions <string>", "NIP-OA clauses, e.g. 'kind=9' (default) or 'kind=9&created_at<…' for a bounded lifetime; empty = any kind")
+		.action((options) => roomAttestCommand(withGlobals(options)));
 
 	// ------------------------------------------------------------ tailscale
 

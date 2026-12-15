@@ -2,6 +2,8 @@ import type { AgxLogger } from "@nostr-agx/core";
 import { type AgxSigner } from "@nostr-agx/nostr";
 import { type Event, type EventTemplate, type Filter, getEventHash, verifyEvent } from "nostr-tools";
 import WebSocket from "ws";
+import type { RoomCipher } from "./cipher.js";
+import { attestationAuthTag, type OwnerAttestation } from "./owner-attestation.js";
 
 /**
  * A WebSocket client for a self-hosted Buzz relay.
@@ -80,6 +82,24 @@ export interface BuzzClientOptions {
 	ca?: TlsCa;
 	/** Reconnect on close (default true). */
 	reconnect?: boolean;
+	/** Client-side room encryption (BYO key). Held for the room layer, which
+	 * seals kind:9 bodies before publish and opens inbound ones; this client
+	 * itself never interprets it. The key is generated out-of-band and is
+	 * never sent to the relay — with a cipher set, the relay only ever relays
+	 * ciphertext. */
+	roomCipher?: RoomCipher;
+	/** Hex pubkey of the signer's identity. With a `roomCipher` set, the v2
+	 * seal binds it into every body's AAD so a member cannot re-post a sealed
+	 * body under their own key or tags. Required to SEAL with a cipher; a
+	 * read-only client may omit it. */
+	pubkey?: string;
+	/** NIP-OA owner attestation (see owner-attestation.ts): the OWNER
+	 * authorizes THIS agent key to publish under its own authorship. Carried
+	 * as an `auth` tag on the NIP-42 AUTH event (kind 22242), so a relay's
+	 * membership gate can admit the agent through its owner's membership —
+	 * no per-agent admission at the relay, room staffing governs the rest.
+	 * Reused on every (re)connect. */
+	ownerAttestation?: OwnerAttestation;
 }
 
 type SocketLike = {
@@ -190,6 +210,11 @@ interface ActiveSubscription {
  */
 export class BuzzClient {
 	readonly url: string;
+	/** The room cipher, when this client was built with one. Read by the room
+	 * layer (`room.ts`); see {@link BuzzClientOptions.roomCipher}. */
+	readonly roomCipher: RoomCipher | undefined;
+	/** The signer's hex pubkey, when provided (see BuzzClientOptions.pubkey). */
+	readonly pubkey: string | undefined;
 	private readonly signer: AgxSigner;
 	private readonly logger: AgxLogger | undefined;
 	private readonly wsImpl: unknown;
@@ -197,6 +222,8 @@ export class BuzzClient {
 	private readonly reconnectEnabled: boolean;
 
 	private socket: SocketLike | null = null;
+	/** NIP-OA owner attestation (see BuzzClientOptions.ownerAttestation). */
+	private ownerAttestation?: OwnerAttestation;
 	/** The in-flight `connect()`, so concurrent callers await one dial. */
 	private connectPromise: Promise<void> | null = null;
 	/** Resolves the in-flight `connect()`. */
@@ -220,6 +247,9 @@ export class BuzzClient {
 
 	constructor(options: BuzzClientOptions) {
 		this.url = options.url;
+		this.roomCipher = options.roomCipher;
+		this.pubkey = options.pubkey;
+		this.ownerAttestation = options.ownerAttestation;
 		this.signer = options.signer;
 		this.logger = options.logger;
 		this.wsImpl = options.wsImpl ?? WebSocket;
@@ -415,6 +445,9 @@ export class BuzzClient {
 			tags: [
 				["relay", this.url],
 				["challenge", challenge],
+				// NIP-OA owner attestation, when minted: the relay's membership
+				// gate can admit this agent through its owner's membership.
+				...(this.ownerAttestation ? [attestationAuthTag(this.ownerAttestation)] : []),
 			],
 			content: "",
 		};

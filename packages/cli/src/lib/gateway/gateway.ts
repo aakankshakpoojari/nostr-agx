@@ -18,15 +18,15 @@ import { effectiveProfile } from "../config.js";
 import { loadIdentity } from "../identity.js";
 import { createCollector } from "../inbox.js";
 import { acquireLock } from "../lock.js";
-import { profileDir } from "../paths.js";
-import { isPastedSecretKey, toHexPubkey } from "../peer.js";
-import { FileSeenStore, loadState, updateState } from "../state.js";
+import { gatewayRequesterSeenPath, profileDir } from "../paths.js";
+import { toHexPubkey } from "../peer.js";
+import { FileSeenStore, loadRequesterState, loadState, saveRequesterState, updateState } from "../state.js";
 import { MessageStore } from "../store/message-store.js";
 import { createTransport } from "../transport.js";
 import { AGX_CLI_VERSION } from "../version.js";
 import { DeliveryQueue, deliver } from "./delivery.js";
 import { messageEvent, receiptEvent, taskEvent } from "./events.js";
-import { ApiError, readJson, sendError, sendJson } from "./http.js";
+import { ApiError, readJson, sendError, sendJson, shown } from "./http.js";
 import { MAX_BACKGROUND_TASKS_IN_FLIGHT, parseIdempotencyKey, TaskOperationStore } from "./idempotency.js";
 import { verifyGatewayKey } from "./keys.js";
 import { type OperationDeps, parseTaskRequest, readCard, runRecoveredTaskRequest, runTaskRequest, sendMessage } from "./operations.js";
@@ -136,11 +136,6 @@ function nowSec(): number {
 	return Math.floor(Date.now() / 1000);
 }
 
-/** A request path or id as it may be quoted in an answer or a log line: never a pasted secret key. */
-function shown(value: string): string {
-	return isPastedSecretKey(value) ? "(a value with a secret key, not shown)" : value;
-}
-
 function bearer(req: IncomingMessage): string {
 	const header = req.headers.authorization ?? "";
 	return header.startsWith("Bearer ") ? header.slice(7).trim() : "";
@@ -212,6 +207,12 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 			onFailure: (subscription, eventId, detail) =>
 				log(`DROP  delivery of ${eventId.slice(0, 8)} to ${subscription.id} failed: ${detail}`),
 		});
+		const requesterState = loadRequesterState(name);
+		const requesterSeen = new FileSeenStore(name, {
+			path: gatewayRequesterSeenPath(name),
+			cursor: requesterState.cursor,
+		});
+		let requesterCursor = requesterState.cursor;
 		const requester = new Requester(
 			transport,
 			options.logger,
@@ -224,6 +225,16 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 					(options.maxBackgroundTasksInFlight ?? MAX_BACKGROUND_TASKS_IN_FLIGHT),
 				taskOperations.list().length,
 			),
+			{
+				seen: requesterSeen,
+				cursorStore: {
+					load: () => requesterCursor,
+					save: (nextCursor) => {
+						requesterCursor = nextCursor;
+						saveRequesterState(name, { version: 1, cursor: nextCursor });
+					},
+				},
+			},
 		);
 		const deps: OperationDeps = {
 			npub: identity.npub,

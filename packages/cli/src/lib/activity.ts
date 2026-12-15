@@ -164,7 +164,7 @@ export class ActivityHub {
 		}
 		// auto: nothing existing serves it — create one if the host allows.
 		if (this.provider) {
-			return this.spawnNew(capability, payload, opts, extra);
+			return this.spawnNew(capability, payload, opts, extra, parent);
 		}
 		throw new Error(
 			`no agent currently advertises "${capability}" — pass { peer } to pin one, or enable --spawn-new to create agents on demand`,

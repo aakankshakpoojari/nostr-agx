@@ -14,6 +14,9 @@ importers:
 
   integrations/buzz:
     dependencies:
+      '@noble/curves':
+        specifier: 2.0.1
+        version: 2.0.1
       nostr-tools:
         specifier: ^2.25.0
         version: 2.25.0(typescript@5.9.3)

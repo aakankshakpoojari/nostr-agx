@@ -13,6 +13,25 @@ export {
 	type TlsCa,
 } from "./client.js";
 export {
+	aesRoomCipher,
+	decodeRoomKey,
+	encodeRoomKey,
+	generateRoomKey,
+	isEncryptedRoomText,
+	ROOM_KEY_BYTES,
+	ROOM_SEAL_PREFIX,
+	type RoomCipher,
+} from "./cipher.js";
+export {
+	assertAttestationConditions,
+	attestationAuthTag,
+	attestationPreimage,
+	mintOwnerAttestation,
+	verifyOwnerAttestation,
+	AGENT_AUTH_DOMAIN,
+	type OwnerAttestation,
+} from "./owner-attestation.js";
+export {
 	ROOM_CHAT_KIND,
 	ROOM_CREATE_KIND,
 	ROOM_DISCOVERY_KIND,
@@ -39,5 +58,6 @@ export {
 	staffRoom,
 	subscribeRoom,
 	toRoomMessage,
+	roomSealAad,
 } from "./room.js";
 export { publishProfile, type PublishProfileParams } from "./profile.js";

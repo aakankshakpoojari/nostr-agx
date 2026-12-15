@@ -14,6 +14,7 @@ import {
 	loadConfig,
 	migrateLegacyKeysNow,
 	rebindHint,
+	refuseSecretKeyAsProfileName,
 	resolveProfileName,
 	saveConfig,
 	updateProfile,
@@ -99,7 +100,7 @@ export function configShowCommand(options: ConfigOptions): void {
 		);
 	}
 	const profileName = resolveProfileName(options.profile);
-	const { apiKey: _key, ...profile } = effectiveProfile(profileName);
+	const { apiKey: _key, roomKey: _roomKey, ...profile } = effectiveProfile(profileName);
 	const credentials = credentialSummary(profileName);
 	heading(`profile "${profileName}"`);
 	kv("apiBaseUrl", profile.apiBaseUrl);
@@ -113,6 +114,7 @@ export function configShowCommand(options: ConfigOptions): void {
 	kv("relays", profile.relays.join(", "));
 	kv("roomRelay", profile.roomRelay);
 	kv("roomEvents", profile.roomEvents);
+	kv("roomKey", _roomKey ? `${maskKey(_roomKey)} (room bodies sealed client-side)` : null);
 	kv(
 		"rooms",
 		profile.rooms.length === 0
@@ -123,7 +125,12 @@ export function configShowCommand(options: ConfigOptions): void {
 	kv("nip05", profile.nip05);
 	kv("allow", `${profile.allow.length} peer(s)`);
 	kv("file", configPath());
-	json({ profile: profileName, ...profile, credentials });
+	json({
+		profile: profileName,
+		...profile,
+		roomKey: maskKey(_roomKey),
+		credentials,
+	});
 }
 
 async function setApiKey(
@@ -283,6 +290,7 @@ export async function configSetCommand(
 }
 
 export function configUseCommand(profileName: string): void {
+	refuseSecretKeyAsProfileName(profileName, "argument");
 	// The lock covers the read and the write, so a profile created or an allowlist changed by a
 	// command running at the same time is not dropped.
 	const created = withConfigLock(() => {

@@ -1,9 +1,10 @@
 import { postStatus } from "@nostr-agx/buzz";
 import type { BuzzClient } from "@nostr-agx/buzz";
 import type { ActivityEvent, ActivitySink } from "./activity.js";
-import type { AgxLogger, Task } from "@nostr-agx/core";
+import { AgxPublicError, AgxTaskDeclined, type AgxLogger, type Task } from "@nostr-agx/core";
 import { oneLineJson } from "./inbound-lines.js";
 import { toDisplayNpub } from "./peer.js";
+import { warn } from "./output.js";
 import type { RoomRecord, RoomStore, RoomTaskState } from "./store/room-store.js";
 
 /**
@@ -44,6 +45,13 @@ export interface RoomStatusReporterOptions {
 	/** The agent's display name, prefixed to every posted line so a human
 	 * reads WHO said it without decoding a key. */
 	name?: string;
+	/** Called when a room post is LOST (refused by the relay, or the publish
+	 * failed): the room is the shared record, so a gap must be findable
+	 * somewhere durable — serve wires this to stderr AND the activity journal
+	 * (activity.jsonl). The reporter's `logger` is off unless --verbose, so
+	 * without this a lost received/working/completed line would leave NO
+	 * trace anywhere. Default: a plain stderr warning. */
+	lost?: (event: ActivityEvent) => void | Promise<void>;
 }
 
 /**
@@ -71,6 +79,44 @@ export function shouldReactToRoomMessage(
 		return false;
 	}
 	return message.to == null || message.to === ownPubkey;
+}
+
+/** The longest public error the room repeats: the same cap core puts on the
+ * error it sends the peer. */
+const MAX_ROOM_FAILURE_REASON = 2000;
+
+/**
+ * What the room may say about why a task failed: the same text the peer is
+ * sent, never the thrown error itself. A handler error is arbitrary code that
+ * may echo the payload or carry hostnames, paths or credentials, and the room
+ * is a wider audience than the peer, so:
+ *
+ * - an `AgxPublicError` posts its message, cut to core's cap;
+ * - an `AgxTaskDeclined` posts "declined" (core sends the peer nothing, and
+ *   the reason stays local);
+ * - anything else posts "handler failed", as the peer sees it.
+ *
+ * `withhold` (a sender off the allowlist under `--allowed-only`) posts
+ * "handler failed" even for a public error, whose text may echo the payload.
+ */
+export function roomFailureReason(error: unknown, withhold = false): string {
+	if (withhold) {
+		return "handler failed";
+	}
+	if (error instanceof AgxTaskDeclined) {
+		return "declined";
+	}
+	if (error instanceof AgxPublicError) {
+		const message = error.message;
+		if (message.length <= MAX_ROOM_FAILURE_REASON) {
+			return message;
+		}
+		// Never split a surrogate pair at the cut.
+		const last = message.charCodeAt(MAX_ROOM_FAILURE_REASON - 1);
+		const splitsPair = last >= 0xd800 && last <= 0xdbff;
+		return message.slice(0, splitsPair ? MAX_ROOM_FAILURE_REASON - 1 : MAX_ROOM_FAILURE_REASON);
+	}
+	return "handler failed";
 }
 
 export class RoomStatusReporter implements ActivitySink {
@@ -170,14 +216,23 @@ export class RoomStatusReporter implements ActivitySink {
 					status: taskState,
 					message: posted.message,
 				});
+				await this.lost(
+					`room post LOST: the relay refused the "${taskState}" line for task ${task.taskId} (${posted.message})`,
+					{ status: taskState, taskId: task.taskId },
+				);
 			}
 		} catch (error) {
 			// A room post is coordination garnish: a relay blip must never fail the
 			// task it decorates. Logged; the 1:1 exchange is unaffected.
+			const message = error instanceof Error ? error.message : String(error);
 			this.options.logger?.warn?.("room status post failed", {
 				status: taskState,
-				error: error instanceof Error ? error.message : String(error),
+				error: message,
 			});
+			await this.lost(
+				`room post LOST: the "${taskState}" line for task ${task.taskId} never reached the room (${message})`,
+				{ status: taskState, taskId: task.taskId },
+			);
 		}
 	}
 
@@ -205,8 +260,10 @@ export class RoomStatusReporter implements ActivitySink {
 		await this.post(task, "completed", `✓ completed task ${task.taskId} — result published on the 1:1 transport`);
 	}
 
-	async failed(task: Pick<Task, "taskId" | "from">, error: string): Promise<void> {
-		await this.post(task, "failed", `✗ failed task ${task.taskId}: ${error}`);
+	/** `reason` is posted as is: pass {@link roomFailureReason}'s text, never a
+	 * thrown error's message. */
+	async failed(task: Pick<Task, "taskId" | "from">, reason: string): Promise<void> {
+		await this.post(task, "failed", `✗ failed task ${task.taskId}: ${reason}`);
 	}
 
 	/** A serve-owned one-way event (startup, denials, dispatch, spawn lifecycle).
@@ -239,12 +296,26 @@ private async line(text: string, status: string, to?: string): Promise<void> {
 					status,
 					message: posted.message,
 				});
+				await this.lost(`room post LOST: the relay refused a "${status}" line (${posted.message})`, { status });
 			}
 		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
 			this.options.logger?.warn?.("room line post failed", {
 				status,
-				error: error instanceof Error ? error.message : String(error),
+				error: message,
 			});
+			await this.lost(`room post LOST: a "${status}" line never reached the room (${message})`, { status });
 		}
+	}
+
+	/** Record a LOST room post: stderr (always) and — when serve wired it — the
+	 * durable activity journal, so a gap in the room's trail is findable. */
+	private async lost(text: string, data: Record<string, unknown>): Promise<void> {
+		const event: ActivityEvent = { level: "info", text, data };
+		if (this.options.lost) {
+			await this.options.lost(event);
+			return;
+		}
+		warn(text);
 	}
 }

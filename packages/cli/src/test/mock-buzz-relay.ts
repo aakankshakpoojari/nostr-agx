@@ -23,6 +23,12 @@ export interface MockBuzzRelay {
 	authEvents(): Event[];
 	/** Refuse these pubkeys in kind 9000 reports (they land in `rejected`). */
 	refuseInStaffReport(pubkeyHex: string): void;
+	/** Live REQ subscriptions, across every connection. */
+	subscriptionCount(): number;
+	/** Cut every connection that holds a subscription, as a network drop would. */
+	dropSubscribers(): void;
+	/** End every live subscription with CLOSED, as Buzz does to a removed member. */
+	endSubscriptions(reason: string): void;
 	close(): Promise<void>;
 }
 
@@ -141,6 +147,22 @@ export function startMockBuzzRelay(): Promise<MockBuzzRelay> {
 				storedEvents: () => [...stored],
 				authEvents: () => [...auths],
 				refuseInStaffReport: (pubkeyHex: string) => rejected.push(pubkeyHex),
+				subscriptionCount: () => [...subscriptions.values()].reduce((count, subs) => count + subs.length, 0),
+				endSubscriptions: (reason: string) => {
+					for (const [socket, subs] of subscriptions) {
+						for (const sub of subs.splice(0)) {
+							socket.send(JSON.stringify(["CLOSED", sub.id, reason]));
+						}
+					}
+				},
+				dropSubscribers: () => {
+					for (const [socket, subs] of subscriptions) {
+						if (subs.length > 0) {
+							subscriptions.delete(socket);
+							socket.terminate();
+						}
+					}
+				},
 				close: () =>
 					new Promise((resolveClose) => {
 						for (const [socket] of subscriptions) {
