@@ -23,7 +23,9 @@ export const CONFIG_LOCK_STALE_MS = 30_000;
 /**
  * A record that cannot be read is only judged abandoned once the file is this old. Where hard links work a
  * lock is linked in whole, so a live holder's is never unreadable; where they do not (see `put`) it is
- * created empty and filled a moment later, and this age is what keeps anyone from taking it in between.
+ * created empty and filled a moment later, and this age is what normally keeps anyone from taking it in
+ * between. File times on FAT or a network share can be coarse or come from another clock, so the process
+ * that created the lock also reads its own record back before it counts itself the holder.
  */
 export const CONFIG_LOCK_UNREADABLE_MS = 1_000;
 const POLL_MS = 10;
@@ -166,7 +168,8 @@ const NO_HARD_LINKS = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
  * link to `mine`, a file written beforehand, so the lock appears whole or not at all. A file system that
  * cannot make hard links gets the lock created directly instead (`wx` also fails with EEXIST): it is
  * empty for a moment before its record is written, which counts as unreadable for CONFIG_LOCK_UNREADABLE_MS
- * and so is never taken from the process that is still writing it.
+ * and so is normally not taken from the process that is still writing it. If it is taken anyway, that
+ * process reads its own record back, finds it is not the holder, and tries again.
  */
 function put(mine: string, path: string, record: string): void {
 	try {
