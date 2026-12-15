@@ -267,6 +267,77 @@ describe.skipIf(!existsSync(AGX))("overlapping config writes", () => {
 		}
 	}, 120_000);
 
+	// FAT, exFAT and some network mounts cannot make hard links, and `link` fails there. A preload stands
+	// in for such a disk: every `link` call of the command fails with ENOTSUP, as it does on macOS FAT.
+	// The lock must still work, and still keep writers apart, with real processes.
+	it("keeps every change, and every command exits 0, when writers overlap on a file system without hard links", async () => {
+		const scratch = mkdtempSync(join(tmpdir(), "agx-e2e-nolinks-"));
+		try {
+			const preload = join(scratch, "no-hard-links.mjs");
+			writeFileSync(
+				preload,
+				[
+					'import fs from "node:fs";',
+					'import { syncBuiltinESMExports } from "node:module";',
+					"fs.linkSync = function () {",
+					'  throw Object.assign(new Error("ENOTSUP: operation not supported on socket, link"), { code: "ENOTSUP" });',
+					"};",
+					"syncBuiltinESMExports();",
+					"",
+				].join("\n"),
+			);
+			const noLinks = { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` };
+			const run = (...args: string[]) => startAgx(noLinks, ...args).done;
+
+			// Control: the preload really makes `link` fail, so the runs below take the other way.
+			const control = await new Promise<string>((resolve, reject) => {
+				const child = spawn(
+					process.execPath,
+					["--import", pathToFileURL(preload).href, "-e", 'try { require("node:fs").linkSync("a", "b"); } catch (e) { process.stdout.write(e.code); }'],
+					{ stdio: ["ignore", "pipe", "ignore"] },
+				);
+				let out = "";
+				child.stdout.on("data", (chunk: Buffer) => {
+					out += chunk.toString();
+				});
+				child.on("error", reject);
+				child.on("close", () => resolve(out));
+			});
+			expect(control).toBe("ENOTSUP");
+
+			const result = { lost: 0, denyUndone: 0, nonzeroExits: 0 };
+			const asked: string[] = [];
+			for (let round = 0; round < 20; round += 1) {
+				const a = createIdentity().npub;
+				const b = createIdentity().npub;
+				asked.push(a, b);
+				const runs = await Promise.all([run("identity", "allow", a), run("identity", "allow", b)]);
+				result.nonzeroExits += runs.filter((one) => one.code !== 0).length;
+			}
+			const denied: string[] = [];
+			const added: string[] = [];
+			for (let round = 0; round < 10; round += 1) {
+				const drop = Array.from({ length: 4 }, () => createIdentity().npub);
+				const keep = Array.from({ length: 4 }, () => createIdentity().npub);
+				denied.push(...drop);
+				added.push(...keep);
+				await run("identity", "allow", ...drop);
+				const runs = await Promise.all([
+					...drop.map((npub) => run("identity", "deny", npub)),
+					...keep.map((npub) => run("identity", "allow", npub)),
+				]);
+				result.nonzeroExits += runs.filter((one) => one.code !== 0).length;
+			}
+			const have = await allowed();
+			result.lost = [...asked, ...added].filter((npub) => !have.has(npub)).length;
+			result.denyUndone = denied.filter((npub) => have.has(npub)).length;
+			expect(result).toEqual({ lost: 0, denyUndone: 0, nonzeroExits: 0 });
+			expect(readdirSync(home).filter((name) => name.endsWith(".tmp") || name.startsWith("config.json.lock"))).toEqual([]);
+		} finally {
+			rmSync(scratch, { recursive: true, force: true });
+		}
+	}, 600_000);
+
 	// A command stopped for longer than the lock's age limit (30 seconds) has its lock taken by the next
 	// one. A preload stands in for the stop: it holds the first command back when it flushes its new
 	// file (after it is written, before it is renamed into place), and the test makes the lock look old,

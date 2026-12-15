@@ -1,6 +1,7 @@
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { configLockPath, withConfigLock } from "./config-lock.js";
@@ -16,6 +17,7 @@ vi.mock("node:fs", async (importOriginal) => {
 
 let home: string;
 let previous: string | undefined;
+const children: ChildProcess[] = [];
 
 beforeEach(() => {
 	previous = process.env.AGX_HOME;
@@ -24,6 +26,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	for (const child of children.splice(0)) {
+		child.kill("SIGKILL");
+	}
 	vi.mocked(fs.linkSync).mockReset();
 	if (previous === undefined) {
 		delete process.env.AGX_HOME;
@@ -68,5 +73,91 @@ describe("taking the config lock when the file system refuses the link", () => {
 		vi.mocked(fs.linkSync).mockReset();
 		expect(withConfigLock(() => "ran", { waitMs: PATIENT_WAIT_MS })).toBe("ran");
 		expect(existsSync(configLockPath())).toBe(false);
+	});
+});
+
+/** A process that stays alive for the test, so its pid is a real, live holder. */
+function liveProcess(): number {
+	const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+	children.push(child);
+	if (child.pid === undefined) {
+		throw new Error("could not start a helper process");
+	}
+	return child.pid;
+}
+
+/** The pid of a process that has already exited. */
+function deadPid(): number {
+	const run = spawnSync(process.execPath, ["-e", ""]);
+	if (run.pid === undefined) {
+		throw new Error("could not start a helper process");
+	}
+	return run.pid;
+}
+
+const lockFiles = (): string[] => readdirSync(home).filter((name) => name.startsWith("config.json.lock"));
+
+// FAT, exFAT and some network mounts cannot make hard links. `link` then fails with ENOTSUP (macOS and
+// others), EPERM (Linux vfat), EOPNOTSUPP or ENOSYS. The lock is the same lock there: only the way the
+// file is created differs, and the exclusion must be the same.
+describe("taking the config lock on a file system that cannot make hard links", () => {
+	it.each(["ENOTSUP", "EPERM", "EOPNOTSUPP", "ENOSYS"])(
+		"takes the lock, runs the function and lets go when link fails with %s",
+		(code) => {
+			linkFailsWith(code);
+			const holder = withConfigLock(() => JSON.parse(readFileSync(configLockPath(), "utf8")) as { pid: number }, {
+				waitMs: PATIENT_WAIT_MS,
+			});
+			// While the function ran the lock file was there and named this process.
+			expect(holder.pid).toBe(process.pid);
+			expect(lockFiles()).toEqual([]);
+		},
+	);
+
+	it("still keeps a live holder out: it waits, refuses after the wait, never runs, and leaves the holder's lock alone", () => {
+		linkFailsWith("ENOTSUP");
+		const theirs = { pid: liveProcess(), host: hostname(), token: "theirs" };
+		writeFileSync(configLockPath(), `${JSON.stringify(theirs)}\n`);
+		let ran = false;
+		let error: unknown;
+		try {
+			withConfigLock(
+				() => {
+					ran = true;
+				},
+				{ waitMs: 300 },
+			);
+		} catch (caught) {
+			error = caught;
+		}
+		expect(ran).toBe(false);
+		expect(error).toBeInstanceOf(AgxCliError);
+		expect((error as AgxCliError).message).toMatch(/config lock/i);
+		expect(JSON.parse(readFileSync(configLockPath(), "utf8"))).toEqual(theirs);
+		expect(lockFiles()).toEqual(["config.json.lock"]);
+	});
+
+	it("takes the lock over from a holder that has exited", () => {
+		linkFailsWith("ENOTSUP");
+		writeFileSync(configLockPath(), `${JSON.stringify({ pid: deadPid(), host: hostname(), token: "gone" })}\n`);
+		expect(withConfigLock(() => "ran", { waitMs: PATIENT_WAIT_MS })).toBe("ran");
+		expect(lockFiles()).toEqual([]);
+	});
+
+	it("does not take the lock while another process is still writing its record into a lock it just created", () => {
+		linkFailsWith("ENOTSUP");
+		// The lock file exists and is still empty: the process that created it has not written its record yet.
+		writeFileSync(configLockPath(), "");
+		let ran = false;
+		expect(() =>
+			withConfigLock(
+				() => {
+					ran = true;
+				},
+				{ waitMs: 300 },
+			),
+		).toThrow(/config lock/i);
+		expect(ran).toBe(false);
+		expect(lockFiles()).toEqual(["config.json.lock"]);
 	});
 });
