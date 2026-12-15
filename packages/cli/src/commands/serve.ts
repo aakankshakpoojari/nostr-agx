@@ -272,6 +272,13 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		// Relay-only commands do not require readable API credentials.
 	}
 	const identity = loadIdentity(profileName);
+	// `--room-sealed-only` has nothing to act on without a room key — say so at
+	// startup instead of silently doing nothing for the whole run.
+	if (options.roomSealedOnly === true && resolveRoomKeyText(options.roomKey, profile) === undefined) {
+		warn(
+			"--room-sealed-only is set, but no room key resolved (--room-key / AGX_ROOM_KEY / config set roomKey): every room message arrives UNSEALED, so the flag has nothing to act on. Give this serve a key, or drop the flag.",
+		);
+	}
 	const logger = makeLogger(options.verbose ?? false);
 	const releaseLock = acquireLock(profileName);
 	// A spawned sub-agent's two lifecycle flags (set by its spawner, see

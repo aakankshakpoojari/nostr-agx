@@ -109,6 +109,15 @@ describe("agx serve --allowed-only and a delivery receipt", () => {
 	});
 });
 
+describe("agx serve --room-sealed-only without a room key", () => {
+	it("warns at startup that the flag has nothing to act on, and still runs", async () => {
+		const run = await agx("serve", "--once", "--no-reply", "--no-tasks", "--room-sealed-only");
+		expect(run.code, run.stderr).toBe(0);
+		expect(run.stdout).toContain("--room-sealed-only");
+		expect(run.stdout).toContain("no room key resolved");
+	});
+});
+
 describe("agx serve without --allowed-only and a delivery receipt", () => {
 	it("still prints a receipt from a peer off the allowlist: the flag is what withholds it", async () => {
 		await publishReceipt(stranger, FORGED_REF);
