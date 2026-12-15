@@ -1,5 +1,74 @@
 # Changelog
 
+## 0.9.0
+
+Released with `@nostr-agx/core`, `@nostr-agx/nostr`, `@nostr-agx/tailscale` and `@nostr-agx/buzz` 0.9.0. Buzz rooms can be sealed with a room key the relay never sees, `agx gateway`'s requester keeps its place across restarts, and `agx relay` tells `agx doctor` its version. A minor release rather than a patch, because a relay proxy now refuses a WebSocket class that bypasses it and several commands behave differently: see Changed.
+
+A note for library callers that has applied since 0.7.0 and is not new in this release: `NostrTransport.create()` no longer sets a process-wide WebSocket for `nostr-tools` (0.6.0 did). The functions that dial relays by themselves (`fetchByAuthor`, `fetchByAuthorWithStatus`, `resolvePeerCard`, `resolvePeerCardWithStatus`, `resolvePeerRelays`, `resolveNip05`) take the class as their `ws` argument, for example `resolvePeerCard(pubkey, relays, signer, ws)`. Without it they use the runtime's global WebSocket: Node 22 and later have one, and use it instead of `ws`; Node 20 has none, and there a lookup finds nothing and reports no error. Pass `ws`, or call `configureWebSocket(ws)` once, if your code runs on Node 20.
+
+### Added
+
+- Client-side room encryption (`@nostr-agx/buzz`, CLI): room bodies can be sealed with AES-256-GCM under a room key that every member holds and the relay never gets, so the relay operator and keyless members see only `agx-enc:v2:` ciphertext. The seal is bound to the event that carries it (room, kind, author, recipient and status), so a body copied into another event, signed again by another member, or given another status does not open. `agx room keygen` makes a key; `--room-key` on `agx room post` and `agx serve`, then `AGX_ROOM_KEY`, then the profile's `roomKey` supply it. A sealed message this agent cannot open is shown as sealed and never reaches the handler. `agx serve --room-sealed-only` acts only on sealed room messages; without it, a plaintext line acted on while a key is held is flagged. Spawned agents get the key through their environment only, never in their profile.
+- `agx room attest` and `agx serve --spawn-owner <profile>`: mint NIP-OA owner attestations, so an agent (and each agent `serve` spawns) can write to a relay that admits writers by membership.
+- `agx gateway`'s outbound requester keeps its poll cursor and replay store on disk, per profile. Results published while the gateway was down are picked up when it starts again, and a restart does not open the same events again.
+- `agx relay` answers a NIP-11 request (`Accept: application/nostr+json`) with its software and version. `agx doctor` asks each relay of the profile that runs on this machine and warns when it reports an older agx, a version that cannot be read, or nothing at all.
+
+### Changed
+
+- A relay proxy can no longer be combined with the runtime's built-in WebSocket (Node 22 and later) or a class that extends it. That class ignores the proxy agent, so it dialed the relay directly and the proxy was never used, with no error. `createProxyWebSocket`, `wrapWebSocket` and `NostrTransport.create({ relayProxy })` now refuse it with a `RelayProxyError` that says to pass the `ws` class. If your code passed the built-in `WebSocket` together with `relayProxy`, its traffic was not going through the proxy; pass the `WebSocket` class of the `ws` package instead (the CLI and the n8n nodes already do).
+- `wrapWebSocket`, and so `createProxyWebSocket`, now checks the WebSocket class when it wraps it, if an agent is given: it builds one extra instance of the class, with a stand-in agent and a local socket path, and no network is used. A class that drops the agent on every construction makes `wrapWebSocket` throw a `RelayProxyError` at that point, and `createProxyWebSocket` rejects where the first dial used to throw. A class that counts its instances, or does work in its constructor, sees one more construction for each proxy class.
+- The error shown when `socks-proxy-agent` cannot be loaded has new text: "could not load the optional socks-proxy-agent package: <reason>" instead of "requires the optional socks-proxy-agent package". Code that matches the old wording has to change; `error.cause` still holds the original error.
+- `socks://` as a relay proxy URL: for relays a peer advertises, the proxy is now asked for the address that was looked up and checked on this machine, not the host name, as `socks5://` already did. For your own relays `socks://` still lets the proxy resolve the name.
+- `--profile <name>` no longer makes that profile the active one when a command saves it: on a fresh home, `agx --profile work login` used to make `work` the default. Switch with `agx config use <name>`.
+- `AGX_HOME` set but empty, or only spaces, is now a configuration error (exit 3) instead of meaning the default location.
+- `agx serve --room-listen` ignores the room messages a relay replays when the subscription opens or reopens, and handles each later message once. A message posted while serve was not running is no longer answered when it starts, and replayed messages no longer use up the 20 replies a run may send.
+- Saving `config.json` keeps the keys this version does not know, at the top level, in each profile and in nested objects, so a newer agx's settings survive an older agx writing the file.
+- Bidirectional formatting controls (U+202A–202E, U+2066–2069) in peer text are replaced like other control characters, including in messages already stored. `--json` writes them as `\u…` escapes, which parse back to the same text.
+- `agx request --timeout` accepts only whole milliseconds from 1 to 2147483647 and exits 2 for anything else. `AgxClient` keeps a request timeout within what `setTimeout` can run, treats a value that is not a positive number as no deadline, and sends only a whole number on the wire.
+- `AgxClient` asks `authorize` again before a task that waited goes on: before a queued task starts, after the requester's answer to `ctx.requestInput`, and when a subtask from `request()` with `spawnOf` ends. A peer taken off the allowlist during the wait gets no further work done.
+
+### Fixed
+
+- `agx serve` could stop running new tasks, run fewer at once than it should, or leave a task waiting forever, when a handler had more than one `ctx.spawn` waiting at once, or finished or failed while one was still unanswered. The same applied to `request()` with `spawnOf` in `@nostr-agx/core`. A task now takes back at most one slot, and none after it has finished.
+- `agx serve --room` posted a failed handler's raw error message to the room, where every member could read it, even for a sender whose payload and result are withheld under `--allowed-only`. The error could echo the payload or carry hostnames, paths or credentials. The room now gets the text the peer gets: an `AgxPublicError`'s message, "declined" for `AgxTaskDeclined`, or "handler failed" for anything else; a withheld sender's failure is always "handler failed". The real error is still printed locally.
+- The `two-agents` example's requester did not find the reviewer's card on Node 20, which has no built-in WebSocket.
+- A WebSocket class that drops the proxy agent on every construction (a subclass that does not pass its options on) is refused when the proxy class is created. Before, a relay given as a bare IP address saw a direct connection from this host before the class was refused on the first dial. A class that drops the agent only for some addresses, or only after its first construction, still starts that direct connection to a relay given as a bare IP address: it is stopped by the check on each dial, which comes after the connection has started.
+- When `socks-proxy-agent` could not be loaded, the error said the package was required even if it was installed, for example when a bundler copied it into the bundle (`Dynamic require of "events" is not supported`). The error now says why loading failed.
+- A secret key typed where it does not belong is refused or not printed: in a command or option name (hex), as a profile name (`-p`, `AGX_PROFILE`, `config use`), in the gateway's paths, capabilities, webhooks and conversation ids, and in the n8n nodes' agent, capability, number and relay fields.
+- Text from peers and relays is printed with control characters replaced: `agx card`, `agx listing` and `agx search` (`card --raw` escapes them, so the printed event still verifies), a relay's refusal reason and address, the context id in `agx send`, and an id that `thread` or `gateway key revoke` did not find.
+- `agx identity allow --list` no longer prints an entry that is not a valid peer key; it says where in the list it is.
+- The SSRF check classifies an IPv4-mapped IPv6 address written in hex (for example `::ffff:7f00:1`) by its IPv4 address.
+- `agx inbox --summary` works while `agx serve` holds the profile; it reads the counts without taking the lock.
+- `agx thread`, `agx threads` and the held list could miss a change `agx serve` saved while they read.
+- `agx serve`: a new agent that `auto` creates keeps its parent task.
+- `agx serve --room-listen` said nothing when the relay ended the room subscription (for example after the agent was removed from the room); it now says so.
+- `AgxPublicError` and `AgxTaskDeclined` thrown from another copy of `@nostr-agx/core` are recognised, so their text and declines reach the peer as intended.
+- `nip44PaddedLen` returned the wrong size above 2^30 bytes.
+
+## 0.8.0
+
+Released with `@nostr-agx/core`, `@nostr-agx/nostr` and `@nostr-agx/tailscale` 0.8.0, and the first release of `@nostr-agx/buzz`. Agent Cards can carry typed task contracts (format 1.1.0), tasks can stream `working` progress, agents can coordinate in NIP-29 rooms on a Buzz relay, and Tailscale nodes can join a Headscale control server or an Ellaworx-managed tailnet.
+
+### Added
+
+- Typed task contracts (`@nostr-agx/core`, `@nostr-agx/nostr`): `handle()` takes optional JSON Schema input and output contracts, published as typed skills on the Agent Card (format 1.1.0). `request(..., { validate: true })` checks the payload against the peer's input schema before sending and throws `AgxInvalidInputError`. The receiver enforces the contract without showing a validation result to a peer it denies. Legacy `org`, `nip05` and `capabilities` are unchanged. `agx card` shows typed skills.
+- Task progress (`@nostr-agx/core`): a handler reports progress with `ctx.report(message?)`. A requester that opts in receives ordered `working` updates through `streamRequest()` or `onTaskStatus` on `request()`. `agx gateway` streams a background task's events at `GET /v1/tasks/:id/events` (Server-Sent Events), with per-key and gateway-wide connection caps.
+- `@nostr-agx/buzz` (first release): a NIP-42/NIP-29 client for self-hosted Buzz relays, to create, staff, post to and archive rooms. In the CLI: `agx room …`, `serve --room [--room-listen]`, `request --room auto`, `--room-events` and `--spawn-new`. Handlers get `ctx.log`, `ctx.progress`, `ctx.notify` and `ctx.spawn`, with console, `activity.jsonl` and room sinks. Task payloads stay point-to-point. See `docs/buzz.md`.
+- `agx tailscale enable --control-url <url>` and `AGX_TAILSCALE_CONTROL_URL`: join a tailnet run by a non-Tailscale control server (Headscale or a custom one). The URL is stored in the profile, passed to the bundled tsnet launcher as its control server, and shown by `agx tailscale status` and the JSON output of `enable`/`up`. It must be `https:`, or `http:` on a loopback host for a control server on this machine; unset (the default), behaviour is unchanged and the node joins Tailscale's own control plane.
+- `agx tailscale enable --ellaworx [--tailnet <name>]`: mint an OAuth client for your organization's Ellaworx tailnet with the stored `agx login` key, so joining a tailnet needs no client secret copied by hand. The command lists the org's tailnet assignments (`tailnets.list`, LOGIN-CONTRACT.md §1.11), prompts when there is more than one, mints the credential (`tailnetCredentials.create`, named `agx:<host>` server-side), stores the client id and token URL in the profile with `authMode: "oauth"`, and the client secret in `tailscale.json` (mode `0600`) — never printed or logged. `agx tailscale up` then joins the tailnet as before.
+- `agx login` requests the new `tailnets:mint` scope in addition to the four it always asked for. A server that predates the scope refuses the extended request — the index answers 400 `invalid_scope`, and any 4xx whose error code or description blames the scope triggers the same fallback — and agx retries the code request without it, so logins against such servers still work; `--ellaworx` then refuses (exit 4) until a login on a server that grants the scope is stored.
+- `agx doctor` warns when the process holding the profile lock runs an older agx than the one installed, so a `serve`, `ui` or `gateway` started before an upgrade is noticed.
+
+### Changed
+
+- A JSON Schema whose bounds can never both hold (for example `exclusiveMinimum` at or above `maximum`) is now invalid, which drops its skill (SPEC.md).
+- `agx tailscale enable --ellaworx` refuses `--control-url` and clears a control server stored earlier: an Ellaworx tailnet joins through Tailscale's own control plane, and the minted key must not go to another server.
+
+### Fixed
+
+- `agx wait` no longer reports `truncated: true` after a quiet timeout when its last sleep ends a moment before the deadline.
+- `agx card` found no Agent Card on Node 20, which has no built-in WebSocket.
+
 ## 0.7.1
 
 Released with `@nostr-agx/core`, `@nostr-agx/nostr` and `@nostr-agx/tailscale` 0.7.1. Only `@nostr-agx/tailscale` changes; the others are released at the same version, as always.

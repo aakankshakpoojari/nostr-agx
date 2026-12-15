@@ -10,13 +10,16 @@
  * `pnpm publish` / `pnpm pack` rewrite those; `npm publish` does not), and an
  * n8n package that does not ship a node or credential its manifest tells n8n
  * to load, or a Tailscale package without the launcher binaries it starts or
- * with a POSIX launcher that is not executable.
+ * with a POSIX launcher that is not executable. It also loads each library's
+ * built ESM and CJS entry in a fresh `node`, so a bundle that crashes on load
+ * does not ship.
  */
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { packPackage, tarballEntries } from "./lib/pack.mjs";
+import { smokeImport } from "./lib/smoke-import.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 /** Paths are relative to the repository root. */
@@ -36,6 +39,7 @@ const REQUIRED = {
 		"bin/linux-x64/agx-tailscale",
 		"bin/win32-x64/agx-tailscale.exe",
 	],
+	"integrations/buzz": ["package.json", "README.md", "LICENSE"],
 	"packages/cli": ["package.json", "README.md", "LICENSE"],
 	"packages/n8n-nodes-agx": ["package.json", "README.md", "LICENSE"],
 	"packages/n8n-nodes-agx-gateway": ["package.json", "README.md", "LICENSE"],
@@ -103,7 +107,10 @@ try {
 				problems.push(`${tarball}: missing ${file}, which n8n is told to load`);
 			}
 		}
-		console.log(`${tarball}: ${files.size - 1} files`);
+		// The tarball only proves the files are there. Load the built entries too.
+		const smoke = smokeImport(join(root, dir), { label: dir });
+		problems.push(...smoke.problems);
+		console.log(`${tarball}: ${files.size - 1} files${smoke.loaded.length ? `, loaded ${smoke.loaded.join(" and ")}` : ""}`);
 	}
 } finally {
 	rmSync(out, { recursive: true, force: true });

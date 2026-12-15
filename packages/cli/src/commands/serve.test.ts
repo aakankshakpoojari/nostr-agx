@@ -1,10 +1,15 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { AgxClient } from "@nostr-agx/core";
 import { hexToBytes, localSigner, NostrTransport } from "@nostr-agx/nostr";
+import { BuzzClient } from "@nostr-agx/buzz";
 import kleur from "kleur";
 import WebSocket from "ws";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { updateProfile } from "../lib/config.js";
 import { createIdentity, type IdentityFile, saveIdentity } from "../lib/identity.js";
 import { profileDir } from "../lib/paths.js";
+import { RoomStatusReporter } from "../lib/room-reporter.js";
 import { MessageStore } from "../lib/store/message-store.js";
 import { type RunningRelay, startRelay } from "../relay/server.js";
 import { agx, sandbox } from "../test/helpers.js";
@@ -113,4 +118,101 @@ describe("agx serve without --allowed-only and a delivery receipt", () => {
 		expect(ackLines(out)).toHaveLength(1);
 		expect(ackLines(out)[0]).toMatch(/ref OBEY_ME!\s+delivered$/);
 	});
+});
+
+describe("agx serve --once with room bindings", () => {
+	it("closes EVERY room client after one poll — including each per-binding one", async () => {
+		// Two bindings → two per-binding BuzzClients. Before the fix only the
+		// pinned `--room` client was closed, so each open relay socket kept the
+		// event loop alive and `serve --once` never exited.
+		updateProfile("default", {
+			roomRelay: relayUrl(),
+			rooms: [
+				{ capability: "invoice.review", room: "room-1" },
+				{ capability: "other.work", room: "room-2" },
+			],
+		});
+		// The in-process run resolves even with sockets left open — the real
+		// symptom is the PROCESS never exiting. The observable, therefore, is
+		// that every room connection this serve opened gets closed.
+		const closeSpy = vi.spyOn(BuzzClient.prototype, "close");
+
+		const run = await agx("serve", "--once", "--no-reply", "--no-tasks");
+
+		expect(run.code, run.stderr).toBe(0);
+		expect(closeSpy).toHaveBeenCalledTimes(2);
+		closeSpy.mockRestore();
+	}, 30_000);
+
+	it("exits after one poll with a pinned --room too", async () => {
+		updateProfile("default", { roomRelay: relayUrl() });
+		const closeSpy = vi.spyOn(BuzzClient.prototype, "close");
+
+		const run = await agx("serve", "--once", "--no-reply", "--no-tasks", "--room", "room-pinned");
+
+		expect(run.code, run.stderr).toBe(0);
+		expect(closeSpy).toHaveBeenCalledTimes(1);
+		closeSpy.mockRestore();
+	}, 30_000);
+});
+
+describe("agx serve with a room bound and a failing handler", () => {
+	const INTERNAL = "connect ECONNREFUSED db.internal:5432 user=admin password=hunter2";
+
+	/** `from` sends `boom.work` to the receiver; resolves once the task is on
+	 * the relay. The requester is never started, so it never reads the result:
+	 * what the peer is told is core's concern and tested there. */
+	async function sendTask(from: IdentityFile): Promise<{ stop: () => Promise<void> }> {
+		const transport = await NostrTransport.create({
+			signer: localSigner(hexToBytes(from.secretKeyHex)),
+			relays: [relayUrl()],
+			ws: WebSocket,
+		});
+		const requester = new AgxClient({ transport });
+		const before = relay.events().length;
+		// Settles only by timing out or on stop(); nobody awaits it.
+		void requester
+			.request(receiver.publicKey, "boom.work", { echo: "payload text" }, { timeoutMs: 20_000 })
+			.catch(() => undefined);
+		const deadline = Date.now() + 10_000;
+		while (relay.events().length === before) {
+			if (Date.now() > deadline) {
+				throw new Error("the task never reached the relay");
+			}
+			await new Promise((r) => setTimeout(r, 25));
+		}
+		return {
+			stop: async () => {
+				await requester.stop().catch(() => undefined);
+				await transport.stop();
+			},
+		};
+	}
+
+	function failingHandler(): string {
+		const path = join(box.home, "boom-handler.mjs");
+		writeFileSync(
+			path,
+			`export default { "boom.work": async () => { throw new Error(${JSON.stringify(INTERNAL)}); } };\n`,
+		);
+		return path;
+	}
+
+	it("tells the room what the peer is told, never the thrown error's text", async () => {
+		updateProfile("default", { roomRelay: relayUrl() });
+		const failed = vi.spyOn(RoomStatusReporter.prototype, "failed");
+		const sent = await sendTask(ally);
+		try {
+			const run = await agx("serve", "--once", "--no-reply", "--handler", failingHandler(), "--room", "room-pinned");
+
+			expect(run.code, run.stderr).toBe(0);
+			expect(failed).toHaveBeenCalledTimes(1);
+			expect(failed.mock.calls[0]?.[1]).toBe("handler failed");
+			// The operator still sees the real error locally.
+			expect(run.stdout).toContain("handler error: connect ECONNREFUSED db.internal:5432");
+		} finally {
+			failed.mockRestore();
+			await sent.stop();
+		}
+	}, 30_000);
 });

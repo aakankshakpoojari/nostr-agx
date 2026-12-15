@@ -22,14 +22,16 @@ import { join, resolve } from "node:path";
 import { packPackage } from "./lib/pack.mjs";
 
 const root = resolve(import.meta.dirname, "..");
-/** `nostr` depends on `core`, and `tailscale` has `nostr` as a peer; the CLI
- * and the n8n nodes bundle core and nostr, and the CLI has `tailscale` as an
- * optional peer. The gateway nodes depend on nothing, but release with the CLI
+/** `nostr` depends on `core`; `tailscale` has `nostr` as a peer, and `buzz`
+ * has `core` and `nostr` as peers; the CLI bundles core, nostr and buzz, the
+ * n8n nodes bundle core and nostr, and the CLI has `tailscale` as an optional
+ * peer. The gateway nodes depend on nothing, but release with the CLI
  * that serves them. Paths are relative to the repository root. */
 const ORDER = [
 	"packages/core",
 	"packages/nostr",
 	"integrations/tailscale",
+	"integrations/buzz",
 	"packages/cli",
 	"packages/n8n-nodes-agx",
 	"packages/n8n-nodes-agx-gateway",

@@ -15,7 +15,15 @@ import {
 	neutralizeBodyControls,
 	neutralizeControls,
 } from "../lib/inbound-lines.js";
-import { heading, info, json, kv, say, warn } from "../lib/output.js";
+import {
+	escapeLineBreakers,
+	heading,
+	info,
+	json,
+	kv,
+	say,
+	warn,
+} from "../lib/output.js";
 import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
 import { HANDSHAKE_TIMEOUT_MS, withHandshakeTimeout } from "../lib/transport.js";
 
@@ -222,11 +230,11 @@ export async function cardCommand(
 	heading(card.org ? `Agent Card — ${peerText(card.org)}` : "Agent Card");
 	kv("npub", toDisplayNpub(pubkey));
 	kv("capabilities", peerList(card.capabilities));
-	kv("nip05 (claimed)", card.nip05 ? peerText(card.nip05) : null);
+	kv("nip05 (claimed)", peerText(card.nip05 ?? ""));
 	kv("relays", peerList(card.relays));
 	kv("payload types", peerList(card.payloadTypes));
 	kv("encryption", peerList(card.encryption));
-	kv("card version", card.version ? peerText(card.version) : null);
+	kv("card version", peerText(card.version ?? ""));
 	kv("event id", cardEvent.id);
 	kv("published", new Date(cardEvent.created_at * 1000).toISOString());
 	kv(
@@ -328,7 +336,9 @@ export async function cardCommand(
 	if (options.raw) {
 		say("");
 		heading("Raw event");
-		say(neutralizeBodyControls(JSON.stringify(cardEvent, null, 2)));
+		// The event is signed text: a character replaced here makes it a different
+		// event. Escaping keeps every character, and the block parses back to it.
+		say(escapeLineBreakers(JSON.stringify(cardEvent, null, 2)));
 	}
 
 	say("");

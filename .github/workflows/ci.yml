@@ -41,6 +41,11 @@ jobs:
       # lifecycle regressions in dist/agx.js.
       - name: Built CLI Tailscale smoke test
         run: pnpm --filter @nostr-agx/cli test:e2e:tailscale
+      # The room lifecycle e2e (create/staff/post/archive, sealing, attestation)
+      # runs against a port-0 mock relay — cheap enough for every CI run, and
+      # the only place the --room-key regression is exercised.
+      - name: Built CLI room e2e
+        run: pnpm --filter @nostr-agx/cli test:e2e:room
       - name: Check what each package ships
         run: node scripts/check-packages.mjs
 

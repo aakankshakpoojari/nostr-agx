@@ -18,7 +18,7 @@ export default defineConfig([
 		// That is why both sit in devDependencies: as `dependencies`, npm would still
 		// try to fetch them on `npm i -g @nostr-agx/cli`. Every bare import left in
 		// dist/agx.js must be listed in `dependencies`.
-		noExternal: ["@nostr-agx/core", "@nostr-agx/nostr"],
+		noExternal: ["@nostr-agx/core", "@nostr-agx/nostr", "@nostr-agx/buzz"],
 		// `ws` is a real runtime dependency (the relay server needs WebSocketServer);
 		// never bundle a native-ish socket implementation.
 		// `socks-proxy-agent` (via `@nostr-agx/nostr`) is CommonJS. Bundling it

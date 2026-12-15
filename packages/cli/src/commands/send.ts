@@ -1,10 +1,16 @@
 import { AgxClient, DEFAULT_CONTENT_TYPE } from "@nostr-agx/core";
+import { postStatus } from "@nostr-agx/buzz";
 import { effectiveProfile, resolveProfileName } from "../lib/config.js";
+import { getCredential } from "../lib/credentials.js";
 import { AgxCliError, EXIT } from "../lib/errors.js";
 import { loadIdentity } from "../lib/identity.js";
+import { neutralizeControls } from "../lib/inbound-lines.js";
 import { fail, info, json, kv, ok, say, warn } from "../lib/output.js";
 import { profileDir } from "../lib/paths.js";
 import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
+import { redactSecrets, rememberSecret } from "../lib/secrets.js";
+import { connectRoomRelay } from "../lib/room-relay.js";
+import { ensureTaskRoom } from "./room.js";
 import { MessageStore } from "../lib/store/message-store.js";
 import { createTransport, makeLogger } from "../lib/transport.js";
 
@@ -29,6 +35,12 @@ export async function sendCommand(
 ): Promise<void> {
 	const profileName = resolveProfileName(options.profile);
 	const profile = effectiveProfile(profileName);
+	rememberSecret(profile.apiKey);
+	try {
+		rememberSecret(getCredential(profileName)?.apiKey);
+	} catch {
+		// Relay-only commands do not require readable API credentials.
+	}
 	const identity = loadIdentity(profileName);
 	const to = toHexPubkey(peer, "recipient");
 	const transport = await createTransport(
@@ -73,7 +85,7 @@ export async function sendCommand(
 				(res.accepted ?? 0) > 0 && res.deliveredToPeer === false;
 			const detail =
 				refused.length > 0
-					? refused.map((r) => `${r.relay} (${r.error})`).join("; ")
+					? refused.map((r) => `${neutralizeControls(redactSecrets(r.relay))} (${neutralizeControls(redactSecrets(r.error))})`).join("; ")
 					: (res.errors ?? []).join("; ") || "unknown error";
 			throw new AgxCliError(
 				peerRefused
@@ -91,7 +103,9 @@ export async function sendCommand(
 		recordSent(profileName, toDisplayNpub(to), message, options.subject ?? null, res.contextId ?? null, res.eventId);
 		ok(`Sent to ${toDisplayNpub(to)}`);
 		kv("event", res.eventId);
-		kv("contextId", res.contextId);
+		// Shown as text: the id may be what was typed after --context-id. The JSON
+		// below keeps it as typed, because a script reuses it (and json() escapes it).
+		kv("contextId", neutralizeControls(res.contextId));
 		kv("relays", `${res.accepted ?? "?"}/${res.total ?? "?"} accepted`);
 		// A refusal used to be invisible here: `1/2 accepted` printed in the same
 		// plain style as `2/2`, and the reason sat unread in `errors`. Name the
@@ -103,11 +117,17 @@ export async function sendCommand(
 		// `publishToRelays` carries in `kind` right at the point a human reads it.
 		// One means shorten the message or get authorized; the other means try
 		// again later.
+		//
+		// The reason is the relay's own text, and the address can be one the
+		// recipient listed, so both are printed as text: control characters (an
+		// escape sequence, a line break) are replaced, not passed on to the terminal.
 		for (const r of res.rejected ?? []) {
+			const relay = neutralizeControls(redactSecrets(r.relay));
+			const reason = neutralizeControls(redactSecrets(r.error));
 			warn(
 				r.kind === "unreachable"
-					? `relay unreachable: ${r.relay} — ${r.error}`
-					: `relay refused: ${r.relay} — ${r.error}`,
+					? `relay unreachable: ${relay} — ${reason}`
+					: `relay refused: ${relay} — ${reason}`,
 			);
 		}
 		json({
@@ -153,6 +173,27 @@ function recordSent(
 export interface RequestOptions extends SendOptions {
 	payload?: string;
 	timeout?: string;
+	/** `auto`: create a Buzz room for this task and staff the peer first. */
+	room?: string;
+}
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+/** The longest delay a Node timer holds; a larger one fires after 1 ms. */
+const MAX_REQUEST_TIMEOUT_MS = 2_147_483_647;
+
+/** `--timeout` as whole milliseconds, 1 to 2147483647. Anything else would hang the wait or end it at once. */
+export function parseRequestTimeout(value: string | undefined): number {
+	if (value === undefined) {
+		return DEFAULT_REQUEST_TIMEOUT_MS;
+	}
+	const text = value.trim();
+	const ms = /^[0-9]+$/.test(text) ? Number(text) : Number.NaN;
+	if (!(ms >= 1 && ms <= MAX_REQUEST_TIMEOUT_MS)) {
+		throw new AgxCliError("--timeout must be a whole number of milliseconds from 1 to 2147483647.", {
+			exitCode: EXIT.usage,
+		});
+	}
+	return ms;
 }
 
 /**
@@ -168,11 +209,11 @@ export async function requestCommand(
 	capability: string,
 	options: RequestOptions,
 ): Promise<void> {
+	const timeoutMs = parseRequestTimeout(options.timeout);
 	const profileName = resolveProfileName(options.profile);
 	const profile = effectiveProfile(profileName);
 	const identity = loadIdentity(profileName);
 	const to = toHexPubkey(peer, "recipient");
-	const timeoutMs = Number(options.timeout ?? 30_000);
 
 	let payload: unknown = {};
 	if (options.payload) {
@@ -192,6 +233,40 @@ export async function requestCommand(
 		makeLogger(options.verbose ?? false),
 		{ profileName },
 	);
+
+	// --room auto: create + staff a room before the request. Local convenience
+	// on the requesting side; the room id never enters the task envelope.
+	let flowRoomId: string | undefined;
+	if (options.room) {
+		if (options.room !== "auto") {
+			throw new AgxCliError(`--room only supports "auto".`, {
+				exitCode: EXIT.usage,
+				remediation:
+					"Create the room yourself with `agx room create <taskId> --participant <peer>` — a watcher serves it with `serve --room <channelId>`.",
+			});
+		}
+		const room = await ensureTaskRoom({
+			profileName,
+			peerHex: to,
+			capability,
+		});
+		flowRoomId = room.roomId;
+		// The room's first line: the request itself, so a human watching later
+		// sees why the room exists (the result travels 1:1, not here).
+		const { client: roomClient, relayUrl: roomRelayUrl } = await connectRoomRelay(profileName, identity.signer, { wsImpl: transport.webSocket });
+		try {
+			await postStatus(roomClient, {
+				h: room.roomId,
+				text: `→ requested ${capability} from ${toDisplayNpub(to)} — this room tracks it; the result travels the 1:1 transport`,
+				status: "info",
+			});
+		} finally {
+			roomClient.close();
+		}
+		info(`room ${room.roomId} created for ${capability} (staffed with ${toDisplayNpub(to)})`);
+		info("attach an agent with: agx serve --room " + room.roomId);
+	}
+
 	try {
 		const client = new AgxClient({
 			transport,
@@ -226,6 +301,27 @@ export async function requestCommand(
 			await client.pump().catch(() => undefined);
 		}
 		const outcome = await result;
+		// The room watches the whole exchange in real time: the result's
+		// ARRIVAL is the last event it can know about (the result itself
+		// travels 1:1, encrypted, and is never posted).
+		if (flowRoomId) {
+			try {
+				const { client: resultRoomClient } = await connectRoomRelay(profileName, identity.signer, { wsImpl: transport.webSocket });
+				try {
+					await postStatus(resultRoomClient, {
+						h: flowRoomId,
+						text: outcome.ok
+							? `✓ result for ${capability} arrived on the 1:1 transport`
+							: `✗ ${capability} did not complete — see the requester's output`,
+						status: "info",
+					});
+				} finally {
+					resultRoomClient.close();
+				}
+			} catch {
+				// a room note is garnish, never the request's outcome
+			}
+		}
 		await client.stop().catch(() => undefined);
 
 		if (outcome.ok) {

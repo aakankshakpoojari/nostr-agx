@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
+import { decodeRoomKey } from "@nostr-agx/buzz";
 import {
 	type CredentialEntry,
 	type CredentialSource,
@@ -18,6 +19,7 @@ import {
 } from "./errors.js";
 import { notice } from "./output.js";
 import { configPath, writePrivateJson } from "./paths.js";
+import { isPastedSecretKey } from "./peer.js";
 import { runtime } from "./runtime.js";
 import {
 	isWellFormedApiKey,
@@ -84,6 +86,10 @@ export const tailscaleProfileSchema = z.object({
 	stateDir: z.string().nullable().default(null),
 	/** Register ephemeral nodes. Defaults to true. */
 	ephemeral: z.boolean().default(true),
+	/** Control server URL, for a tailnet run by Headscale or another
+	 * non-Tailscale control server. Null joins Tailscale's own control
+	 * plane. Must be `https:`, or `http:` on a loopback host only. */
+	controlUrl: z.string().nullable().default(null),
 });
 
 export const profileSchema = z.object({
@@ -100,6 +106,53 @@ export const profileSchema = z.object({
 	/** Hex pubkeys this agent will accept task requests from. Default-deny: an
 	 * empty list means nobody, which is the SPEC's required posture. */
 	allow: z.array(z.string()).default([]),
+	/** The Buzz relay room coordination goes to (NIP-29). Distinct from `relays`,
+	 * which carries the 1:1 payload transport: a task envelope never touches the
+	 * room relay. See lib/room-relay.ts. */
+	roomRelay: z.string().nullable().default(null),
+	/** PEM file to trust for a `wss://` room relay behind a TLS terminator with
+	 * a private CA. Empty for relays with publicly trusted certificates. */
+	roomRelayCa: z.string().nullable().default(null),
+	/** Emission filter for the room(s): `all` (the resolved default) posts
+	 * everything — lifecycle, handler lines and `debug` (an LLM's thinking
+	 * trace); `log` drops the debug trace; `status` is the lifecycle only.
+	 * The `rooms` bindings can override this per room. */
+	roomEvents: z.enum(["all", "log", "status"]).nullable().default(null),
+	/** Client-side room encryption key (AES-256, hex or base64) shared by this
+	 * profile's Buzz rooms. It seals kind:9 bodies before they reach the relay
+	 * and is NEVER sent to it — the relay operator cannot read sealed bodies.
+	 * Prefer the AGX_ROOM_KEY environment variable or a secret store: this
+	 * on-disk copy sits beside the profile in plain text. Null = rooms run in
+	 * plaintext. */
+	roomKey: z.string().nullable().default(null),
+	/** NIP-OA owner attestation (NIP-OA.md in the Buzz checkout): the OWNER
+	 * authorizes THIS profile's key to publish under its own authorship.
+	 * Carried on the NIP-42 AUTH event, so the relay's membership gate admits
+	 * the agent through its owner's membership — no per-agent admission at
+	 * the relay; room staffing governs the rest. Minted by
+	 * `agx room attest --owner <profile>`; the owner's SECRET never lands
+	 * here (only its pubkey and the signature, which are public). */
+	roomAttestation: z
+		.object({
+			owner: z.string().length(64),
+			conditions: z.string(),
+			sig: z.string().length(128),
+		})
+		.nullable()
+		.default(null),
+	/** Local room bindings: capability → Buzz room. Local-first policy — a
+	 * binding never crosses the wire; serve consults it per task when `--room`
+	 * is not given. All bindings use the profile's `roomRelay`. */
+	rooms: z
+		.array(
+			z.object({
+				capability: z.string().min(1),
+				room: z.string().min(1),
+				/** Emission filter for that room (default "log"). */
+				events: z.enum(["all", "log", "status"]).optional(),
+			}),
+		)
+		.default([]),
 	/** Opt-in Tailscale reachability. See tailscaleProfileSchema. */
 	tailscale: tailscaleProfileSchema.prefault({}),
 });
@@ -140,8 +193,105 @@ export function loadConfig(): AgxConfig {
 	return parsed.data;
 }
 
+/**
+ * Write `config.json`. A key this version does not know (a newer version wrote
+ * it, or someone added it by hand), at the top level or inside a profile,
+ * including object-valued profile settings, is written back as it was read,
+ * after the known keys. Known keys are always
+ * written from `config`.
+ */
 export function saveConfig(config: AgxConfig): void {
-	writePrivateJson(configPath(), migrateLegacyKeys(config, storedConfig()));
+	const next = withUnknownKeys(migrateLegacyKeys(config, storedConfig()));
+	try {
+		writePrivateJson(configPath(), next);
+	} catch (error) {
+		// JSON.stringify runs out of stack on a value nested thousands of levels
+		// deep, before anything is written: the file is as it was.
+		if (error instanceof RangeError) {
+			throw configError(
+				`${configPath()} holds a value that is nested too deeply, or is too large, to write back, so config was not saved.`,
+				`Flatten or remove that value by hand in ${configPath()}, then re-run.`,
+			);
+		}
+		throw error;
+	}
+}
+
+const KNOWN_CONFIG_KEYS: ReadonlySet<string> = new Set(
+	Object.keys(configSchema.shape),
+);
+/** `value` if it is a JSON object, else null (an array, a string, a number...). */
+function asObject(value: unknown): Record<string, unknown> | null {
+	return typeof value === "object" && !Array.isArray(value)
+		? (value as Record<string, unknown> | null)
+		: null;
+}
+
+/** `config.json` as plain JSON, or undefined if there is none or it is not JSON.
+ * Only used to find keys to keep: {@link loadConfig} is what refuses a bad file. */
+function storedJson(): unknown {
+	try {
+		return JSON.parse(readFileSync(configPath(), "utf8"));
+	} catch {
+		return undefined;
+	}
+}
+
+/** The entries of `value` whose key is not in `known`, in file order. */
+function unknownKeysOf(
+	value: unknown,
+	known: ReadonlySet<string>,
+): Record<string, unknown> {
+	return Object.fromEntries(
+		Object.entries(asObject(value) ?? {}).filter(([key]) => !known.has(key)),
+	);
+}
+
+function objectSchema(schema: z.core.$ZodType): z.ZodObject | null {
+	if (schema instanceof z.ZodObject) {
+		return schema;
+	}
+	if (schema instanceof z.ZodDefault || schema instanceof z.ZodPrefault) {
+		return objectSchema(schema.unwrap());
+	}
+	return null;
+}
+
+function mergeUnknownKeys(
+	value: Record<string, unknown>,
+	stored: unknown,
+	schema: z.ZodObject,
+): Record<string, unknown> {
+	const storedObject = asObject(stored);
+	const merged = { ...value };
+	for (const [key, fieldSchema] of Object.entries(schema.shape)) {
+		const nestedSchema = objectSchema(fieldSchema);
+		const nested = asObject(merged[key]);
+		if (nestedSchema && nested) {
+			merged[key] = mergeUnknownKeys(nested, storedObject?.[key], nestedSchema);
+		}
+	}
+	return {
+		...merged,
+		...unknownKeysOf(storedObject, new Set(Object.keys(schema.shape))),
+	};
+}
+
+/** `config` plus the unknown keys now on disk, each on the profile (or the top
+ * level) it was read from. A profile that is not in `config` is not written. */
+function withUnknownKeys(config: AgxConfig): Record<string, unknown> {
+	const stored = asObject(storedJson());
+	const storedProfiles = asObject(stored?.profiles);
+	return {
+		...config,
+		profiles: Object.fromEntries(
+			Object.entries(config.profiles).map(([name, profile]) => [
+				name,
+				mergeUnknownKeys(profile, storedProfiles?.[name], profileSchema),
+			]),
+		),
+		...unknownKeysOf(stored, KNOWN_CONFIG_KEYS),
+	};
 }
 
 /** `config.json` as it is on disk right now, or null if there is none (or it
@@ -222,9 +372,47 @@ function migrateLegacyKeys(
 	return config;
 }
 
+/** Where a typed profile name came from. It decides the wording of a refusal. */
+export type ProfileNameSource = "flag" | "env" | "argument";
+
+const PROFILE_NAME_REFUSAL: Record<ProfileNameSource, { given: string; fix: string }> = {
+	flag: {
+		given: "with -p/--profile",
+		fix: "Use a short name, for example:  agx -p work identity new",
+	},
+	env: {
+		given: "in the AGX_PROFILE environment variable",
+		fix: "Unset it, or set a short name:  unset AGX_PROFILE  (or  export AGX_PROFILE=work)",
+	},
+	argument: {
+		given: "to `agx config use`",
+		fix: "Use a short name, for example:  agx config use work",
+	},
+};
+
+/**
+ * A profile name is printed back by almost every command and becomes a folder
+ * name under AGX_HOME, so a secret key pasted there by mistake must be refused
+ * before it is printed or written. The message never contains the value.
+ */
+export function refuseSecretKeyAsProfileName(name: string, source: ProfileNameSource): void {
+	if (isPastedSecretKey(name)) {
+		const { given, fix } = PROFILE_NAME_REFUSAL[source];
+		throw usageError(
+			`The profile name given ${given} is a secret key (nsec1…), so it is not used and not shown here.`,
+			fix,
+		);
+	}
+}
+
 /** Resolve the active profile name: flag, then env, then the stored default. */
 export function resolveProfileName(flag?: string): string {
-	return flag ?? process.env.AGX_PROFILE ?? loadConfig().currentProfile;
+	const typed = flag ?? process.env.AGX_PROFILE;
+	if (typed !== undefined) {
+		refuseSecretKeyAsProfileName(typed, flag !== undefined ? "flag" : "env");
+		return typed;
+	}
+	return loadConfig().currentProfile;
 }
 
 export function getProfile(name: string): Profile {
@@ -232,12 +420,11 @@ export function getProfile(name: string): Profile {
 	return config.profiles[name] ?? { ...EMPTY_PROFILE };
 }
 
+/** Saving a profile never changes which profile is active: only `agx config use`
+ * does. A home nobody has chosen on stays on `default`. */
 export function saveProfile(name: string, profile: Profile): void {
 	const config = loadConfig();
 	config.profiles[name] = profile;
-	if (!config.profiles[config.currentProfile]) {
-		config.currentProfile = name;
-	}
 	saveConfig(config);
 }
 
@@ -259,6 +446,11 @@ export function effectiveProfile(name: string): Profile {
 		relays: process.env.AGX_RELAY
 			? process.env.AGX_RELAY.split(",").map((r) => r.trim())
 			: stored.relays,
+		// Client-side room encryption (BYO key): env first, then the stored
+		// key. An EMPTY env value never shadows the stored one (an exported-
+		// but-unset AGX_ROOM_KEY= must not silently turn sealing off) — the
+		// same fall-through the key resolver applies at use time.
+		roomKey: process.env.AGX_ROOM_KEY?.trim() ? process.env.AGX_ROOM_KEY!.trim() : stored.roomKey,
 		tailscale: {
 			...stored.tailscale,
 			// Per-run opt-in/out, without rewriting the profile.
@@ -529,6 +721,12 @@ const SETTABLE = [
 	"apiKey",
 	"orgSlug",
 	"relays",
+	"roomRelay",
+	"roomRelayCa",
+	"roomEvents",
+	"roomKey",
+	"roomAttestation",
+	"rooms",
 	"org",
 	"nip05",
 ] as const;
@@ -556,6 +754,80 @@ export function coerceSettableValue(
 				.map((r) => r.trim())
 				.filter(Boolean),
 		};
+	}
+	if (key === "rooms") {
+		// A structured key: the value is JSON (or `null` to clear).
+		let raw: unknown;
+		try {
+			raw = JSON.parse(value);
+		} catch (error) {
+			throw usageError(
+				`--value is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+				'Expected e.g. [{"capability":"invoice.review","room":"<channelId>"}] — or null to clear',
+			);
+		}
+		if (raw === null) {
+			return { rooms: [] };
+		}
+		const parsed = profileSchema.shape.rooms.safeParse(raw);
+		if (!parsed.success) {
+			throw usageError(
+				`--value is not valid room bindings: ${parsed.error.issues[0]?.message ?? "schema mismatch"}`,
+				'Expected e.g. [{"capability":"invoice.review","room":"<channelId>"}] — or null to clear',
+			);
+		}
+		return { rooms: parsed.data };
+	}
+	if (key === "roomEvents") {
+		const parsed = profileSchema.shape.roomEvents.safeParse(value === "null" ? null : value);
+		if (!parsed.success) {
+			throw usageError(`"${value}" is not a room events filter.`, "Use all, log or status (null clears)");
+		}
+		return { roomEvents: parsed.data };
+	}
+	if (key === "roomKey") {
+		if (value === "null" || value === "") {
+			return { roomKey: null };
+		}
+		// A bad key must fail at set time, not at the first room post.
+		try {
+			decodeRoomKey(value);
+		} catch (error) {
+			// A near-miss (a truncated paste, an nsec1… pasted into the wrong
+			// command) must never be echoed back — into the terminal or the
+			// logs. Remember it for redaction, name the problem, quote nothing.
+			rememberSecret(value);
+			throw usageError(
+				"The value given for roomKey is not a room encryption key.",
+				`(${error instanceof Error ? error.message : String(error)})\nGenerate one with: agx room keygen\n  (null clears the key — rooms then run in plaintext)`,
+			);
+		}
+		return { roomKey: value.trim() };
+	}
+	if (key === "roomAttestation") {
+		// A structured key: the value is JSON (or `null` to clear). Prefer
+		// minting with `agx room attest --owner <profile>`, which validates the
+		// signature at mint time.
+		let raw: unknown;
+		try {
+			raw = JSON.parse(value);
+		} catch (error) {
+			throw usageError(
+				`--value is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+				'Expected {"owner":"<64 hex>","conditions":"kind=9","sig":"<128 hex>"} — or null to clear',
+			);
+		}
+		if (raw === null) {
+			return { roomAttestation: null };
+		}
+		const parsed = profileSchema.shape.roomAttestation.safeParse(raw);
+		if (!parsed.success) {
+			throw usageError(
+				`--value is not a valid owner attestation: ${parsed.error.issues[0]?.message ?? "schema mismatch"}`,
+				'Expected {"owner":"<64 hex>","conditions":"kind=9","sig":"<128 hex>"} — or null to clear',
+			);
+		}
+		return { roomAttestation: parsed.data };
 	}
 	return { [key]: value } as Partial<Profile>;
 }

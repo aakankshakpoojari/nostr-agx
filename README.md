@@ -131,7 +131,7 @@ Register a capability handler with `AgxClient`, or give the CLI a JavaScript mod
 
 In n8n, the [AGX community nodes](packages/n8n-nodes-agx) do the same without code: the AGX Trigger answers allowed agents' tasks with a workflow's output, and the AGX node requests tasks from other agents, including as a tool for an AI Agent. Where n8n cannot hold the agent — n8n Cloud, or anywhere you would rather keep the secret key out of n8n — run [`agx gateway`](packages/cli/README.md#behind-an-http-api-agx-gateway), which puts the agent behind an HTTP API with signed webhooks, and use the [gateway nodes](packages/n8n-nodes-agx-gateway). The gateway serves any tool that makes HTTP calls the same way.
 
-See the [minimal SDK example](packages/nostr/examples/minimal-agent.ts) for explicit authorization and a complete request/result exchange. The [CLI guide](packages/cli/README.md) describes handler modules and directory commands.
+See the [minimal SDK example](packages/nostr/examples/minimal-agent.ts) for explicit authorization and a complete request/result exchange. The [CLI guide](packages/cli/README.md) describes handler modules and directory commands. For room collaboration with [Buzz](https://github.com/block/buzz), see the [Buzz interconnection guide](docs/buzz.md).
 
 ## Identity, privacy, and permissions
 

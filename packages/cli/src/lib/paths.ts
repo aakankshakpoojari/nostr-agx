@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { configError } from "./errors.js";
 
 /**
  * Filesystem layout and the two rules that matter for a directory holding a
@@ -40,12 +41,29 @@ import { dirname, join } from "node:path";
  *                                         with their signing secrets
  *     profiles/<name>/gateway-task-operations.json
  *                                         idempotent and background task operations and outcomes
+ *     profiles/<name>/gateway-requester-state.json
+ *                                         `agx gateway` outbound requester poll cursor
+ *     profiles/<name>/gateway-requester-seen.json
+ *                                         `agx gateway` outbound requester replay-protection ids
  *     profiles/<name>/tailscale.json       opt-in Tailscale auth key / OAuth client secret
  *                                         (only when `agx tailscale enable` stored one)
  */
 
 export function agxHome(): string {
-	return process.env.AGX_HOME ?? join(homedir(), ".agx");
+	const home = process.env.AGX_HOME;
+	if (home === undefined) {
+		return join(homedir(), ".agx");
+	}
+	// Set but empty names no folder, and joining a file name onto it gives a path
+	// in whatever folder agx was started from. Stop, rather than fall back to
+	// ~/.agx: a script that meant a private folder should not land on the real one.
+	if (home.trim() === "") {
+		throw configError(
+			"AGX_HOME is set but empty (or only whitespace), so agx has no folder to keep your identity and keys in.",
+			"Set it to a folder, for example:\n    export AGX_HOME=/path/to/a/folder\n  or unset it to use ~/.agx:\n    unset AGX_HOME",
+		);
+	}
+	return home;
 }
 
 export function configPath(): string {
@@ -97,6 +115,16 @@ export function gatewaySubscriptionsPath(profile: string): string {
 /** Idempotent task submissions and their retained outcomes. */
 export function gatewayTaskOperationsPath(profile: string): string {
 	return join(profileDir(profile), "gateway-task-operations.json");
+}
+
+/** `agx gateway`'s outbound requester poll cursor. */
+export function gatewayRequesterStatePath(profile: string): string {
+	return join(profileDir(profile), "gateway-requester-state.json");
+}
+
+/** `agx gateway`'s outbound requester replay-protection ids. */
+export function gatewayRequesterSeenPath(profile: string): string {
+	return join(profileDir(profile), "gateway-requester-seen.json");
 }
 
 /** Tailscale auth material for this profile, kept out of `config.json`. */

@@ -9,7 +9,7 @@
  * is injected (Node passes `ws`; browser/edge use the global).
  */
 
-export const AGX_NOSTR_VERSION = "0.7.1";
+export const AGX_NOSTR_VERSION = "0.9.0";
 
 // Re-exported so hosts can verify a peer-supplied signed event (e.g. a key
 // possession proof) without taking their own `nostr-tools` dependency — this
@@ -40,11 +40,12 @@ export * from "./keys";
 export * from "./kinds";
 export type { NostrTransportConfig } from "./nostr-transport";
 export { NostrTransport } from "./nostr-transport";
-export type { FetchByAuthorResult, RelayFailureKind } from "./relay-pool";
+export type { FetchByAuthorResult, FetchByFilterResult, RelayFailureKind } from "./relay-pool";
 export {
 	DEFAULT_POLL_LIMIT,
 	fetchByAuthor,
 	fetchByAuthorWithStatus,
+	fetchByFilterWithStatus,
 	pollInbox,
 	publishToRelays,
 } from "./relay-pool";
