@@ -84,6 +84,10 @@ describe.each([
 		return loaded;
 	}
 
+	// The 30 KB row hashes a 40,000 character body 13,700 times, which takes the
+	// JavaScript hash a few seconds on a quiet machine and more than the default
+	// 5 s on a busy one. A table has one limit for all its rows; the other three
+	// rows finish in well under a second.
 	it.each(VECTORS)("finds the pinned nonce and id for $what", async (v) => {
 		const mined = __mineWrapForTests(
 			template(v.bytes),
@@ -93,7 +97,7 @@ describe.each([
 		);
 		expect(nonceOf(mined.tags)).toBe(v.nonce);
 		expect(getEventHash(mined)).toBe(v.id);
-	});
+	}, 60_000);
 
 	it.skipIf(!useNode)(
 		"does the hashing with node:crypto's own copy of the hash state",
