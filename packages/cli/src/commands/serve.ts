@@ -39,7 +39,7 @@ import {
 	type ActivitySink,
 	type HandlerActivityContext,
 } from "../lib/activity.js";
-import { loadRoomCa, resolveRoomAttestation, resolveRoomEvents, resolveRoomKey, resolveRoomKeyText, resolveRoomRelayUrl } from "../lib/room-relay.js";
+import { loadRoomCa, resolveRoomAttestation, resolveRoomCipher, resolveRoomEvents, resolveRoomKeyText, resolveRoomRelayUrl } from "../lib/room-relay.js";
 import {
 	capabilitiesToServe,
 	noTasksConflicts,
@@ -57,6 +57,7 @@ import {
 	SPAWN_LIFELINE_ENV,
 } from "../lib/spawn-provider.js";
 import { createTransport, makeLogger } from "../lib/transport.js";
+import { ingestKeyShare, newSeenStore } from "../lib/keyshare-ingest.js";
 import { resolveCapabilityPeer } from "../lib/dispatch.js";
 
 /** This CLI's entry, for spawned sub-agents (a copy of THIS binary serves).
@@ -385,6 +386,44 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	// serve with room bindings would otherwise never exit.
 	const roomClients: BuzzClient[] = [];
 	const boundReporters: { capability?: string; room: string; reporter: RoomStatusReporter }[] = [];
+	/** The gift-wrap ingestion wiring for one room client: the 1:1 transport
+	 * injected as the gift-wrap source, the client's allowlist from this
+	 * profile's `allow`, and persistence through the shared ingest helper
+	 * (seen journal + roomKeys). The client applies the key to its own live
+	 * keyring — no re-arm step here. */
+	const roomGiftWraps = (room: string) => {
+		const seenShares = newSeenStore(profileName);
+		const shareAllowlist = profile.allow.map((entry) => toHexPubkey(entry, "allowlist entry"));
+		return {
+			source: transport,
+			allowlist: shareAllowlist,
+			onShare: (decision: {
+				accepted: boolean;
+				changed: boolean;
+				from: string;
+				room: string;
+				key?: string;
+				wrapId: string;
+				reason?: string;
+			}) => {
+				if (!decision.accepted) {
+					warn(redactSecrets(decision.reason ?? "key share refused"));
+					return;
+				}
+				if (!decision.key) {
+					return;
+				}
+				const outcome = ingestKeyShare(
+					{ from: decision.from, room: decision.room, key: decision.key, wrapId: decision.wrapId },
+					{ profileName, allowlist: shareAllowlist, seen: seenShares },
+				);
+				if (outcome.accepted === "imported") {
+					say(`${kleur.green("KEY")}   imported for room ${kleur.bold(decision.room.slice(0, 8))} (from ${shortNpub(toDisplayNpub(decision.from))})`);
+				}
+			},
+		};
+	};
+
 	if (options.room) {
 		const roomRelayUrl = resolveRoomRelayUrl(options.roomRelay, profile);
 		const ownerAttestation = resolveRoomAttestation(profile);
@@ -392,7 +431,11 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			url: roomRelayUrl,
 			signer: identity.signer,
 			ca: loadRoomCa(options.roomCa, profile),
-			roomCipher: resolveRoomKey(options.roomKey, profile),
+			roomCipher: resolveRoomCipher(options.roomKey, profile, options.room),
+			// Live key-share ingestion: the room client gets the 1:1 transport
+			// injected and manages the listening itself (allowlist, live
+			// keyring, re-arm) — a rotation lands without a manual receive.
+			giftWraps: roomGiftWraps(options.room),
 			pubkey: identity.publicKey,
 			ownerAttestation,
 			// On the tailnet the room relay is dialed through the SAME proxied
@@ -437,7 +480,8 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 					url: roomRelayUrl,
 					signer: identity.signer,
 					ca: loadRoomCa(options.roomCa, profile),
-					roomCipher: resolveRoomKey(options.roomKey, profile),
+					roomCipher: resolveRoomCipher(options.roomKey, profile, binding.room),
+					giftWraps: roomGiftWraps(binding.room),
 					pubkey: identity.publicKey,
 					ownerAttestation: resolveRoomAttestation(profile),
 					wsImpl: transport.webSocket,
