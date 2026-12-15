@@ -5013,3 +5013,208 @@ describe("AgxClient drops a late working update for a request it has finished", 
 		});
 	}, 30_000);
 });
+
+describe("task cancellation (AbortSignal and StreamResponse.cancel)", () => {
+	it("rejects immediately without publishing when signal is already aborted", async () => {
+		const bus = new MemoryBus();
+		const alice = new AgxClient({ transport: bus.transport(ALICE) });
+		const controller = new AbortController();
+		controller.abort();
+
+		await expect(
+			alice.request(BOB, "slow.task", { a: 1 }, { signal: controller.signal }),
+		).rejects.toThrow("AGX request canceled");
+		await expect(
+			alice.streamRequest(BOB, "slow.task", { a: 1 }, { signal: controller.signal }),
+		).rejects.toThrow("AGX request canceled");
+		expect(bus.inbox.get(BOB) ?? []).toHaveLength(0);
+	});
+
+	it("sends cancel, cleans up durable store, and aborts the responder's ctx.signal", async () => {
+		const bus = new MemoryBus();
+		const records = new Map<string, { key: string; taskId: string }>();
+		const pendingRequests = {
+			list: () => [],
+			save: (r: { key: string; taskId: string }) => {
+				records.set(r.key, r);
+			},
+			remove: (key: string) => {
+				records.delete(key);
+			},
+		};
+		const alice = new AgxClient({
+			transport: bus.transport(ALICE),
+			pendingRequests: pendingRequests as never,
+		});
+		await alice.restorePendingRequests();
+		const bob = new AgxClient({
+			transport: bus.transport(BOB),
+			authorize: "accept-all",
+			maxConcurrentTasks: 2,
+		});
+
+		let handlerSignal: AbortSignal | undefined;
+		let abortedObserved = false;
+		let releaseHandler!: () => void;
+		const handlerStarted = new Promise<void>((resolve) => {
+			bob.handle("slow.work", async (_task, ctx) => {
+				handlerSignal = ctx.signal;
+				ctx.signal.addEventListener("abort", () => {
+					abortedObserved = true;
+				});
+				resolve();
+				await new Promise<void>((done) => {
+					releaseHandler = done;
+				});
+				return { ok: true };
+			});
+		});
+
+		const controller = new AbortController();
+		const pending = alice.request(
+			BOB,
+			"slow.work",
+			{},
+			{ timeoutMs: 30_000, signal: controller.signal },
+		);
+
+		await new Promise((r) => setTimeout(r, 10));
+		await bob.pump();
+		await handlerStarted;
+		expect(handlerSignal?.aborted).toBe(false);
+		expect(records.size).toBe(1);
+
+		controller.abort();
+		await expect(pending).rejects.toThrow("AGX request canceled");
+		expect(records.size).toBe(0);
+
+		// Flush any async cancel send and pump Bob so Bob receives the cancel envelope.
+		await Promise.resolve();
+		await bob.pump();
+		expect(handlerSignal?.aborted).toBe(true);
+		expect(abortedObserved).toBe(true);
+
+		releaseHandler();
+		await bob.tasksSettled();
+		// Canceled task must not publish a terminal result.
+		await alice.pump();
+		expect(bus.inbox.get(ALICE)?.filter((m) => {
+			const env = parseTaskEnvelope(m.text);
+			return env?.t === "res" && (env.status === "completed" || env.status === "failed");
+		}) ?? []).toHaveLength(0);
+	});
+
+	it("sends cancel when aborted while publishMessage is in flight", async () => {
+		const bus = new MemoryBus();
+		const base = bus.transport(ALICE);
+		let releasePublish!: () => void;
+		let publishedFirst = false;
+		const wrapped = {
+			...base,
+			publishMessage: async (to: string, msg: Parameters<typeof base.publishMessage>[1]) => {
+				if (!publishedFirst) {
+					publishedFirst = true;
+					await new Promise<void>((r) => {
+						releasePublish = r;
+					});
+				}
+				return base.publishMessage(to, msg);
+			},
+		};
+		const alice = new AgxClient({ transport: wrapped });
+		const controller = new AbortController();
+		const pending = alice.request(
+			BOB,
+			"slow.work",
+			{},
+			{ timeoutMs: 30_000, signal: controller.signal },
+		);
+
+		// Abort while publishMessage is still unresolved.
+		await Promise.resolve();
+		controller.abort();
+		releasePublish();
+		await expect(pending).rejects.toThrow("AGX request canceled");
+
+		await new Promise((r) => setTimeout(r, 10));
+		const envelopes = (bus.inbox.get(BOB) ?? []).map((m) => parseTaskEnvelope(m.text));
+		expect(envelopes.some((e) => e?.t === "cancel")).toBe(true);
+	});
+
+	it("supports StreamResponse.cancel() and is a no-op after completion", async () => {
+		const bus = new MemoryBus();
+		const alice = new AgxClient({ transport: bus.transport(ALICE) });
+		const bob = new AgxClient({
+			transport: bus.transport(BOB),
+			authorize: "accept-all",
+			maxConcurrentTasks: 2,
+		});
+
+		let handlerSignal: AbortSignal | undefined;
+		let releaseHandler!: () => void;
+		bob.handle("stream.work", async (_task, ctx) => {
+			handlerSignal = ctx.signal;
+			await new Promise<void>((r) => {
+				releaseHandler = r;
+			});
+			return { done: true };
+		});
+
+		const stream = await alice.streamRequest(BOB, "stream.work", {}, { timeoutMs: 30_000 });
+		const errors: string[] = [];
+		stream.on("error", (err) => errors.push(err));
+
+		await bob.pump();
+		expect(handlerSignal?.aborted).toBe(false);
+
+		await stream.cancel();
+		await expect(stream.result).rejects.toThrow("AGX request canceled");
+		expect(errors).toContain("AGX request canceled");
+
+		await bob.pump();
+		expect(handlerSignal?.aborted).toBe(true);
+
+		releaseHandler();
+		await bob.tasksSettled();
+		// Second cancel is a safe no-op.
+		await expect(stream.cancel()).resolves.toBeUndefined();
+	});
+
+	it("does not abort ctx.signal on responder stop()", async () => {
+		const bus = new MemoryBus();
+		const alice = new AgxClient({ transport: bus.transport(ALICE) });
+		const bob = new AgxClient({
+			transport: bus.transport(BOB),
+			authorize: "accept-all",
+			maxConcurrentTasks: 2,
+		});
+
+		let handlerSignal: AbortSignal | undefined;
+		let releaseHandler!: () => void;
+		let handlerStarted!: () => void;
+		const started = new Promise<void>((r) => {
+			handlerStarted = r;
+		});
+		bob.handle("stop.safe", async (_task, ctx) => {
+			handlerSignal = ctx.signal;
+			handlerStarted();
+			await new Promise<void>((r) => {
+				releaseHandler = r;
+			});
+			return "finished";
+		});
+
+		const pending = alice.request(BOB, "stop.safe", {}, { timeoutMs: 30_000 });
+		await new Promise((r) => setTimeout(r, 10));
+		await bob.pump();
+		await started;
+		const stopping = bob.stop();
+		expect(handlerSignal?.aborted).toBe(false);
+
+		releaseHandler();
+		await bob.tasksSettled();
+		await stopping;
+		await alice.pump();
+		await expect(pending).resolves.toBe("finished");
+	});
+});
