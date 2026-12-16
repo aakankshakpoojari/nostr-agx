@@ -140,9 +140,20 @@ function evictExpired(cache: Map<string, CacheEntry<unknown>>): void {
 	}
 }
 
-/** Test-only: clears the module-scoped cache between test cases. */
+/** Same reason and same key as {@link peerRelayCache}: a host that builds a new
+ * transport per send or per tick would otherwise look a peer's card up again on
+ * every one of them. */
+const peerCardCache = new Map<string, CacheEntry<AgxResolvedPeer["card"]>>();
+
+/** Test-only: clears the module-scoped caches between test cases. */
 export function __resetPeerRelayCacheForTests(): void {
 	peerRelayCache.clear();
+	peerCardCache.clear();
+}
+
+/** Test-only: how many peer cards are cached right now. */
+export function __peerCardCacheSizeForTests(): number {
+	return peerCardCache.size;
 }
 
 /**
@@ -160,13 +171,6 @@ export class NostrTransport implements AgxTransport {
 	private readonly publicKey: string;
 	private readonly relays: string[];
 	private readonly logger?: AgxLogger;
-	/** Per-peer Agent Card cache (keyed by hex pubkey). Instance-scoped,
-	 * unlike `peerRelayCache` above (see its comment for why that one isn't). */
-	private readonly peerCardCache = new Map<
-		string,
-		CacheEntry<AgxResolvedPeer["card"]>
-	>();
-
 	private readonly ws?: WebSocketImpl | undefined;
 	/** Same proxy, but with local-DNS SOCKS semantics and a vetted-address
 	 * lookup. Used only for peer-advertised relays. */
@@ -270,7 +274,8 @@ export class NostrTransport implements AgxTransport {
 		return this.publicKey;
 	}
 
-	/** Relays sorted so `[a,b]` and `[b,a]` share a cache entry. */
+	/** Relays sorted so `[a,b]` and `[b,a]` share a cache entry. Keys both the
+	 * peer relay list and the peer card. */
 	private peerRelayCacheKey(pubkey: string): string {
 		return `${this.publicKey}|${[...this.relays].sort().join(",")}|${pubkey}`;
 	}
@@ -324,11 +329,14 @@ export class NostrTransport implements AgxTransport {
 		}
 	}
 
-	/** Resolve a peer's Agent Card, memoized for {@link PEER_CACHE_TTL_MS}. */
+	/** Resolve a peer's Agent Card, memoized for {@link PEER_CACHE_TTL_MS}. The
+	 * cache is module-scoped and keyed like {@link peerRelayCache}, so it survives
+	 * a fresh transport and is not shared between identities or relay sets. */
 	private async cachedPeerCard(
 		pubkey: string,
 	): Promise<AgxResolvedPeer["card"]> {
-		const hit = this.peerCardCache.get(pubkey);
+		const key = this.peerRelayCacheKey(pubkey);
+		const hit = peerCardCache.get(key);
 		if (hit && hit.expires > Date.now()) {
 			return hit.value;
 		}
@@ -338,7 +346,8 @@ export class NostrTransport implements AgxTransport {
 			this.signer,
 			this.ws,
 		).catch(() => null);
-		this.peerCardCache.set(pubkey, {
+		evictExpired(peerCardCache);
+		peerCardCache.set(key, {
 			value: card,
 			expires: Date.now() + PEER_CACHE_TTL_MS,
 		});
@@ -540,9 +549,17 @@ export class NostrTransport implements AgxTransport {
 		// trigger tests backdate a message by mocking `Date.now` around the call)
 		// is only read synchronously.
 		const sentAt = nowSec();
-		// NOS-30: choose the scheme from the peer's Agent Card before anything is
-		// signed or encrypted. The card comes through the same 10-minute cache as
-		// `resolvePeer`, so this is one lookup per peer per window, not one per
+		// The peer's relay list is needed after signing, and does not depend on
+		// anything here, so ask for it now, beside the card: a cold send waits for
+		// the slower of the two lookups, not their sum. Nothing awaits it yet, so a
+		// failure is only collected below (and `cachedPeerRelays` never rejects
+		// for a failed resolution anyway).
+		const peerRelaysLookup = this.cachedPeerRelays(recipient);
+		peerRelaysLookup.catch(() => undefined);
+		// NOS-30: choose the scheme from the peer's Agent Card before the message
+		// is signed or encrypted. The card comes through a 10-minute cache that
+		// outlives the transport (the same key as the relay list's), so a peer is
+		// looked up once per window for an identity and relay set, not once per
 		// send. No card, or a card we cannot read at all, reads as legacy `nip44`,
 		// which is what every send did before. `nip44` is the only scheme this
 		// build sends with, so the choice is not branched on yet: a peer that lists
@@ -607,7 +624,7 @@ export class NostrTransport implements AgxTransport {
 			throw err;
 		}
 		// NIP-65: route to the recipient's relays ∪ ours (best-effort, cached).
-		const { relays: peerRelays } = await this.cachedPeerRelays(recipient);
+		const { relays: peerRelays } = await peerRelaysLookup;
 		const targets = Array.from(new Set([...this.relays, ...peerRelays]));
 		const published = await publishToRelays(
 			targets,

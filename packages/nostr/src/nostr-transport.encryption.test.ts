@@ -338,14 +338,13 @@ describe("publishMessage: a peer that lists no scheme this sender supports", () 
 		expect(res.errors[0]).toMatch(/nothing was sent/i);
 	});
 
-	it("publishes nothing, signs nothing, encrypts nothing, and does not even look up the peer's relays", async () => {
+	it("publishes nothing, signs nothing, encrypts nothing", async () => {
 		resolvePeerCard.mockResolvedValue(card(["only-a-future-scheme"]));
 		const { transport, calls } = await setup();
 
 		await transport.publishMessage(PEER, { text: "hi" });
 
 		expect(publishToRelays).not.toHaveBeenCalled();
-		expect(resolvePeerRelays).not.toHaveBeenCalled();
 		expect(calls.encrypt).toBe(0);
 		expect(calls.sign).toBe(0);
 	});
