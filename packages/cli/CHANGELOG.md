@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `agx room keygen` prints one more line, on stderr and not with `--json`: never put the room key in an agx message, task input or room post, and share it through a secret store, an environment variable or another out-of-band channel. A key sent inside an agx message is only as safe as NIP-44's secp256k1 key exchange, and anyone who archived that message could recover it later and open every room body they kept. The key and the JSON on stdout are unchanged. `agx room --help` and `agx room keygen --help`, the Buzz README, `docs/buzz.md` and the CLI README say the same.
+
 ## 0.9.0
 
 Released with `@nostr-agx/core`, `@nostr-agx/nostr`, `@nostr-agx/tailscale` and `@nostr-agx/buzz` 0.9.0. Buzz rooms can be sealed with a room key the relay never sees, `agx gateway`'s requester keeps its place across restarts, and `agx relay` tells `agx doctor` its version. A minor release rather than a patch, because a relay proxy now refuses a WebSocket class that bypasses it and several commands behave differently: see Changed.
