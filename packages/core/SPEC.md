@@ -92,17 +92,41 @@ its own, ordered from strongest to weakest.
   most 16 entries of at most 64 characters each) is read as an empty list, so there is no common
   scheme. It does not hide the card's other fields. An empty list is likewise a peer that lists no
   scheme.
-- A sender MAY use a cached card (reference: the 10-minute peer card cache), so a change to a peer's
-  list can take up to that long to be noticed.
+- A sender MAY use a cached card (reference: a 10-minute cache, shared by every transport with the
+  same identity and relays), so a change to a peer's list can take up to that long to be noticed.
+  A lookup in which no relay answered says nothing about the peer: it reads as legacy for that send
+  and **SHOULD NOT** be cached, so the next send asks again. An answer is cached, whether it found
+  a card or found there is none.
+- A scheme the sender lists but has no way to apply **MUST** fail the same way as no common scheme
+  (it **MUST NOT** be replaced by a weaker one). In the reference implementation the scheme chosen is
+  what builds the seal, and any scheme other than `nip44` is refused there until its own seal exists.
 
 The reference implementation is `chooseEncryption` and `SUPPORTED_ENCRYPTION` in `@nostr-agx/nostr`;
-this build sends `nip44` only. Its transport refuses before anything is signed or encrypted, and
-returns `ok: false` with the typed error's text (`AgxNoCommonEncryptionError`).
+this build sends `nip44` only. Its transport refuses before the message is signed or encrypted (the
+card lookup itself may sign a relay authentication challenge, so "before anything is signed" would
+claim too much), publishes nothing, and returns `ok: false`, `total: 0`, the typed error's fixed text
+(`AgxNoCommonEncryptionError`) and `code: "no_common_encryption"`. The code is what a caller branches
+on; callers show their own words for it and never the card's:
 
-Limits of this rule. It covers messages (rumor kind `3838`); receipts (`3839`) are not covered yet and
-still travel as `nip44`. And because a card that cannot be found reads as legacy, a party that can
-keep a peer's card from a sender's relays can hold that sender to `nip44`: a scheme stronger than
-`nip44` must settle how a sender avoids that before anyone relies on it.
+- `AgxClient.request` rejects with `AgxPublishRefusedError` (its `code` is `"no_common_encryption"`)
+  instead of the generic "publish failed".
+- `agx send` exits 6 (remote) and points at updating agx or asking the peer to list `nip44`, not at
+  shortening the message.
+- The gateway answers HTTP 409 with the error code `no_common_encryption`.
+
+Limits of this rule. The first three are known and are left for the next change (NOS-31), which
+introduces the first scheme other than `nip44`:
+
+- A card that cannot be found reads as legacy, so a party that can keep a peer's card from a sender's
+  relays can hold that sender to `nip44`. A scheme stronger than `nip44` must settle how a sender
+  avoids that before anyone relies on it.
+- A card that is unreadable in any other field is dropped whole, so it also reads as legacy even when
+  it carries an `encryption` list (it is not refused, and not read for the list). Which of the two a
+  stronger scheme needs is undecided.
+- The card is asked of the sender's own relays only, not of the peer's own relays, so a peer whose
+  card sits elsewhere reads as legacy.
+- Receipts (`3839`) are not covered and still travel as `nip44`; this rule covers messages (rumor kind
+  `3838`).
 
 ## Retention (NIP-40) (normative)
 
