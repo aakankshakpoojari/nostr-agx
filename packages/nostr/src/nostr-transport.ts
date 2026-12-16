@@ -27,7 +27,11 @@ import {
 	signCardEvent,
 	signRelayListEvent,
 } from "./discovery";
-import { AgxNoCommonEncryptionError, chooseEncryption } from "./encryption";
+import {
+	AgxNoCommonEncryptionError,
+	chooseEncryption,
+	SUPPORTED_ENCRYPTION,
+} from "./encryption";
 import type { AgentCardExtension, AgentSkill } from "./typed-card";
 import {
 	AgxPayloadTooLargeError,
@@ -572,12 +576,17 @@ export class NostrTransport implements AgxTransport {
 		// outlives the transport (the same key as the relay list's), so a peer is
 		// looked up once per window for an identity and relay set, not once per
 		// send. No card, or a card we cannot read at all, reads as legacy `nip44`,
-		// which is what every send did before. `nip44` is the only scheme this
-		// build sends with, so the choice is not branched on yet: a peer that lists
-		// nothing we support is refused here instead of being sent `nip44`
-		// regardless.
+		// which is what every send did before. A peer that lists nothing we
+		// support is refused here. The scheme chosen goes on to build the seal
+		// below (`signMessageEvent`), which refuses one it has no seal for rather
+		// than falling back to `nip44`; the list is passed in explicitly so the
+		// two always agree on what "supported" means.
+		let scheme: string;
 		try {
-			chooseEncryption((await this.cachedPeerCard(recipient))?.encryption);
+			scheme = chooseEncryption(
+				(await this.cachedPeerCard(recipient))?.encryption,
+				SUPPORTED_ENCRYPTION,
+			);
 		} catch (err) {
 			if (err instanceof AgxNoCommonEncryptionError) {
 				return this.refusedNoCommonEncryption(recipient, message.contextId, err);
@@ -598,11 +607,17 @@ export class NostrTransport implements AgxTransport {
 				autoDepth: message.autoDepth,
 				evidence: message.evidence,
 				nowSec: sentAt,
+				encryption: scheme,
 			});
 			event = signed.event;
 			rumorId = signed.rumorId;
 			payload = signed.payload;
 		} catch (err) {
+			// The chosen scheme has no seal behind it: fail closed with the same
+			// refusal, nothing signed or encrypted, never a quiet `nip44`.
+			if (err instanceof AgxNoCommonEncryptionError) {
+				return this.refusedNoCommonEncryption(recipient, message.contextId, err);
+			}
 			// An oversize payload (serialized past NIP-44's cap) must fail cleanly,
 			// not surface encrypt's throw as a 500 / a misleading "publish failed".
 			if (err instanceof AgxPayloadTooLargeError) {

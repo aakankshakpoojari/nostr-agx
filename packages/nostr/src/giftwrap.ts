@@ -10,6 +10,7 @@ import {
 	type UnsignedEvent,
 	verifyEvent,
 } from "nostr-tools";
+import { AgxNoCommonEncryptionError } from "./encryption";
 import { GIFT_WRAP_KIND, SEAL_KIND } from "./kinds";
 import { type AgxSigner, isSignerUnavailable } from "./signer";
 
@@ -213,12 +214,18 @@ export async function wrapRumor(params: {
 	recipientPubkey: string;
 	nowSec: number;
 	powBits?: number;
+	/** The encryption scheme the seal is built with (see "Encryption negotiation"
+	 * in SPEC.md). Defaults to `nip44`, the only one this build can seal with; a
+	 * scheme it has no seal for is refused with {@link AgxNoCommonEncryptionError}. */
+	encryption?: string;
 }): Promise<Event> {
 	const seal = await params.signer.signEvent({
 		kind: SEAL_KIND,
 		created_at: randomBackdate(params.nowSec),
 		tags: [],
-		content: await params.signer.nip44Encrypt(
+		content: await sealContent(
+			params.encryption ?? "nip44",
+			params.signer,
 			params.recipientPubkey,
 			JSON.stringify(params.rumor),
 		),
@@ -257,6 +264,31 @@ export async function wrapRumor(params: {
 		},
 		ephemeral,
 	);
+}
+
+/**
+ * The seal's content: the rumor, encrypted with the scheme the sender chose.
+ * This is the one place a scheme becomes bytes, so it is where a scheme nobody
+ * has written a seal for must stop: it fails closed, and never falls back to
+ * `nip44`, which would give the peer a weaker seal than the one it asked for.
+ * (The outer wrap below is NIP-59's own NIP-44 layer under a one-time key and
+ * does not depend on the scheme.)
+ */
+async function sealContent(
+	scheme: string,
+	signer: AgxSigner,
+	recipientPubkey: string,
+	rumorJson: string,
+): Promise<string> {
+	switch (scheme) {
+		case "nip44":
+			return signer.nip44Encrypt(recipientPubkey, rumorJson);
+		default:
+			// A new scheme adds its case here, in the same change that puts it in
+			// SUPPORTED_ENCRYPTION. The list in the error is what this build can
+			// really seal with.
+			throw new AgxNoCommonEncryptionError(["nip44"]);
+	}
 }
 
 export interface UnwrappedRumor {
