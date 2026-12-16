@@ -29,6 +29,10 @@ const MAX_PEER_RELAYS = 10;
 const MAX_PEER_CANDIDATES = 20;
 /** Ceiling on a `.well-known/nostr.json` body we'll read. */
 const MAX_NIP05_BYTES = 100_000;
+/** Bounds on a peer's advertised `encryption` list. A scheme name is a short
+ * identifier, so anything longer can never match one of ours. */
+const MAX_PEER_ENCRYPTION_SCHEMES = 16;
+const MAX_ENCRYPTION_SCHEME_CHARS = 64;
 
 /** Attacker-controlled Agent Card content — validated, bounded, string-typed
  * before use (feeds capability matching + SSRF-guarded relay dials). */
@@ -37,6 +41,15 @@ const peerCardContentSchema = z.object({
 	nip05: z.string().max(253).nullish(),
 	capabilities: z.array(z.string().max(200)).max(64).nullish(),
 	relays: z.array(z.string().max(512)).max(MAX_PEER_RELAYS).nullish(),
+	// A list we cannot read becomes an EMPTY list, not a missing one: a card that
+	// says something we cannot parse has not told us it accepts the legacy scheme.
+	// `.catch` also keeps a bad list from failing this whole parse, so it can
+	// never hide the card's capabilities.
+	encryption: z
+		.array(z.string().max(MAX_ENCRYPTION_SCHEME_CHARS))
+		.max(MAX_PEER_ENCRYPTION_SCHEMES)
+		.nullish()
+		.catch([]),
 });
 
 export interface AgentCard {
@@ -292,6 +305,8 @@ export function parsePeerCard(latest: Event | undefined): PeerCard | null {
 		displayName: c.org ? c.org.slice(0, 120) : null,
 		capabilities: c.capabilities ?? [],
 		nip05: c.nip05 ?? null,
+		// Only when the card has the field: no field reads as legacy `["nip44"]`.
+		...(c.encryption == null ? {} : { encryption: c.encryption }),
 		...(typed.skills === undefined ? {} : { skills: typed.skills }),
 		...(typed.extensions === undefined
 			? {}

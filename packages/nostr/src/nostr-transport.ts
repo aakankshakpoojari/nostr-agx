@@ -26,6 +26,7 @@ import {
 	signCardEvent,
 	signRelayListEvent,
 } from "./discovery";
+import { AgxNoCommonEncryptionError, chooseEncryption } from "./encryption";
 import type { AgentCardExtension, AgentSkill } from "./typed-card";
 import {
 	AgxPayloadTooLargeError,
@@ -533,6 +534,33 @@ export class NostrTransport implements AgxTransport {
 				errors: [msg],
 				rejected: [],
 			};
+		}
+		// NOS-30: choose the scheme from the peer's Agent Card before anything is
+		// signed or encrypted. The card comes through the same 10-minute cache as
+		// `resolvePeer`, so this is one lookup per peer per window, not one per
+		// send; a card we cannot find or read reads as legacy `nip44`, which is
+		// what every send did before. `nip44` is the only scheme this build sends
+		// with, so the choice is not branched on yet: a peer that lists nothing we
+		// support is refused here instead of being sent `nip44` regardless.
+		try {
+			chooseEncryption((await this.cachedPeerCard(recipient))?.encryption);
+		} catch (err) {
+			if (err instanceof AgxNoCommonEncryptionError) {
+				this.logger?.warn?.(
+					"AGX: no common encryption scheme with the recipient; not publishing",
+					{ recipient },
+				);
+				return {
+					ok: false,
+					eventId: "",
+					contextId: message.contextId ?? "",
+					accepted: 0,
+					total: 0,
+					errors: [err.message],
+					rejected: [],
+				};
+			}
+			throw err;
 		}
 		let event: Event;
 		let rumorId: string;
