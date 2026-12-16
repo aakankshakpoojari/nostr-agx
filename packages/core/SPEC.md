@@ -114,8 +114,8 @@ on; callers show their own words for it and never the card's:
   shortening the message.
 - The gateway answers HTTP 409 with the error code `no_common_encryption`.
 
-Limits of this rule. The first three are known and are left for the next change (NOS-31), which
-introduces the first scheme other than `nip44`:
+Limits of this rule. These four are known and are left for later changes, starting with NOS-31,
+which introduces the first scheme other than `nip44`:
 
 - A card that cannot be found reads as legacy, so a party that can keep a peer's card from a sender's
   relays can hold that sender to `nip44`. A scheme stronger than `nip44` must settle how a sender
