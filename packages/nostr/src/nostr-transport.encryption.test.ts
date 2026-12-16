@@ -376,6 +376,97 @@ describe("publishMessage: a card this identity publishes replaces its own cached
 	});
 });
 
+describe("our own card is never cached", () => {
+	// NOS-30 re-check R1. A card of ours can be replaced behind this process's
+	// back (a lookup already under way when we publish, or `agx serve --advertise`
+	// in another process), so a copy of it kept for ten minutes can be wrong the
+	// moment it is stored. Reading our own card is rare and never on the send
+	// path, so it is looked up every time instead of remembered.
+	it("looks our own card up every time, and keeps none of them", async () => {
+		const secret = generateSecretKey();
+		const own = getPublicKey(secret);
+		const transport = await NostrTransport.create({
+			signer: localSigner(secret),
+			relays: [OURS],
+		});
+		resolvePeerCard.mockResolvedValue(card(["nip44"]));
+
+		await transport.resolvePeer(own);
+		await transport.resolvePeer(own);
+
+		expect(resolvePeerCard).toHaveBeenCalledTimes(2);
+		expect(__peerCardCacheSizeForTests()).toBe(0);
+	});
+
+	it("keeps none of them when the card is read for a message addressed to ourselves", async () => {
+		const secret = generateSecretKey();
+		const own = getPublicKey(secret);
+		const transport = await NostrTransport.create({
+			signer: localSigner(secret),
+			relays: [OURS],
+		});
+		resolvePeerCard.mockResolvedValue(card(["nip44"]));
+
+		await transport.publishMessage(own, { text: "one" });
+		await transport.publishMessage(own, { text: "two" });
+
+		expect(resolvePeerCard).toHaveBeenCalledTimes(2);
+		expect(__peerCardCacheSizeForTests()).toBe(0);
+	});
+
+	it("is not misled by a lookup that was under way when a card was published", async () => {
+		// The race: the old card is still on its way back when the new one goes
+		// out. It must not be stored for the next reader.
+		const secret = generateSecretKey();
+		const own = getPublicKey(secret);
+		const reader = await NostrTransport.create({
+			signer: localSigner(secret),
+			relays: [OURS],
+		});
+		const writer = await NostrTransport.create({
+			signer: localSigner(secret),
+			relays: [OURS],
+		});
+		let answerWithOldCard: (value: ReturnType<typeof card>) => void = () => {};
+		resolvePeerCard.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					answerWithOldCard = resolve;
+				}),
+		);
+		const underWay = reader.resolvePeer(own);
+
+		await writer.advertise(["new.capability"]);
+		answerWithOldCard(card(["old-scheme"]));
+		await underWay;
+
+		resolvePeerCard.mockResolvedValue(card(["nip44"]));
+		const after = await reader.resolvePeer(own);
+
+		expect(resolvePeerCard).toHaveBeenCalledTimes(2);
+		expect(after.card?.encryption).toEqual(["nip44"]);
+	});
+
+	it("still remembers other peers' cards, including after our own was read", async () => {
+		const secret = generateSecretKey();
+		const own = getPublicKey(secret);
+		const transport = await NostrTransport.create({
+			signer: localSigner(secret),
+			relays: [OURS],
+		});
+		resolvePeerCard.mockResolvedValue(card(["nip44"]));
+
+		await transport.resolvePeer(PEER);
+		await transport.resolvePeer(own);
+		await transport.resolvePeer(own);
+		await transport.resolvePeer(PEER);
+
+		// PEER once, our own card twice.
+		expect(resolvePeerCard).toHaveBeenCalledTimes(3);
+		expect(__peerCardCacheSizeForTests()).toBe(1);
+	});
+});
+
 describe("publishMessage: what is remembered about a peer's card", () => {
 	// "No card" is only worth remembering when a relay actually answered. A lookup
 	// that could not read any relay says nothing about the peer, and remembering
