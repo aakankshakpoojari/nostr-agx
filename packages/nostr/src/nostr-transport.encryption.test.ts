@@ -333,10 +333,12 @@ describe("publishMessage: the card cache outlives a single transport", () => {
 	});
 });
 
-describe("publishMessage: a card this identity publishes replaces its own cached copy", () => {
-	// The cache now outlives a transport, so a transport that reads our own card
-	// (the gateway does at start, to see what an earlier `agx serve --advertise`
-	// left) must not be handed a copy older than the card we just published.
+describe("publishMessage: publishing a card and the cache", () => {
+	// A transport that reads our own card (the gateway does at start, to see what
+	// an earlier `agx serve --advertise` left) must not be handed a copy older
+	// than the card we just published. Our own card is never cached (see "our own
+	// card is never cached" below), so every read of it goes to the relays; what
+	// publishing a card must NOT do is touch what is known about other peers.
 	it("looks its own card up again after one is published, even from another transport", async () => {
 		const secret = generateSecretKey();
 		const own = getPublicKey(secret);
@@ -352,12 +354,12 @@ describe("publishMessage: a card this identity publishes replaces its own cached
 
 		await reader.resolvePeer(own);
 		await reader.resolvePeer(own);
-		expect(resolvePeerCard).toHaveBeenCalledOnce();
+		expect(resolvePeerCard).toHaveBeenCalledTimes(2);
 
 		await writer.advertise(["new.capability"]);
 		await reader.resolvePeer(own);
 
-		expect(resolvePeerCard).toHaveBeenCalledTimes(2);
+		expect(resolvePeerCard).toHaveBeenCalledTimes(3);
 	});
 
 	it("keeps what it knows about other peers when it publishes a card", async () => {

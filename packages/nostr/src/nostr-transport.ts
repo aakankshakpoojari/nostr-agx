@@ -150,17 +150,6 @@ function evictExpired(cache: Map<string, CacheEntry<unknown>>): void {
  * every one of them. */
 const peerCardCache = new Map<string, CacheEntry<AgxResolvedPeer["card"]>>();
 
-/** Drops every cached copy of `pubkey`'s card, whichever identity or relay set
- * cached it (a key ends with the peer's pubkey; see `peerRelayCacheKey`). Used
- * when we publish a new card for `pubkey` ourselves. */
-function forgetCachedCardsOf(pubkey: string): void {
-	for (const key of [...peerCardCache.keys()]) {
-		if (key.endsWith(`|${pubkey}`)) {
-			peerCardCache.delete(key);
-		}
-	}
-}
-
 /** Test-only: clears the module-scoped caches between test cases. */
 export function __resetPeerRelayCacheForTests(): void {
 	peerRelayCache.clear();
@@ -347,10 +336,24 @@ export class NostrTransport implements AgxTransport {
 
 	/** Resolve a peer's Agent Card, memoized for {@link PEER_CACHE_TTL_MS}. The
 	 * cache is module-scoped and keyed like {@link peerRelayCache}, so it survives
-	 * a fresh transport and is not shared between identities or relay sets. */
+	 * a fresh transport and is not shared between identities or relay sets.
+	 *
+	 * Our own card is never cached: it can be replaced behind this process's
+	 * back (a lookup under way while we publish, or another process advertising),
+	 * so a stored copy can be wrong at once. Reading it is rare and never on the
+	 * send path, so it is looked up every time. */
 	private async cachedPeerCard(
 		pubkey: string,
 	): Promise<AgxResolvedPeer["card"]> {
+		if (pubkey === this.publicKey) {
+			const own = await resolvePeerCardWithStatus(
+				pubkey,
+				this.relays,
+				this.signer,
+				this.ws,
+			).catch(() => null);
+			return own?.card ?? null;
+		}
 		const key = this.peerRelayCacheKey(pubkey);
 		const hit = peerCardCache.get(key);
 		if (hit && hit.expires > Date.now()) {
@@ -1067,11 +1070,6 @@ export class NostrTransport implements AgxTransport {
 			this.signer,
 			this.ws,
 		);
-		// The card cache outlives a transport, so whatever any transport cached of
-		// OUR card is older than the one just published. A reader of its own card
-		// (the gateway reads it at start, to see what `agx serve --advertise` left)
-		// must not be handed that copy.
-		forgetCachedCardsOf(this.publicKey);
 		const b = await publishToRelays(
 			this.relays,
 			await signRelayListEvent(this.signer, this.relays, now),
