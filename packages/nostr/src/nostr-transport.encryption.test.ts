@@ -333,6 +333,49 @@ describe("publishMessage: the card cache outlives a single transport", () => {
 	});
 });
 
+describe("publishMessage: a card this identity publishes replaces its own cached copy", () => {
+	// The cache now outlives a transport, so a transport that reads our own card
+	// (the gateway does at start, to see what an earlier `agx serve --advertise`
+	// left) must not be handed a copy older than the card we just published.
+	it("looks its own card up again after one is published, even from another transport", async () => {
+		const secret = generateSecretKey();
+		const own = getPublicKey(secret);
+		const reader = await NostrTransport.create({
+			signer: localSigner(secret),
+			relays: [OURS],
+		});
+		const writer = await NostrTransport.create({
+			signer: localSigner(secret),
+			relays: [OURS],
+		});
+		resolvePeerCard.mockResolvedValue(card(["nip44"]));
+
+		await reader.resolvePeer(own);
+		await reader.resolvePeer(own);
+		expect(resolvePeerCard).toHaveBeenCalledOnce();
+
+		await writer.advertise(["new.capability"]);
+		await reader.resolvePeer(own);
+
+		expect(resolvePeerCard).toHaveBeenCalledTimes(2);
+	});
+
+	it("keeps what it knows about other peers when it publishes a card", async () => {
+		const secret = generateSecretKey();
+		const transport = await NostrTransport.create({
+			signer: localSigner(secret),
+			relays: [OURS],
+		});
+		resolvePeerCard.mockResolvedValue(card(["nip44"]));
+
+		await transport.publishMessage(PEER, { text: "one" });
+		await transport.advertise(["new.capability"]);
+		await transport.publishMessage(PEER, { text: "two" });
+
+		expect(resolvePeerCard).toHaveBeenCalledOnce();
+	});
+});
+
 describe("publishMessage: what is remembered about a peer's card", () => {
 	// "No card" is only worth remembering when a relay actually answered. A lookup
 	// that could not read any relay says nothing about the peer, and remembering
