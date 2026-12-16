@@ -535,13 +535,19 @@ export class NostrTransport implements AgxTransport {
 				rejected: [],
 			};
 		}
+		// The message's time is the time of the CALL. Read it here, before the
+		// first await: the lookup below can take seconds, and a caller's clock (the
+		// trigger tests backdate a message by mocking `Date.now` around the call)
+		// is only read synchronously.
+		const sentAt = nowSec();
 		// NOS-30: choose the scheme from the peer's Agent Card before anything is
 		// signed or encrypted. The card comes through the same 10-minute cache as
 		// `resolvePeer`, so this is one lookup per peer per window, not one per
-		// send; a card we cannot find or read reads as legacy `nip44`, which is
-		// what every send did before. `nip44` is the only scheme this build sends
-		// with, so the choice is not branched on yet: a peer that lists nothing we
-		// support is refused here instead of being sent `nip44` regardless.
+		// send. No card, or a card we cannot read at all, reads as legacy `nip44`,
+		// which is what every send did before. `nip44` is the only scheme this
+		// build sends with, so the choice is not branched on yet: a peer that lists
+		// nothing we support is refused here instead of being sent `nip44`
+		// regardless.
 		try {
 			chooseEncryption((await this.cachedPeerCard(recipient))?.encryption);
 		} catch (err) {
@@ -575,7 +581,7 @@ export class NostrTransport implements AgxTransport {
 				contentType: message.contentType,
 				autoDepth: message.autoDepth,
 				evidence: message.evidence,
-				nowSec: nowSec(),
+				nowSec: sentAt,
 			});
 			event = signed.event;
 			rumorId = signed.rumorId;
