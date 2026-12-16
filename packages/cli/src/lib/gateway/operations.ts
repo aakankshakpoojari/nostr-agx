@@ -323,6 +323,11 @@ export async function sendMessage(deps: OperationDeps, input: unknown): Promise<
 			res.rejected.length > 0
 				? res.rejected.map((r) => `${r.relay} (${r.error})`).join("; ")
 				: res.errors.join("; ") || "unknown error";
+		// About the peer's Agent Card, not about the request: a conflict, not a
+		// malformed message. The text is the transport's own fixed sentence.
+		if (res.code === "no_common_encryption") {
+			throw new ApiError(409, "no_common_encryption", detail);
+		}
 		if (res.total === 0) {
 			throw new ApiError(400, "message_rejected", detail);
 		}
