@@ -9,6 +9,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const publishToRelays = vi.fn();
 const resolvePeerRelays = vi.fn();
 const resolvePeerCard = vi.fn();
+/** Whether any relay answered the card lookup, as `resolvePeerCardWithStatus`
+ * reports it. The card itself still comes from `resolvePeerCard` above. */
+let cardReachable = true;
 const useWebSocketImplementation = vi.fn();
 const listenEvents = vi.fn(
 	async (..._args: unknown[]): Promise<
@@ -32,6 +35,10 @@ vi.mock("./discovery", async (importOriginal) => ({
 		pins: new Map<string, string[]>(),
 	}),
 	resolvePeerCard: (...args: unknown[]) => resolvePeerCard(...args),
+	resolvePeerCardWithStatus: async (...args: unknown[]) => ({
+		card: await resolvePeerCard(...args),
+		reachable: cardReachable,
+	}),
 }));
 
 import { generateSecretKey, getPublicKey } from "nostr-tools";
@@ -92,6 +99,7 @@ function card(encryption?: string[]) {
 
 beforeEach(() => {
 	vi.clearAllMocks();
+	cardReachable = true;
 	resolvePeerRelays.mockResolvedValue([]);
 	resolvePeerCard.mockResolvedValue(null);
 	publishToRelays.mockImplementation(async (targets: string[]) => ({
@@ -290,6 +298,67 @@ describe("publishMessage: the card cache outlives a single transport", () => {
 		} finally {
 			clock.mockRestore();
 		}
+	});
+});
+
+describe("publishMessage: what is remembered about a peer's card", () => {
+	// "No card" is only worth remembering when a relay actually answered. A lookup
+	// that could not read any relay says nothing about the peer, and remembering
+	// it would pin the peer to the legacy scheme for the whole window.
+	it("remembers that a peer has no card when a relay answered", async () => {
+		resolvePeerCard.mockResolvedValue(null);
+		cardReachable = true;
+		const { transport } = await setup();
+
+		await transport.publishMessage(PEER, { text: "one" });
+		await transport.publishMessage(PEER, { text: "two" });
+
+		expect(resolvePeerCard).toHaveBeenCalledOnce();
+	});
+
+	it("does not remember a lookup where no relay could be read", async () => {
+		resolvePeerCard.mockResolvedValue(null);
+		cardReachable = false;
+		const { transport } = await setup();
+
+		await transport.publishMessage(PEER, { text: "one" });
+		await transport.publishMessage(PEER, { text: "two" });
+
+		expect(resolvePeerCard).toHaveBeenCalledTimes(2);
+	});
+
+	it("does not remember a lookup that failed", async () => {
+		resolvePeerCard.mockRejectedValue(new Error("relay down"));
+		const { transport } = await setup();
+
+		await transport.publishMessage(PEER, { text: "one" });
+		await transport.publishMessage(PEER, { text: "two" });
+
+		expect(resolvePeerCard).toHaveBeenCalledTimes(2);
+	});
+
+	it("reads the card on the next send once the relays can be read again", async () => {
+		// The first send could not tell, so it reads as legacy (as it always has);
+		// the next one must not be held to that.
+		cardReachable = false;
+		resolvePeerCard.mockResolvedValueOnce(null);
+		const { transport } = await setup();
+		expect((await transport.publishMessage(PEER, { text: "one" })).ok).toBe(true);
+
+		cardReachable = true;
+		resolvePeerCard.mockResolvedValue(card(["only-a-future-scheme"]));
+		expect((await transport.publishMessage(PEER, { text: "two" })).ok).toBe(false);
+	});
+
+	it("remembers a card that was found", async () => {
+		resolvePeerCard.mockResolvedValue(card(["nip44"]));
+		cardReachable = true;
+		const { transport } = await setup();
+
+		await transport.publishMessage(PEER, { text: "one" });
+		await transport.publishMessage(PEER, { text: "two" });
+
+		expect(resolvePeerCard).toHaveBeenCalledOnce();
 	});
 });
 
