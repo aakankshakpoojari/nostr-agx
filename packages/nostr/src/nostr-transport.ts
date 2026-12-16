@@ -758,8 +758,10 @@ export class NostrTransport implements AgxTransport {
 	}
 
 	/** The result of a send refused because the peer lists no scheme this sender
-	 * can seal with: the same early-refusal shape as "too long" (no relay was
-	 * contacted), plus the code that lets a caller tell it apart. */
+	 * can seal with: the same early-refusal shape as "too long" (nothing was
+	 * published, `total: 0`), plus the code that lets a caller tell it apart.
+	 * (The card and relay-list lookups have read from relays by then; no message
+	 * has been sent to any.) */
 	private refusedNoCommonEncryption(
 		recipient: string,
 		contextId: string | null | undefined,

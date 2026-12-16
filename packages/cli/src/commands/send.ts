@@ -77,7 +77,7 @@ export async function sendCommand(
 			// 3. Everything else: genuinely could not reach / was refused by our
 			//    own relays.
 			if (res.code === "no_common_encryption") {
-				// Not a message problem, and no relay was contacted: the recipient's
+				// Not a message problem, and nothing was published: the recipient's
 				// card lists no encryption scheme this agx can send. The text is the
 				// transport's own fixed sentence, which never repeats the card.
 				throw new AgxCliError(
