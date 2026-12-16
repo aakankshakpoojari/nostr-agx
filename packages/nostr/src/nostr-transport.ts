@@ -21,7 +21,7 @@ import {
 	buildCardWithWarnings,
 	type ResolvedPeerRelays,
 	resolveNip05,
-	resolvePeerCard,
+	resolvePeerCardWithStatus,
 	resolvePeerRelaysWithPins,
 	signCardEvent,
 	signRelayListEvent,
@@ -340,17 +340,24 @@ export class NostrTransport implements AgxTransport {
 		if (hit && hit.expires > Date.now()) {
 			return hit.value;
 		}
-		const card = await resolvePeerCard(
+		const status = await resolvePeerCardWithStatus(
 			pubkey,
 			this.relays,
 			this.signer,
 			this.ws,
 		).catch(() => null);
-		evictExpired(peerCardCache);
-		peerCardCache.set(key, {
-			value: card,
-			expires: Date.now() + PEER_CACHE_TTL_MS,
-		});
+		const card = status?.card ?? null;
+		// Remember an answer, not a failure: when no relay could be read (or the
+		// lookup threw) nothing was learned about the peer, and caching "no card"
+		// would hold it to the legacy scheme for the whole window. This send still
+		// reads it as legacy, as it always has; the next one asks again.
+		if (card !== null || status?.reachable === true) {
+			evictExpired(peerCardCache);
+			peerCardCache.set(key, {
+				value: card,
+				expires: Date.now() + PEER_CACHE_TTL_MS,
+			});
+		}
 		return card;
 	}
 
