@@ -6,6 +6,7 @@ import {
 import {
 	AgxInvalidInputError,
 	AgxPublicError,
+	AgxPublishRefusedError,
 	AgxTaskDeclined,
 	AgxTaskFailedError,
 	isAgxPublicError,
@@ -1093,7 +1094,16 @@ export class AgxClient {
 			})
 			.catch(() => ({ ok: false, eventId: "", contextId: taskId }));
 		if (!sent.ok) {
-			await this.settlePending(taskId, new Error(`AGX request: publish failed to ${peer}`));
+			// A refusal the transport named says why nothing was sent; anything else
+			// stays the generic failure. The message is ours for the code, not the
+			// transport's text.
+			const refusal = "code" in sent ? sent.code : undefined;
+			await this.settlePending(
+				taskId,
+				refusal === undefined
+					? new Error(`AGX request: publish failed to ${peer}`)
+					: new AgxPublishRefusedError(refusal, peer),
+			);
 			return { taskId, result };
 		}
 

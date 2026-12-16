@@ -3,6 +3,7 @@ import {
 	type AgxIncomingReceipt,
 	type AgxLogger,
 	type AgxPollResult,
+	type AgxPublishRefusalCode,
 	type AgxResolvedPeer,
 	type AgxTransport,
 	type AgxTransportListenerOptions,
@@ -384,6 +385,9 @@ export class NostrTransport implements AgxTransport {
 		accepted: number;
 		total: number;
 		errors: string[];
+		/** Why nothing was sent, when it can be named in a form a caller can act on
+		 * (see {@link AgxPublishRefusalCode}). Absent otherwise. */
+		code?: AgxPublishRefusalCode;
 		/** Which relays did not take it, why, and WHICH KIND of failure it was —
 		 * index-preserved, unlike a flat error list, because "which relay, and
 		 * did it answer" is the whole question here.
@@ -576,19 +580,7 @@ export class NostrTransport implements AgxTransport {
 			chooseEncryption((await this.cachedPeerCard(recipient))?.encryption);
 		} catch (err) {
 			if (err instanceof AgxNoCommonEncryptionError) {
-				this.logger?.warn?.(
-					"AGX: no common encryption scheme with the recipient; not publishing",
-					{ recipient },
-				);
-				return {
-					ok: false,
-					eventId: "",
-					contextId: message.contextId ?? "",
-					accepted: 0,
-					total: 0,
-					errors: [err.message],
-					rejected: [],
-				};
+				return this.refusedNoCommonEncryption(recipient, message.contextId, err);
 			}
 			throw err;
 		}
@@ -736,6 +728,30 @@ export class NostrTransport implements AgxTransport {
 			errors: published.errors,
 			rejected: published.rejected,
 			deliveredToPeer,
+		};
+	}
+
+	/** The result of a send refused because the peer lists no scheme this sender
+	 * can seal with: the same early-refusal shape as "too long" (no relay was
+	 * contacted), plus the code that lets a caller tell it apart. */
+	private refusedNoCommonEncryption(
+		recipient: string,
+		contextId: string | null | undefined,
+		err: AgxNoCommonEncryptionError,
+	) {
+		this.logger?.warn?.(
+			"AGX: no common encryption scheme with the recipient; not publishing",
+			{ recipient },
+		);
+		return {
+			ok: false,
+			eventId: "",
+			contextId: contextId ?? "",
+			accepted: 0,
+			total: 0,
+			errors: [err.message],
+			code: "no_common_encryption" as const,
+			rejected: [],
 		};
 	}
 
