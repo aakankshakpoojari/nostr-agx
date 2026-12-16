@@ -48,10 +48,10 @@ const OTHER_PEER = getPublicKey(generateSecretKey());
 /** A signer that counts the calls that would put a message on the wire. */
 function countingSigner(): {
 	signer: AgxSigner;
-	calls: { encrypt: number; sign: number };
+	calls: { encrypt: number; sign: number; plaintexts: string[] };
 } {
 	const inner = localSigner(generateSecretKey());
-	const calls = { encrypt: 0, sign: 0 };
+	const calls = { encrypt: 0, sign: 0, plaintexts: [] as string[] };
 	return {
 		calls,
 		signer: {
@@ -62,6 +62,7 @@ function countingSigner(): {
 			},
 			nip44Encrypt: (peerPubkey, plaintext) => {
 				calls.encrypt++;
+				calls.plaintexts.push(plaintext);
 				return inner.nip44Encrypt(peerPubkey, plaintext);
 			},
 		},
@@ -150,6 +151,41 @@ describe("publishMessage: a peer from before negotiation is sent to exactly as b
 
 		expect((await transport.publishMessage(PEER, { text: "hi" })).ok).toBe(true);
 		expect(publishToRelays).toHaveBeenCalledOnce();
+	});
+});
+
+describe("publishMessage: the card lookup does not move the message's timestamp", () => {
+	it("stamps the message when it is sent, not when the card lookup comes back", async () => {
+		// Hosts and tests read the sender's clock in the synchronous part of
+		// `publishMessage` (the trigger tests backdate a message by mocking
+		// `Date.now` around the call). A lookup that finishes later must not change
+		// the time the message carries.
+		const base = Date.now();
+		const clock = vi.spyOn(Date, "now").mockImplementation(() => base);
+		try {
+			const { transport, calls } = await setup();
+			let answer: (card: null) => void = () => undefined;
+			resolvePeerCard.mockImplementation(
+				() =>
+					new Promise<null>((resolve) => {
+						answer = resolve;
+					}),
+			);
+
+			const sent = transport.publishMessage(PEER, { text: "hi" });
+			// Eleven minutes pass while the lookup is out.
+			clock.mockImplementation(() => base + 11 * 60 * 1000);
+			answer(null);
+			expect((await sent).ok).toBe(true);
+
+			// The first thing encrypted is the rumor, which carries the time.
+			const rumor = JSON.parse(calls.plaintexts[0] ?? "{}") as {
+				created_at?: number;
+			};
+			expect(rumor.created_at).toBe(Math.floor(base / 1000));
+		} finally {
+			clock.mockRestore();
+		}
 	});
 });
 
