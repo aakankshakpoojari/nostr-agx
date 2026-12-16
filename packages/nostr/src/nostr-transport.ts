@@ -150,6 +150,17 @@ function evictExpired(cache: Map<string, CacheEntry<unknown>>): void {
  * every one of them. */
 const peerCardCache = new Map<string, CacheEntry<AgxResolvedPeer["card"]>>();
 
+/** Drops every cached copy of `pubkey`'s card, whichever identity or relay set
+ * cached it (a key ends with the peer's pubkey; see `peerRelayCacheKey`). Used
+ * when we publish a new card for `pubkey` ourselves. */
+function forgetCachedCardsOf(pubkey: string): void {
+	for (const key of [...peerCardCache.keys()]) {
+		if (key.endsWith(`|${pubkey}`)) {
+			peerCardCache.delete(key);
+		}
+	}
+}
+
 /** Test-only: clears the module-scoped caches between test cases. */
 export function __resetPeerRelayCacheForTests(): void {
 	peerRelayCache.clear();
@@ -1054,6 +1065,11 @@ export class NostrTransport implements AgxTransport {
 			this.signer,
 			this.ws,
 		);
+		// The card cache outlives a transport, so whatever any transport cached of
+		// OUR card is older than the one just published. A reader of its own card
+		// (the gateway reads it at start, to see what `agx serve --advertise` left)
+		// must not be handed that copy.
+		forgetCachedCardsOf(this.publicKey);
 		const b = await publishToRelays(
 			this.relays,
 			await signRelayListEvent(this.signer, this.relays, now),
