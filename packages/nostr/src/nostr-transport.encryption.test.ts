@@ -198,6 +198,38 @@ describe("publishMessage: the card lookup does not move the message's timestamp"
 	});
 });
 
+describe("publishMessage: a refusal says why in a form a caller can act on", () => {
+	it("sets `code: no_common_encryption` when nothing is in common", async () => {
+		resolvePeerCard.mockResolvedValue(card(["only-a-future-scheme"]));
+		const { transport } = await setup();
+
+		const res = await transport.publishMessage(PEER, { text: "hi" });
+
+		expect(res.ok).toBe(false);
+		expect(res.code).toBe("no_common_encryption");
+	});
+
+	it("sets no code on a send that went out", async () => {
+		const { transport } = await setup();
+
+		const res = await transport.publishMessage(PEER, { text: "hi" });
+
+		expect(res.ok).toBe(true);
+		expect(res.code).toBeUndefined();
+	});
+
+	it("sets no code on a refusal that is about the message itself", async () => {
+		const { transport } = await setup();
+
+		const res = await transport.publishMessage(PEER, {
+			text: "x".repeat(200_000),
+		});
+
+		expect(res.ok).toBe(false);
+		expect(res.code).toBeUndefined();
+	});
+});
+
 describe("publishMessage: the card cache outlives a single transport", () => {
 	// A host that builds a new transport for each send (`agx send`, the n8n Agx
 	// node, a per-tick ingest) must not pay a card lookup for each one.
