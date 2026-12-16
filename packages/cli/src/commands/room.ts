@@ -14,7 +14,7 @@ import { resolveProfileName, updateProfile } from "../lib/config.js";
 import { AgxCliError, EXIT, usageError } from "../lib/errors.js";
 import { loadIdentity, loadIdentityFile } from "../lib/identity.js";
 import { connectRoomRelay, resolveRoomRelayUrl, resolveRoomSocket } from "../lib/room-relay.js";
-import { emitStdoutJson, info, json, kv, say, table, warn } from "../lib/output.js";
+import { emitStdoutJson, info, isJsonMode, json, kv, notice, say, table, warn } from "../lib/output.js";
 import { profileDir } from "../lib/paths.js";
 import { effectiveProfile } from "../lib/config.js";
 import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
@@ -301,10 +301,12 @@ export interface RoomKeygenOptions {
  * Generate a fresh AES-256 room key (BYO encryption, generated outside Buzz)
  * and print it once. The key is shared OUT-OF-BAND — an env var, a secret
  * store, or the agent harness config — with every member that must read the
- * room. It is never sent to the relay: the relay operator relays ciphertext
- * and cannot read a sealed body. A human who needs visibility does not get
- * the key; an agent that holds it reports onward (Slack, email, a ticket) as
- * its output capabilities allow.
+ * room, and never inside an agx message, task input or room post: there its
+ * safety would be only that of NIP-44's secp256k1 key exchange, and anyone who
+ * archived the gift wrap could recover it later. It is never sent to the
+ * relay: the relay operator relays ciphertext and cannot read a sealed body.
+ * A human who needs visibility does not get the key; an agent that holds it
+ * reports onward (Slack, email, a ticket) as its output capabilities allow.
  */
 export function roomKeygenCommand(_options: RoomKeygenOptions = {}): void {
 	const key = encodeRoomKey(generateRoomKey());
@@ -316,6 +318,13 @@ export function roomKeygenCommand(_options: RoomKeygenOptions = {}): void {
 	say("  export AGX_ROOM_KEY=<key>                # preferred: env / secret store");
 	say("  agx config set roomKey <key>             # on-disk profile copy (plaintext)");
 	say("Serve picks it up the same way; the relay operator never needs it.");
+	// On stderr, and not with --json, so what a script reads from stdout (and
+	// the JSON) stays exactly as it was. It never repeats the key.
+	if (!isJsonMode()) {
+		notice(
+			"Never put this key in an agx message, task input or room post. Share it through a secret store, an environment variable or another out-of-band channel.",
+		);
+	}
 }
 
 export interface RoomAttestOptions {
