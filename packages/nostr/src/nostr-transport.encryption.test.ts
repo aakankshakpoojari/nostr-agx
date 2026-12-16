@@ -36,6 +36,7 @@ vi.mock("./discovery", async (importOriginal) => ({
 
 import { generateSecretKey, getPublicKey } from "nostr-tools";
 import {
+	__peerCardCacheSizeForTests,
 	__resetPeerRelayCacheForTests,
 	NostrTransport,
 } from "./nostr-transport";
@@ -186,6 +187,131 @@ describe("publishMessage: the card lookup does not move the message's timestamp"
 		} finally {
 			clock.mockRestore();
 		}
+	});
+});
+
+describe("publishMessage: the card cache outlives a single transport", () => {
+	// A host that builds a new transport for each send (`agx send`, the n8n Agx
+	// node, a per-tick ingest) must not pay a card lookup for each one.
+	const RELAY_B = "wss://other.example";
+
+	it("looks a peer up once across transports with the same identity and relays", async () => {
+		resolvePeerCard.mockResolvedValue(card(["nip44"]));
+		const secret = generateSecretKey();
+		const first = await NostrTransport.create({
+			signer: localSigner(secret),
+			relays: [OURS],
+		});
+		const second = await NostrTransport.create({
+			signer: localSigner(secret),
+			relays: [OURS],
+		});
+
+		await first.publishMessage(PEER, { text: "one" });
+		await second.publishMessage(PEER, { text: "two" });
+
+		expect(resolvePeerCard).toHaveBeenCalledOnce();
+		expect(publishToRelays).toHaveBeenCalledTimes(2);
+	});
+
+	it("keeps refusing a peer on a new transport without another lookup", async () => {
+		resolvePeerCard.mockResolvedValue(card(["only-a-future-scheme"]));
+		const secret = generateSecretKey();
+		const first = await NostrTransport.create({
+			signer: localSigner(secret),
+			relays: [OURS],
+		});
+		const second = await NostrTransport.create({
+			signer: localSigner(secret),
+			relays: [OURS],
+		});
+
+		expect((await first.publishMessage(PEER, { text: "one" })).ok).toBe(false);
+		expect((await second.publishMessage(PEER, { text: "two" })).ok).toBe(false);
+
+		expect(resolvePeerCard).toHaveBeenCalledOnce();
+	});
+
+	it("does not share a card between two identities", async () => {
+		const a = await setup();
+		const b = await setup();
+
+		await a.transport.publishMessage(PEER, { text: "hi" });
+		await b.transport.publishMessage(PEER, { text: "hi" });
+
+		expect(resolvePeerCard).toHaveBeenCalledTimes(2);
+	});
+
+	it("does not share a card between two relay sets of the same identity", async () => {
+		// Different teams ask different relays: one team's answer is not another's.
+		const secret = generateSecretKey();
+		const a = await NostrTransport.create({
+			signer: localSigner(secret),
+			relays: [OURS],
+		});
+		const b = await NostrTransport.create({
+			signer: localSigner(secret),
+			relays: [RELAY_B],
+		});
+
+		await a.publishMessage(PEER, { text: "hi" });
+		await b.publishMessage(PEER, { text: "hi" });
+
+		expect(resolvePeerCard).toHaveBeenCalledTimes(2);
+	});
+
+	it("looks the peer up again once the cached card has expired", async () => {
+		const base = Date.now();
+		const clock = vi.spyOn(Date, "now").mockImplementation(() => base);
+		try {
+			const { transport } = await setup();
+			await transport.publishMessage(PEER, { text: "one" });
+			clock.mockImplementation(() => base + 11 * 60 * 1000);
+			await transport.publishMessage(PEER, { text: "two" });
+			expect(resolvePeerCard).toHaveBeenCalledTimes(2);
+		} finally {
+			clock.mockRestore();
+		}
+	});
+
+	it("drops expired cards when a new one is stored, so the cache cannot grow without limit", async () => {
+		const base = Date.now();
+		const clock = vi.spyOn(Date, "now").mockImplementation(() => base);
+		try {
+			const { transport } = await setup();
+			await transport.publishMessage(PEER, { text: "one" });
+			expect(__peerCardCacheSizeForTests()).toBe(1);
+
+			clock.mockImplementation(() => base + 11 * 60 * 1000);
+			await transport.publishMessage(OTHER_PEER, { text: "two" });
+
+			// The first peer's card had expired by the time the second was stored.
+			expect(__peerCardCacheSizeForTests()).toBe(1);
+		} finally {
+			clock.mockRestore();
+		}
+	});
+});
+
+describe("publishMessage: the card lookup and the relay-list lookup run together", () => {
+	it("starts the peer's relay lookup while the card lookup is still out", async () => {
+		const { transport } = await setup();
+		let answer: (card: null) => void = () => undefined;
+		resolvePeerCard.mockImplementation(
+			() =>
+				new Promise<null>((resolve) => {
+					answer = resolve;
+				}),
+		);
+
+		const sent = transport.publishMessage(PEER, { text: "hi" });
+
+		// Both are asked at once, so a cold send waits for the slower of the two,
+		// not for their sum.
+		expect(resolvePeerCard).toHaveBeenCalledOnce();
+		expect(resolvePeerRelays).toHaveBeenCalledOnce();
+		answer(null);
+		expect((await sent).ok).toBe(true);
 	});
 });
 
