@@ -1,13 +1,14 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { aesRoomCipher, BuzzClient, decodeRoomKey, encodeRoomKey, generateRoomKey, postStatus, roomSealAad } from "@nostr-agx/buzz";
+import { aesRoomCipher, BuzzClient, decodeRoomKey, encodeRoomKey, generateRoomKey, postStatus, roomSealAad, shareRoomKey } from "@nostr-agx/buzz";
 import { hexToBytes, localSigner } from "@nostr-agx/nostr";
 import type { Event } from "nostr-tools";
 import kleur from "kleur";
 import WebSocket from "ws";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createIdentity, saveIdentity } from "../lib/identity.js";
+import { createIdentity, loadIdentity, saveIdentity } from "../lib/identity.js";
 import { getProfile, updateProfile } from "../lib/config.js";
+import { createTransport } from "../lib/transport.js";
 import { runCli } from "../program.js";
 import { type RunningRelay, startRelay } from "../relay/server.js";
 import { sandbox } from "../test/helpers.js";
@@ -211,4 +212,57 @@ describe("serve ingests room keys live", () => {
 		expect(output.join("\n")).not.toContain(KEY0);
 		expect(output.join("\n")).not.toContain(newKey!);
 	}, 45_000);
+
+	it("an allowed peer who is not the room's admin cannot re-key the room", async () => {
+		// The admin creates, staffs and keys the room; the member allowlists a
+		// SECOND peer — an ordinary allowed partner, exactly the share allowlist
+		// the old policy used alone.
+		await ownerCli("--json", "room", "create", ROOM_TASK, "--topic", "hostile");
+		const created = buzz.storedEvents().find((e) => e.kind === 9007);
+		roomId = created!.tags.find((t) => t[0] === "h")![1];
+		await ownerCli("room", "staff", roomId, memberNpub);
+		const partner = createIdentity();
+		saveIdentity("partner", partner);
+		updateProfile("partner", { relays: [`ws://127.0.0.1:${relay.port}`] });
+		updateProfile("default", { allow: [ownerNpub, partner.npub] });
+		await startServe();
+
+		// The admin's share arms the room and records the admin.
+		await ownerCli("room", "share", roomId, memberNpub);
+		await vi.waitFor(() => expect(importsInOutput(), output.join("\n")).toBeGreaterThan(0), WAIT);
+
+		// The partner sends a share of their OWN key for the room — allowed as
+		// a peer, but not the room's admin. The serve must refuse it: nothing
+		// imported, the room keeps sealing under the admin's key.
+		const evilKey = encodeRoomKey(generateRoomKey());
+		const transport = await createTransport(getProfile("partner"), loadIdentity("partner"), silentLogger(), { profileName: "partner" });
+		try {
+			const result = await shareRoomKey({
+				signer: localSigner(hexToBytes(partner.secretKeyHex)),
+				room: roomId,
+				key: evilKey,
+				recipients: [memberNpub],
+				allowlist: [memberHex],
+				publish: (wrap, recipientPubkey) => transport.publishGiftWrap(recipientPubkey, wrap),
+			});
+			expect(result.delivered).toHaveLength(1);
+		} finally {
+			await transport.stop().catch(() => undefined);
+		}
+		await vi.waitFor(() => expect(output.join("\n"), output.join("\n")).toContain("recorded key admin"), WAIT);
+		expect(importsInOutput(), output.join("\n")).toBe(1);
+		expect(getProfile("default").roomKeys[roomId]).toBe(KEY0);
+		expect(getProfile("default").roomKeyAdmin[roomId]).toBe(loadIdentity("owner").publicKey);
+
+		// The proof in the wire: a reply still opens under the admin's key and
+		// NEVER under the partner's.
+		await say("after attack");
+		await vi.waitFor(() => expect(repliesUnder("after attack", KEY0), output.join("\n")).toBe(1), WAIT);
+		expect(repliesUnder("after attack", evilKey), output.join("\n")).toBe(0);
+	}, 45_000);
 });
+
+/** A logger the partner's transport can hold; nothing should reach it. */
+function silentLogger(): Parameters<typeof createTransport>[2] {
+	return { debug: () => {}, log: () => {}, warn: () => {}, error: () => {} } as unknown as Parameters<typeof createTransport>[2];
+}

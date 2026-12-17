@@ -39,7 +39,7 @@ import {
 	type ActivitySink,
 	type HandlerActivityContext,
 } from "../lib/activity.js";
-import { loadRoomCa, resolveRoomAttestation, resolveRoomCipher, resolveRoomEvents, resolveRoomKeyText, resolveRoomRelayUrl } from "../lib/room-relay.js";
+import { loadRoomCa, resolveRoomAttestation, resolveRoomCipher, resolveRoomEvents, resolveRoomKeyEntries, resolveRoomKeyText, resolveRoomRelayUrl } from "../lib/room-relay.js";
 import {
 	capabilitiesToServe,
 	noTasksConflicts,
@@ -387,16 +387,35 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	const roomClients: BuzzClient[] = [];
 	const boundReporters: { capability?: string; room: string; reporter: RoomStatusReporter }[] = [];
 	/** The gift-wrap ingestion wiring for one room client: the 1:1 transport
-	 * injected as the gift-wrap source, the client's allowlist from this
-	 * profile's `allow`, and persistence through the shared ingest helper
-	 * (seen journal + roomKeys). The client applies the key to its own live
-	 * keyring — no re-arm step here. */
+	 * injected as the gift-wrap source, and the SAME policy every other path
+	 * runs: the profile's allowlist plus per-room authority (`canReceive`),
+	 * persistence through the shared ingest helper (seen journal + roomKeys +
+	 * retired keys + the share ordering record), and a keyring seeded from the
+	 * profile's stored keys — so a restart cannot re-arm a rotation's old key
+	 * over the new one, and a share for another room cannot steal this
+	 * client's own seal. The client applies the key to its own live keyring —
+	 * no re-arm step here. */
 	const roomGiftWraps = (room: string) => {
 		const seenShares = newSeenStore(profileName);
 		const shareAllowlist = profile.allow.map((entry) => toHexPubkey(entry, "allowlist entry"));
+		// Room authority: the recorded key admin, else the room record's
+		// requester — a room with neither accepts its first share (the ingest
+		// records the sender as its admin) and refuses every later sender.
+		// Read LIVE: the first accepted share records an admin mid-run, and a
+		// later share must answer to it, not to the command's snapshot.
+		const canReceive = ({ from, room: sharedRoom }: { from: string; room: string }): boolean => {
+			const live = effectiveProfile(profileName);
+			const recorded = live.roomKeyAdmin[sharedRoom] ?? roomStore.byChannel(sharedRoom)?.requester ?? undefined;
+			return recorded === undefined || recorded === from;
+		};
 		return {
 			source: transport,
 			allowlist: shareAllowlist,
+			canReceive,
+			room,
+			seed: resolveRoomKeyEntries(options.roomKey, profile, room),
+			retired: profile.roomKeysRetired,
+			sharedAt: profile.roomKeysSharedAt,
 			onShare: (decision: {
 				accepted: boolean;
 				changed: boolean;
@@ -404,6 +423,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 				room: string;
 				key?: string;
 				wrapId: string;
+				at?: number;
 				reason?: string;
 			}) => {
 				if (!decision.accepted) {
@@ -414,7 +434,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 					return;
 				}
 				const outcome = ingestKeyShare(
-					{ from: decision.from, room: decision.room, key: decision.key, wrapId: decision.wrapId },
+					{ from: decision.from, room: decision.room, key: decision.key, wrapId: decision.wrapId, at: decision.at },
 					{ profileName, allowlist: shareAllowlist, seen: seenShares },
 				);
 				if (outcome.accepted === "imported") {
