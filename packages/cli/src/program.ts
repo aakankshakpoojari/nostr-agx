@@ -923,7 +923,7 @@ export function buildProgram(): Command {
 	room
 		.command("rotate <channelId> [recipients...]")
 		.description(
-			"make a new key for the room and share it with the remaining members (a member was removed); old sealed bodies stay readable under the retired key",
+			"make a new key for the room and share it with the members you name (a member was removed — name everyone who keeps access); old sealed bodies stay readable under the retired key",
 		)
 		.option("--key-stdin", "read the NEW key from stdin instead of generating one")
 		.option("-v, --verbose", "log transport activity")

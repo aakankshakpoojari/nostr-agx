@@ -545,10 +545,17 @@ export interface RoomRotateOptions {
 
 /**
  * Rotation: a member left (or must lose read access), so the admin makes a
- * NEW key for the room and shares it with the remaining members. The outgoing
- * key is retained in the profile's keyring for DECRYPTION ONLY — old sealed
- * bodies stay readable here — while every new body is sealed under the new
- * key, which only the remaining members hold.
+ * NEW key for the room and shares it with the members the admin NAMES. The
+ * outgoing key is retained in the profile's keyring for DECRYPTION ONLY — old
+ * sealed bodies stay readable here — while every new body is sealed under the
+ * new key, which only the named members hold.
+ *
+ * The recipients must be named: the command does NOT default to the room's
+ * recorded participant list, because that list cannot remove anyone — the
+ * member being rotated out is still on it, and defaulting to it would hand
+ * the new key to the one person it must not reach. (RoomStore only ever adds
+ * participants.) A re-added member can be named explicitly; the member-list
+ * check still refuses anyone not on the room's list.
  *
  * What a removed member can still read: everything sealed under the old key
  * BEFORE their removal — symmetric ciphertext already on the relay cannot be
@@ -585,6 +592,17 @@ export async function roomRotateCommand(
 	const newKey = options.keyStdin === true
 		? await readRoomKeyFromStdin("room rotate")
 		: encodeRoomKey(generateRoomKey());
+	// The recipients must be named BEFORE anything changes: the command does
+	// not default to the recorded participants (RoomStore can add a member but
+	// never remove one, so the member being rotated out is still on that list
+	// — defaulting to it would re-share the new key with them).
+	if (recipientsArg.length === 0) {
+		throw usageError(
+			`Name the members who keep access: agx room rotate ${channelId} <npub...>`,
+			"The room's recorded participants are only ever added to, never removed, so they cannot stand in for the remaining members — the member being rotated out is still on that list.",
+		);
+	}
+	const recipients: string[] = recipientsArg.map((r) => toHexPubkey(r, "recipient"));
 	try {
 		rememberSecret(newKey);
 		// Retire the outgoing key for decryption, arm the new one for sealing —
@@ -595,11 +613,8 @@ export async function roomRotateCommand(
 			roomKeys: { ...profile.roomKeys, [channelId]: newKey },
 			roomKeysRetired: retired,
 		});
-		// The remaining members get the new key over the 1:1 transport; the
-		// removed member is not on the allowlist and is refused by name.
-		const recipients: string[] = recipientsArg.length > 0
-			? recipientsArg.map((r) => toHexPubkey(r, "recipient"))
-			: [...record.participants];
+		// The named members get the new key over the 1:1 transport; anyone not
+		// on the room's list is refused by name.
 		const transport = await createTransport(profile, identity, makeLogger(options.verbose ?? false), { profileName });
 		try {
 			const result = await shareRoomKey({

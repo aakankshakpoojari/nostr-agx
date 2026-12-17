@@ -172,6 +172,21 @@ describe("room rotate / forget / keys", () => {
 		expect(getProfile("share-member").roomKeys[roomId], JSON.stringify({ owner: ownerKeys.roomKeys[roomId], imported: receivedDoc.imported, refused: receivedDoc.refused })).toBe(ownerKeys.roomKeys[roomId]);
 	});
 
+	it("rotation without named recipients is refused before anything rotates", async () => {
+		// The recorded participants cannot stand in for the remaining members:
+		// RoomStore only ever adds them, so the member being rotated out is
+		// still on the list — defaulting to it would re-share the new key with
+		// the one person it must not reach.
+		const before = getProfile("share-owner");
+		const run = await agx("--profile", "share-owner", "room", "rotate", roomId);
+		expect(run.code, run.stderr).toBe(2);
+		expect(run.stderr).toContain("Name the members who keep access");
+		const after = getProfile("share-owner");
+		// Nothing rotated: the same key still arms the room, nothing retired.
+		expect(after.roomKeys[roomId]).toBe(before.roomKeys[roomId]);
+		expect(after.roomKeysRetired[roomId] ?? []).toEqual(before.roomKeysRetired[roomId] ?? []);
+	});
+
 	it("`room keys` lists rooms without any key material", async () => {
 		const run = await agx("--profile", "share-owner", "--json", "room", "keys");
 		expect(run.code, run.stderr).toBe(0);
