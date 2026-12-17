@@ -39,7 +39,7 @@ import {
 	type ActivitySink,
 	type HandlerActivityContext,
 } from "../lib/activity.js";
-import { loadRoomCa, resolveRoomAttestation, resolveRoomEvents, resolveRoomKey, resolveRoomKeyText, resolveRoomRelayUrl } from "../lib/room-relay.js";
+import { loadRoomCa, resolveVerifiedRoomAttestation, resolveRoomEvents, resolveRoomKey, resolveRoomKeyText, resolveRoomRelayUrl } from "../lib/room-relay.js";
 import {
 	capabilitiesToServe,
 	noTasksConflicts,
@@ -272,6 +272,25 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		// Relay-only commands do not require readable API credentials.
 	}
 	const identity = loadIdentity(profileName);
+	// `--room-sealed-only` has nothing to act on without a room key: every room
+	// message arrives UNSEALED and the plaintext lines would be run as prompts,
+	// which is exactly what the flag is there to refuse. Fail the run instead.
+	if (options.roomSealedOnly === true && resolveRoomKeyText(options.roomKey, profile) === undefined) {
+		throw new AgxCliError(
+			"--room-sealed-only is set, but no room key resolved (--room-key / AGX_ROOM_KEY / config set roomKey): every room message arrives UNSEALED, so plaintext room lines would be run as prompts. Give this serve a key, or drop the flag.",
+			{ exitCode: EXIT.usage },
+		);
+	}
+	// The pinned `--room`'s key and attestation are resolved and validated
+	// BEFORE the profile lock is taken: both fail with a configuration error
+	// when the profile is misconfigured, and a throw past the lock would leave
+	// this serve dead while its lock heartbeat kept beating on the profile.
+	// Per-binding rooms keep resolving inside their own skip-with-a-warning
+	// try/catch below.
+	const pinnedRoomAttestation =
+		options.room !== undefined ? resolveVerifiedRoomAttestation(profile, identity.publicKey) : undefined;
+	const pinnedRoomCipher =
+		options.room !== undefined ? resolveRoomKey(options.roomKey, profile) : undefined;
 	const logger = makeLogger(options.verbose ?? false);
 	const releaseLock = acquireLock(profileName);
 	// A spawned sub-agent's two lifecycle flags (set by its spawner, see
@@ -387,12 +406,12 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	const boundReporters: { capability?: string; room: string; reporter: RoomStatusReporter }[] = [];
 	if (options.room) {
 		const roomRelayUrl = resolveRoomRelayUrl(options.roomRelay, profile);
-		const ownerAttestation = resolveRoomAttestation(profile);
+		const ownerAttestation = pinnedRoomAttestation;
 		roomClient = new BuzzClient({
 			url: roomRelayUrl,
 			signer: identity.signer,
 			ca: loadRoomCa(options.roomCa, profile),
-			roomCipher: resolveRoomKey(options.roomKey, profile),
+			roomCipher: pinnedRoomCipher,
 			pubkey: identity.publicKey,
 			ownerAttestation,
 			// On the tailnet the room relay is dialed through the SAME proxied
@@ -439,7 +458,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 					ca: loadRoomCa(options.roomCa, profile),
 					roomCipher: resolveRoomKey(options.roomKey, profile),
 					pubkey: identity.publicKey,
-					ownerAttestation: resolveRoomAttestation(profile),
+					ownerAttestation: resolveVerifiedRoomAttestation(profile, identity.publicKey),
 					wsImpl: transport.webSocket,
 				});
 				roomClients.push(bindingClient);
