@@ -132,26 +132,27 @@ function applyDeletion(store: RelayEventStore, deletion: RelayEvent): void {
 function storeEvent(
 	store: RelayEventStore,
 	ev: RelayEvent,
-): { accepted: true } | { accepted: false; reason: string } {
+): { accepted: true } | { accepted: false; ok: boolean; reason: string } {
 	if (store.events.some((existing) => existing.id === ev.id)) {
-		return { accepted: false, reason: "duplicate: already have this event" };
+		// NIP-01: exact duplicate returns OK true so retries after a lost OK aren't treated as refusals.
+		return { accepted: false, ok: true, reason: "duplicate: already have this event" };
 	}
 	if (ev.kind !== 5) {
 		if (store.deletedIds.has(deletedIdKey(ev.pubkey, ev.id))) {
-			return { accepted: false, reason: "deleted: event was deleted" };
+			return { accepted: false, ok: false, reason: "deleted: event was deleted" };
 		}
 		const watermark = store.deletedAddressWatermarks.get(
 			addressKey(ev.pubkey, ev.kind, dTagOf(ev)),
 		);
 		if (watermark !== undefined && ev.created_at <= watermark) {
-			return { accepted: false, reason: "deleted: event was deleted" };
+			return { accepted: false, ok: false, reason: "deleted: event was deleted" };
 		}
 	}
 	if (isReplaceableKind(ev.kind)) {
 		for (const existing of store.events) {
 			if (existing.pubkey === ev.pubkey && existing.kind === ev.kind) {
 				if (!isNewerReplaceable(ev, existing)) {
-					return { accepted: false, reason: "duplicate: have a newer replaceable event" };
+					return { accepted: false, ok: false, reason: "duplicate: have a newer replaceable event" };
 				}
 			}
 		}
@@ -300,7 +301,7 @@ function attach(
 				const ev = rawEvent as RelayEvent;
 				const result = storeEvent(store, ev);
 				if (!result.accepted) {
-					socket.send(JSON.stringify(["OK", ev.id, false, result.reason]));
+					socket.send(JSON.stringify(["OK", ev.id, result.ok, result.reason]));
 					return;
 				}
 				socket.send(JSON.stringify(["OK", ev.id, true, ""]));
