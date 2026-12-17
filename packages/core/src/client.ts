@@ -242,7 +242,10 @@ interface PendingTaskInput {
 interface SendRequestOptions {
 	timeoutMs?: number;
 	taskId?: string;
-	/** Local storage key. Null disables persistence for this request. */
+	/** Local storage key. Null disables persistence for this request. Must be
+	 * unique per in-flight request: two concurrent requests with one key overwrite
+	 * each other's record, unless the host's store refuses the second write (as
+	 * the gateway's store does). */
 	storageKey?: string | null;
 	supportsInput?: boolean;
 	supportsWorking?: boolean;
@@ -465,6 +468,8 @@ export class AgxClient {
 	private readonly cancellationSends = new Set<Promise<void>>();
 	/** Durable-client request sends, from the first record write to the waiting write. */
 	private readonly requestSends = new Set<Promise<void>>();
+	/** Genuine results whose record is being removed, until the request is settled. */
+	private readonly resultRemovals = new Set<Promise<void>>();
 	private cursor: number;
 	private pollTimer?: ReturnType<typeof setTimeout>;
 	private transportRetained = false;
@@ -667,7 +672,13 @@ export class AgxClient {
 	}
 
 	/** Send a task to a peer and await its correlated result. Rejects on a `failed`
-	 * result, an unsupported capability, timeout, or opted-in schema preflight. */
+	 * result, an unsupported capability, timeout, or opted-in schema preflight.
+	 *
+	 * `opts.storageKey` is the key of this request's record in the `pendingRequests`
+	 * store (default: the task ID; `null` keeps no record). It must be unique per
+	 * in-flight request: two concurrent requests with one key overwrite each
+	 * other's record, unless the host's store refuses the second write (as the
+	 * gateway's store does). */
 	async request<Output = unknown>(
 		peer: string,
 		capability: string,
@@ -1078,8 +1089,18 @@ export class AgxClient {
 				return { taskId, result };
 			}
 			if (this.pending.get(taskId) !== pending) {
-				if (!pending.preservePending) {
-					await Promise.resolve(this.pendingRequests.remove(durableKey)).catch(() => undefined);
+				// Stopped while this first record was being written: nothing was sent, so
+				// the record is removed even for a restart stop. Left behind, the next
+				// client would report an outcome that is not unknown at all. Only a key
+				// made from this request's own ID is certain to hold no earlier record:
+				// a caller-chosen storage key may have replaced the record of a request
+				// that was sent, so for that a restart stop leaves the record in place.
+				if (!pending.preservePending || durableKey === taskId) {
+					try {
+						await this.pendingRequests.remove(durableKey);
+					} catch {
+						// A store that cannot remove it leaves the record; the stop is still reported.
+					}
 				}
 				return { taskId, result };
 			}
@@ -1566,7 +1587,17 @@ export class AgxClient {
 
 	/** Stop polling and this client's live listener. In-flight `request()` callers
 	 * are rejected rather than left hanging. `preservePending` is for a planned
-	 * durable-request restart: waiting records stay and no task cancel is sent. */
+	 * durable-request restart: waiting records stay and no task cancel is sent. It
+	 * first waits for a genuine result whose record is being removed: the result
+	 * is handed to its caller, or, if that removal fails, the caller is rejected
+	 * and the record stays. A request deadline that passes during that wait times
+	 * out as usual: its record is removed and a cancel is sent, though with an
+	 * asynchronous `remove()` both can finish after the stop has returned. A plain
+	 * `stop()` called during that wait still rejects at once, so that result does
+	 * not reach its caller. A request made with `spawnOf` from a handler running
+	 * on this client is the exception: a stop that starts before the request has
+	 * taken that handler's task slot back rejects it, and if the record of its
+	 * result has been removed, that result is lost. */
 	async stop(opts?: { preservePending?: boolean }): Promise<void> {
 		this.running = false;
 		this.stopping = true;
@@ -1594,6 +1625,12 @@ export class AgxClient {
 		this.started = false;
 		this.unsubscribeTransportListeners();
 		this.receiptListeners.clear();
+		// A restart stop first lets a genuine result finish being collected: its
+		// record is already being removed, so rejecting its caller below would lose
+		// a result nothing can recover. A plain stop still rejects at once.
+		while (opts?.preservePending === true && this.resultRemovals.size > 0) {
+			await Promise.all([...this.resultRemovals]);
+		}
 		for (const [taskId, p] of this.pending) {
 			if (p.timer) {
 				clearTimeout(p.timer);
@@ -2509,6 +2546,14 @@ export class AgxClient {
 		if (p.durableKey && this.pendingRequests) {
 			// The genuine result is here: its deadline must not race the removal.
 			if (p.timer) clearTimeout(p.timer);
+			// A restart stop() waits for this removal and the settling after it: once
+			// the record is gone nothing can recover the result, so the caller has to
+			// get it from here. The wait ends in the same step that settles it below.
+			let removed!: () => void;
+			const removing = new Promise<void>((resolve) => {
+				removed = resolve;
+			});
+			this.resultRemovals.add(removing);
 			try {
 				await this.pendingRequests.remove(p.durableKey);
 			} catch (error) {
@@ -2516,8 +2561,11 @@ export class AgxClient {
 				// result must not settle locally while a restart could recover it again.
 				if (this.pending.get(env.taskId) === p) this.armDeadline(env.taskId, p);
 				throw error;
+			} finally {
+				this.resultRemovals.delete(removing);
+				removed();
 			}
-			// A stop() settled it while the record was being removed.
+			// A plain stop() settled it while the record was being removed.
 			if (this.pending.get(env.taskId) !== p) return;
 		}
 		p.onUpdate?.(env);
