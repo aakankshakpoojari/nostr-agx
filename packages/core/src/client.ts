@@ -104,7 +104,7 @@ export type HandlerContext = {
 	report(message?: string): Promise<void>;
 	/** Aborted when the requester cancels this task (or when re-authorization
 	 * turns down a task that waited). */
-	signal: AbortSignal;
+	signal?: AbortSignal;
 };
 
 /** Context for the trust/authorization hook, evaluated before a task runs. */
@@ -228,6 +228,7 @@ interface Pending {
 	restored?: boolean;
 	published?: boolean;
 	cancelRequested?: boolean;
+	cancelSent?: boolean;
 	preservePending?: boolean;
 	onUpdate?: (update: TaskResultEnvelope) => void;
 	onError?: (error: Error) => void;
@@ -240,6 +241,17 @@ interface PendingTaskInput {
 	resolve: (input: unknown) => void;
 	reject: (error: Error) => void;
 	timer?: ReturnType<typeof setTimeout>;
+}
+
+function abortError(signal?: AbortSignal): Error {
+	const reason = signal?.reason;
+	if (reason instanceof Error) {
+		return reason;
+	}
+	if (reason !== undefined) {
+		return new DOMException(String(reason), "AbortError");
+	}
+	return new DOMException("AGX request canceled", "AbortError");
 }
 
 interface SendRequestOptions {
@@ -718,24 +730,40 @@ export class AgxClient {
 		const { spawnOf, ...requestOpts } = opts ?? {};
 		// The request is not tracked until it is sent, so a stop() or abort that
 		// runs before or while the preflight is awaited has to be noticed here.
-		if (opts?.signal?.aborted) throw new Error("AGX request canceled");
+		if (opts?.signal?.aborted) throw abortError(opts.signal);
 		const stopCount = this.stopCount;
 		const sent = opts?.validate
 			? await this.preflightInput(peer, capability, payload)
 			: payload;
 		if (this.stopCount !== stopCount) throw new Error("AGX client stopped");
-		if (opts?.signal?.aborted) throw new Error("AGX request canceled");
-		const { result } = await this.sendRequest<Output>(
-			peer,
-			capability,
-			sent,
-			{
-				...requestOpts,
-				supportsInput: false,
-				// Ask for working updates only when the caller can receive them.
-				supportsWorking: typeof opts?.onTaskStatus === "function",
-			},
-		);
+		if (opts?.signal?.aborted) throw abortError(opts.signal);
+		const sending = this.sendRequest<Output>(peer, capability, sent, {
+			...requestOpts,
+			supportsInput: false,
+			// Ask for working updates only when the caller can receive them.
+			supportsWorking: typeof opts?.onTaskStatus === "function",
+		});
+		const signal = opts?.signal;
+		const { result } = signal
+			? await new Promise<{ result: Promise<Output> }>((resolve, reject) => {
+					const onAbort = () => reject(abortError(signal));
+					if (signal.aborted) {
+						onAbort();
+						return;
+					}
+					signal.addEventListener("abort", onAbort, { once: true });
+					void sending.then(
+						(res) => {
+							signal.removeEventListener("abort", onAbort);
+							resolve(res);
+						},
+						(err) => {
+							signal.removeEventListener("abort", onAbort);
+							reject(err);
+						},
+					);
+				})
+			: await sending;
 		if (spawnOf) {
 			const slot = this.taskSlots.get(
 				this.activeInboundTaskKey(
@@ -771,13 +799,13 @@ export class AgxClient {
 	): Promise<StreamResponse<Output>> {
 		// The request is not tracked until it is sent, so a stop() or abort that
 		// runs before or while the preflight is awaited has to be noticed here.
-		if (opts?.signal?.aborted) throw new Error("AGX request canceled");
+		if (opts?.signal?.aborted) throw abortError(opts.signal);
 		const stopCount = this.stopCount;
 		const sent = opts?.validate
 			? await this.preflightInput(peer, capability, payload)
 			: payload;
 		if (this.stopCount !== stopCount) throw new Error("AGX client stopped");
-		if (opts?.signal?.aborted) throw new Error("AGX request canceled");
+		if (opts?.signal?.aborted) throw abortError(opts.signal);
 		const taskId = randomId();
 		let resolveResult!: (output: Output) => void;
 		let rejectResult!: (error: Error) => void;
@@ -789,7 +817,7 @@ export class AgxClient {
 		const streamAbort = new AbortController();
 		const externalSignal = opts?.signal;
 		if (externalSignal) {
-			const forwardAbort = () => streamAbort.abort();
+			const forwardAbort = () => streamAbort.abort(externalSignal.reason);
 			externalSignal.addEventListener("abort", forwardAbort, { once: true });
 			const cleanupForward = () =>
 				externalSignal.removeEventListener("abort", forwardAbort);
@@ -1104,7 +1132,7 @@ export class AgxClient {
 		const signal = opts?.signal;
 		if (signal) {
 			const onAbort = () => {
-				void this.cancelPending(taskId, pending);
+				void this.cancelPending(taskId, pending, abortError(signal));
 			};
 			if (signal.aborted) {
 				onAbort();
@@ -1130,13 +1158,14 @@ export class AgxClient {
 				await this.settlePending(taskId, new AgxPendingRequestStoreError({ mayHavePublished: false }));
 				return { taskId, result };
 			}
-			if (this.pending.get(taskId) !== pending) {
-				// Stopped while this first record was being written: nothing was sent, so
-				// the record is removed even for a restart stop. Left behind, the next
-				// client would report an outcome that is not unknown at all. Only a key
-				// made from this request's own ID is certain to hold no earlier record:
-				// a caller-chosen storage key may have replaced the record of a request
-				// that was sent, so for that a restart stop leaves the record in place.
+			if (this.pending.get(taskId) !== pending || pending.cancelRequested) {
+				// Stopped or aborted while this first record was being written: nothing
+				// was sent, so the record is removed even for a restart stop. Left
+				// behind, the next client would report an outcome that is not unknown at
+				// all. Only a key made from this request's own ID is certain to hold no
+				// earlier record: a caller-chosen storage key may have replaced the
+				// record of a request that was sent, so for that a restart stop leaves
+				// the record in place.
 				if (!pending.preservePending || durableKey === taskId) {
 					try {
 						await this.pendingRequests.remove(durableKey);
@@ -1146,6 +1175,10 @@ export class AgxClient {
 				}
 				return { taskId, result };
 			}
+		}
+
+		if (this.pending.get(taskId) !== pending || pending.cancelRequested) {
+			return { taskId, result };
 		}
 
 		const sent = await this.transport
@@ -1161,14 +1194,15 @@ export class AgxClient {
 		}
 
 		pending.published = true;
-		// A result, the deadline or an ordinary stop() may have settled the request
-		// during the publish and removed its record: do not write it back. A restart
-		// stop keeps it, so the next process can still collect the result.
+		// A result, the deadline, an abort, or an ordinary stop() may have settled
+		// the request during the publish and removed its record: do not write it
+		// back. A restart stop keeps it, so the next process can still collect the
+		// result.
 		if (durableKey && this.pendingRequests && (this.pending.get(taskId) === pending || pending.preservePending)) {
 			try {
 				await this.pendingRequests.save(record("waiting"));
 			} catch {
-				void this.sendTaskCancel(pending.peer, taskId);
+				this.sendCancelOnce(pending, taskId);
 				await this.settlePending(taskId, new AgxPendingRequestStoreError());
 				return { taskId, result };
 			}
@@ -1177,7 +1211,7 @@ export class AgxClient {
 			}
 		}
 		if (pending.cancelRequested) {
-			void this.sendTaskCancel(pending.peer, taskId);
+			this.sendCancelOnce(pending, taskId);
 		}
 		return { taskId, result };
 	}
@@ -2855,14 +2889,41 @@ export class AgxClient {
 	}
 
 	/** Reject + remove a pending request after a publish or storage failure. */
-	private async cancelPending(taskId: string, pending: Pending): Promise<void> {
+	private sendCancelOnce(pending: Pending, taskId: string): void {
+		if (pending.cancelSent) {
+			return;
+		}
+		pending.cancelSent = true;
+		void this.sendTaskCancel(pending.peer, taskId);
+	}
+
+	private async cancelPending(
+		taskId: string,
+		pending: Pending,
+		error: Error,
+	): Promise<void> {
 		if (this.pending.get(taskId) !== pending) {
 			return;
 		}
+		this.pending.delete(taskId);
+		if (pending.timer) {
+			clearTimeout(pending.timer);
+		}
 		pending.cancelRequested = true;
-		await this.settlePending(taskId, new Error("AGX request canceled"));
+		pending.reject(error);
+		pending.onError?.(error);
 		if (pending.published) {
-			void this.sendTaskCancel(pending.peer, taskId);
+			this.sendCancelOnce(pending, taskId);
+		}
+		if (pending.durableKey && this.pendingRequests) {
+			try {
+				await this.pendingRequests.remove(pending.durableKey);
+			} catch (storeError) {
+				this.log.error?.("AGX: could not remove canceled durable request", {
+					taskId,
+					error: String(storeError),
+				});
+			}
 		}
 	}
 
