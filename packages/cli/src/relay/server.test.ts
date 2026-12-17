@@ -173,9 +173,9 @@ describe("development relay subscriptions", () => {
 		const cardOtherAgent = signEvent(skB, { kind: 11337, created_at: 100, content: "b" });
 
 		expect(await publish(client, cardV1)).toEqual(["OK", cardV1.id, true, ""]);
-		// Duplicate id is rejected with OK false duplicate.
+		// NIP-01: exact duplicate id returns OK true with "duplicate: ...".
 		const dupRes = await publish(client, cardV1);
-		expect(dupRes[2]).toBe(false);
+		expect(dupRes[2]).toBe(true);
 		expect(String(dupRes[3])).toMatch(/^duplicate:/);
 		// Newer card replaces older card for same (pubkey, kind).
 		expect(await publish(client, cardV2)).toEqual(["OK", cardV2.id, true, ""]);
