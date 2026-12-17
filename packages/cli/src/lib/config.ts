@@ -135,6 +135,18 @@ export const profileSchema = z.object({
 	 * Sealed history stays openable after a rotation without the old key ever
 	 * sealing again. Cleared per room by `agx room forget`. */
 	roomKeysRetired: z.record(z.string().min(1), z.array(z.string())).default({}),
+	/** The peer that set each room's key, room id → hex pubkey: the room's key
+	 * ADMIN as the first accepted share recorded it (or the local room
+	 * record's requester). Written by key-share ingestion; never a settable.
+	 * A share from anyone else must not replace an armed key — an ordinary
+	 * allowed peer must never be able to re-key a room it does not administer. */
+	roomKeyAdmin: z.record(z.string().min(1), z.string().length(64)).default({}),
+	/** The mint time of the newest accepted share per room, room id → seconds.
+	 * A share minted BEFORE it is stale — the two-day replay window re-covers
+	 * old shares in no fixed order, and the wrap timestamps are backdated, so
+	 * the RUMOR's mint time (inside the seal) is the only ordering signal.
+	 * Written by key-share ingestion; never a settable. */
+	roomKeysSharedAt: z.record(z.string().min(1), z.number().int()).default({}),
 	/** NIP-OA owner attestation (NIP-OA.md in the Buzz checkout): the OWNER
 	 * authorizes THIS profile's key to publish under its own authorship.
 	 * Carried on the NIP-42 AUTH event, so the relay's membership gate admits

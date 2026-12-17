@@ -697,11 +697,13 @@ const DEFAULT_RECEIVE_WAIT_SEC = 20;
  * for a bounded window and import every key share that arrives from an
  * allowlisted peer into the per-room keyring.
  *
- * The receiving side's allowlist is this profile's own allowlist
- * (`agx identity allow <npub>`): default-deny holds for keys too — a share
- * from a stranger is refused and dropped, never stored, never echoed. Only
- * room ids are printed; the keys land in the profile's roomKeys and are
- * remembered for redaction.
+ * The receiving side accepts a share from THIS profile's allowlisted peers
+ * who are the room's recorded key ADMIN (`agx identity allow <npub>` is the
+ * outer boundary; the room's admin — recorded by the first accepted share or
+ * the local room mapping — is the only one who may set a key): default-deny
+ * holds for keys too — a share from anyone else is refused and dropped, never
+ * stored, never echoed. Only room ids are printed; the keys land in the
+ * profile's roomKeys and are remembered for redaction.
  */
 export async function roomReceiveCommand(options: RoomReceiveOptions): Promise<void> {
 	const profileName = resolveProfileName(options.profile);
@@ -742,7 +744,7 @@ export async function roomReceiveCommand(options: RoomReceiveOptions): Promise<v
 				continue;
 			}
 			const outcome = ingestKeyShare(
-				{ from: result.from, room: result.room, key: encodeRoomKey(result.key), wrapId: event.id },
+				{ from: result.from, room: result.room, key: encodeRoomKey(result.key), wrapId: event.id, at: result.at },
 				{ profileName, allowlist, seen },
 			);
 			if (outcome.accepted === "imported") {

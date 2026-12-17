@@ -175,6 +175,9 @@ export interface ReceivedKeyShare {
 	key: Uint8Array;
 	/** The outer wrap's id (the transport identity of this delivery). */
 	wrapId: string;
+	/** The share rumor's mint time (inside the seal — the wrap's backdating
+	 * does not touch it): the receiver's ordering signal. */
+	at: number;
 }
 
 export type KeyShareRefused = {
@@ -234,7 +237,7 @@ export async function receiveKeyShare(params: {
 	if (!parsed.ok) {
 		return refused(parsed.reason);
 	}
-	return { kind: "received", from: unwrapped.from, room: parsed.room, key: decodeRoomKey(parsed.key), wrapId: params.event.id };
+	return { kind: "received", from: unwrapped.from, room: parsed.room, key: decodeRoomKey(parsed.key), wrapId: params.event.id, at: rumor.created_at };
 }
 
 /** Parse and validate a key-share rumor's content. Kept here (not in the
