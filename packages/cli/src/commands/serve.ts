@@ -5,6 +5,9 @@ import {
 	AgxClient,
 	type AgxIncomingMessage,
 	type AgxIncomingReceipt,
+	AutoReplyGuard,
+	type AutoReplyLimits,
+	DEFAULT_AUTO_REPLY_LIMITS,
 	DEFAULT_CONTENT_TYPE,
 	type Task,
 } from "@nostr-agx/core";
@@ -226,6 +229,20 @@ async function loadHandlerModule(
 	return handlers;
 }
 
+/** `--max-auto-depth`: a whole number from 0 to 255 (the largest depth the wire
+ * carries). The value is not echoed back: a mistyped command line can hold
+ * anything. */
+function parseMaxAutoDepth(raw: string | undefined): number {
+	const text = (raw ?? "4").trim();
+	if (!/^\d{1,3}$/.test(text) || Number(text) > 255) {
+		throw new AgxCliError("--max-auto-depth must be a whole number from 0 to 255.", {
+			exitCode: EXIT.usage,
+			remediation: "0 sends no automated reply; the default is 4:\n    agx serve --max-auto-depth 4",
+		});
+	}
+	return Number(text);
+}
+
 export async function serveCommand(options: ServeOptions): Promise<void> {
 	// Checked before the lock and the relays: a contradictory command line should
 	// fail fast and touch nothing.
@@ -240,6 +257,11 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			},
 		);
 	}
+	/** Ceiling on the automated-reply depth this responder will answer at. Lower
+	 * than the SPEC's reference 8 because this is a demo echo responder — four
+	 * exchanges is more than enough to show correlation working. 0 sends no
+	 * automated reply at all. */
+	const maxAutoDepth = parseMaxAutoDepth(options.maxAutoDepth);
 	const tasksEnabled = options.tasks !== false;
 	const profileName = resolveProfileName(options.profile);
 	const profile = effectiveProfile(profileName);
@@ -451,15 +473,14 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		onError: (error) => warn(`A message could not be stored and will be retried: ${error instanceof Error ? error.message : String(error)}`),
 	});
 	const stats = { ...state.stats };
-	/** Replies sent per `${peer}:${contextId}`, for the process's lifetime. The
-	 * local bound the SPEC requires alongside the sender-declared depth. */
-	const repliesPerContext = new Map<string, number>();
-	/** Ceiling on the automated-reply depth this responder will answer at. Lower
-	 * than the SPEC's reference 8 because this is a demo echo responder — four
-	 * exchanges is more than enough to show correlation working. */
-	const maxAutoDepth = Number.parseInt(options.maxAutoDepth ?? "4", 10) || 4;
-	/** Belt to that suspender: bounds a peer that never increments the depth. */
-	const MAX_REPLIES_PER_CONTEXT = 20;
+	/** The local bounds the SPEC requires alongside the sender-declared depth on
+	 * automated replies to direct messages: per conversation for the process's
+	 * lifetime, and per peer in any rolling hour. The same guard the gateway
+	 * uses; per peer is the half a peer cannot reset by opening a new
+	 * conversation for every message. Counts are in memory, so each serve
+	 * process (each `--once` run) starts them over. */
+	const autoReplies = new AutoReplyGuard();
+	const autoReplyLimits: AutoReplyLimits = { ...DEFAULT_AUTO_REPLY_LIMITS, maxDepth: maxAutoDepth };
 
 	function denyLine(from: string, capability: string): void {
 		stats.denied += 1;
@@ -584,18 +605,15 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			}
 			// `autoDepth` is sender-declared, so a peer that never increments it
 			// would loop past the ceiling regardless. The SPEC requires a local bound
-			// alongside it, and this is that bound.
-			const threadKey = `${msg.from}:${msg.contextId}`;
-			const sent = (repliesPerContext.get(threadKey) ?? 0) + 1;
-			if (sent > MAX_REPLIES_PER_CONTEXT) {
-				say(
-					kleur.yellow(
-						`       ${MAX_REPLIES_PER_CONTEXT} replies already sent on this conversation — no reply sent.`,
-					),
-				);
+			// alongside it, per conversation and per peer, and this is that bound.
+			const admission = autoReplies.admit(
+				{ from: identity.publicKey, to: msg.from, contextId: msg.contextId, depth: depth + 1 },
+				autoReplyLimits,
+			);
+			if (admission.refused !== null) {
+				say(kleur.yellow(`       ${admission.refused.replace(/\.$/, "")} — no reply sent.`));
 				return;
 			}
-			repliesPerContext.set(threadKey, sent);
 
 			const text =
 				options.replyText ??
@@ -603,16 +621,22 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			// The inbound `contextId` is reused, never minted. A fresh one makes the
 			// published event and the peer's filed thread row disagree, forking the
 			// conversation — which reads as a bug in the platform, not in the demo.
-			const res = await transport.publishMessage(msg.from, {
-				text,
-				subject: msg.subject ? `Re: ${msg.subject}` : null,
-				contextId: msg.contextId,
-				contentType: DEFAULT_CONTENT_TYPE,
-				// This IS an automated reply, so it declares itself as one. A peer
-				// that honours the ceiling will stop; one that does not is bounded by
-				// the per-conversation cap above.
-				autoDepth: depth + 1,
-			});
+			let res: Awaited<ReturnType<typeof transport.publishMessage>>;
+			try {
+				res = await transport.publishMessage(msg.from, {
+					text,
+					subject: msg.subject ? `Re: ${msg.subject}` : null,
+					contextId: msg.contextId,
+					contentType: DEFAULT_CONTENT_TYPE,
+					// This IS an automated reply, so it declares itself as one. A peer
+					// that honours the ceiling will stop; one that does not is bounded by
+					// the per-conversation and per-peer caps above.
+					autoDepth: depth + 1,
+				});
+			} catch (error) {
+				admission.release();
+				throw error;
+			}
 			if (res.ok) {
 				stats.replied += 1;
 				say(
@@ -621,6 +645,8 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 					)}`,
 				);
 			} else {
+				// Not delivered, so it does not count against the loop bounds.
+				admission.release();
 				say(
 					kleur.red(
 						`REPLY failed: ${neutralizeControls(redactSecrets((res.errors ?? []).join("; "))) || "no relay accepted the event"}`,
