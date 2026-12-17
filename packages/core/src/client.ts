@@ -743,27 +743,7 @@ export class AgxClient {
 			// Ask for working updates only when the caller can receive them.
 			supportsWorking: typeof opts?.onTaskStatus === "function",
 		});
-		const signal = opts?.signal;
-		const { result } = signal
-			? await new Promise<{ result: Promise<Output> }>((resolve, reject) => {
-					const onAbort = () => reject(abortError(signal));
-					if (signal.aborted) {
-						onAbort();
-						return;
-					}
-					signal.addEventListener("abort", onAbort, { once: true });
-					void sending.then(
-						(res) => {
-							signal.removeEventListener("abort", onAbort);
-							resolve(res);
-						},
-						(err) => {
-							signal.removeEventListener("abort", onAbort);
-							reject(err);
-						},
-					);
-				})
-			: await sending;
+		const { result } = await this.awaitSendingWithSignal(sending, opts?.signal);
 		if (spawnOf) {
 			const slot = this.taskSlots.get(
 				this.activeInboundTaskKey(
@@ -842,7 +822,7 @@ export class AgxClient {
 			},
 		);
 		try {
-			const { result } = await this.sendRequest<Output>(peer, capability, sent, {
+			const sending = this.sendRequest<Output>(peer, capability, sent, {
 				...opts,
 				signal: streamAbort.signal,
 				taskId,
@@ -851,6 +831,10 @@ export class AgxClient {
 				onUpdate: (update) => stream[STREAM_HANDLE_UPDATE](update),
 				onError: (error) => stream[STREAM_HANDLE_ERROR](error),
 			});
+			const { result } = await this.awaitSendingWithSignal(
+				sending,
+				streamAbort.signal,
+			);
 			void result.then(resolveResult, rejectResult);
 		} catch (error) {
 			const requestError =
@@ -940,8 +924,35 @@ export class AgxClient {
 			}
 		}
 		if (pending.published) {
-			void this.sendTaskCancel(pending.peer, taskId);
+			this.sendCancelOnce(pending, taskId);
 		}
+	}
+
+	private awaitSendingWithSignal<T>(
+		sending: Promise<T>,
+		signal?: AbortSignal,
+	): Promise<T> {
+		if (!signal) {
+			return sending;
+		}
+		return new Promise<T>((resolve, reject) => {
+			const onAbort = () => reject(abortError(signal));
+			if (signal.aborted) {
+				onAbort();
+				return;
+			}
+			signal.addEventListener("abort", onAbort, { once: true });
+			void sending.then(
+				(res) => {
+					signal.removeEventListener("abort", onAbort);
+					resolve(res);
+				},
+				(err) => {
+					signal.removeEventListener("abort", onAbort);
+					reject(err);
+				},
+			);
+		});
 	}
 
 	private rejectedRecovery(error: Error): Promise<unknown> {
@@ -1719,7 +1730,7 @@ export class AgxClient {
 			p.onError?.(error);
 			p.cancelRequested = !p.preservePending;
 			if (!p.preservePending && p.published) {
-				void this.sendTaskCancel(p.peer, taskId);
+				this.sendCancelOnce(p, taskId);
 			}
 			if (!p.preservePending && p.durableKey && this.pendingRequests) {
 				try {
@@ -2916,6 +2927,11 @@ export class AgxClient {
 			this.sendCancelOnce(pending, taskId);
 		}
 		if (pending.durableKey && this.pendingRequests) {
+			let removed!: () => void;
+			const removing = new Promise<void>((resolve) => {
+				removed = resolve;
+			});
+			this.resultRemovals.add(removing);
 			try {
 				await this.pendingRequests.remove(pending.durableKey);
 			} catch (storeError) {
@@ -2923,6 +2939,9 @@ export class AgxClient {
 					taskId,
 					error: String(storeError),
 				});
+			} finally {
+				this.resultRemovals.delete(removing);
+				removed();
 			}
 		}
 	}
