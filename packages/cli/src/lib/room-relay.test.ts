@@ -27,7 +27,8 @@ const HEX = "ab".repeat(32); // 32 bytes as 64 hex characters
 const BASE64 = Buffer.from(new Uint8Array(32).fill(7)).toString("base64");
 
 describe("resolveRoomKeyText", () => {
-	it("resolves the same precedence as resolveRoomKey, as the raw text the spawn provider carries to the child's environment", () => {		const profileKey = "44".repeat(32);
+	it("resolves the same precedence as resolveRoomKey, as the raw text the spawn provider carries to the child's environment", () => {
+		const profileKey = "44".repeat(32);
 		// Flag wins.
 		process.env.AGX_ROOM_KEY = "55".repeat(32);
 		expect(resolveRoomKeyText("66".repeat(32), { roomKey: profileKey } as Profile)).toBe("66".repeat(32));

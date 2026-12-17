@@ -2,12 +2,15 @@
 
 ## Unreleased
 
+### Changed
+
+- The client now verifies a stored `roomAttestation`'s signature, not only its shape: `agx config set roomAttestation` refuses a well-formed attestation minted for another profile's key (exit 2), and `agx serve --room` and the per-binding room connections verify it against this profile's key at startup instead of leaving the refusal to the relay mid-run. A stored attestation that does not verify now stops `serve` with a configuration error where it used to start and fail at the relay.
+
 ### Fixed
 
 - `agx gateway`: a task request ended by the gateway's own planned stop is now treated as `503 gateway_stopping`, not as `502 task_failed` saying the remote agent reported a failure. No HTTP caller sees either today, because connections and the task store are closed before the requester stops.
 - `AgxClient`: a restart stop (`stop({ preservePending: true })`) that lands during a request's first save no longer leaves a record for a task that was never sent, when the record is stored under the task ID. With a store whose `remove()` is asynchronous, the stop also waits for a genuine result whose record is being removed, and that result reaches its caller instead of the request being rejected; a `remove()` that never settles for such a result now holds the stop. That does not hold for a request made with `spawnOf`: if the stop starts before such a request has taken its handler's task slot back, it is still rejected, and the result whose record was removed is lost.
-- `agx serve --room-sealed-only` without a resolved room key did nothing and said nothing for the whole run; it now warns at startup that the flag has nothing to act on (every room message arrives unsealed) and says where a key comes from.
-- The client now verifies a stored `roomAttestation`'s signature, not only its shape: `agx config set roomAttestation` refuses a well-formed attestation minted for another profile's key (exit 2), and `agx serve`'s room connections (`--room` and per-binding) verify it against this profile's key at startup instead of leaving the refusal to the relay mid-run.
+- `agx serve --room-sealed-only` without a room key now exits 2 with a usage error: with no key, every room message arrives UNSEALED and the flag would still run the plaintext room lines as prompts, the opposite of what it asks for. Before, it warned at startup and ran anyway.
 - `agx room attest --conditions kind=9` (no `created_at<` clause) printed `expires: 1970-01-01T00:00:00.000Z`; a grant without a `created_at<` bound has no expiry, and the human output now says so.
 
 ## 0.9.0

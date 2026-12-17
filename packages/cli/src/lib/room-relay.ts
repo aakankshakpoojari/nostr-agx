@@ -14,6 +14,11 @@ import { tailscaleRelayProxyForProfile } from "./tailscale/index.js";
  * warning is for operators, not for every client this process builds. */
 let unsealedWarned = false;
 
+/** Sources whose "empty value ignored" warning has been printed — the same
+ * source is re-resolved several times per process (serve's startup check and
+ * resolveRoomKey), and the warning must not repeat. */
+const emptySourceWarned = new Set<string>();
+
 /**
  * Where the room commands find their Buzz relay. Precedence: an explicit
  * `--relay <url>`, the `AGX_ROOM_RELAY` environment variable, then the profile's
@@ -100,7 +105,13 @@ export function resolveRoomKeyText(flag: string | undefined, profile: Profile): 
 		}
 		const text = value.trim();
 		if (text === "") {
-			warn(`An empty ${source} is ignored — resolving the room key from the next source (an empty value must not silently turn sealing off).`);
+			// The function runs more than once per process (serve resolves the key
+			// for its own check and again inside resolveRoomKey); say this once
+			// per source, not once per call.
+			if (!emptySourceWarned.has(source)) {
+				emptySourceWarned.add(source);
+				warn(`An empty ${source} is ignored — resolving the room key from the next source (an empty value must not silently turn sealing off).`);
+			}
 			continue;
 		}
 		rememberSecret(text);
