@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Changed
+
+- `agx room rotate` names its recipients: `agx room rotate <roomId>` with no recipients exits 2 with a usage error instead of sharing the new key with the room's recorded participants. That list only ever grows (`RoomStore` can add a member, never remove one), so the member being rotated out was still on it — the one person the new key must not reach. Name everyone who keeps access.
+
+### Added
+
+- Per-meeting room key sharing, hardened on the receiving side: a share is accepted only from a peer on the profile's allowlist who is ALSO the room's recorded key admin (the first accepted share records its sender as the room's admin; `agx serve` enforces the same rule live, and a room's local record's `requester` stands in until an admin is recorded). A rotation's outgoing key is retired for decryption on import, and every accepted share is recorded with the share rumor's mint time — the two-day replay window re-covers old wraps in no fixed order and the wrap timestamps are backdated, so a re-delivered retired or older share is dropped as stale instead of re-arming an old key over the current one, across restarts included. A room client seeded from the profile's keyring is also never broken by a share for a DIFFERENT room: the keyring takes over the cipher only when it holds a key for the client's own room.
+
 ### Fixed
 
 - `agx gateway`: a task request ended by the gateway's own planned stop is now treated as `503 gateway_stopping`, not as `502 task_failed` saying the remote agent reported a failure. No HTTP caller sees either today, because connections and the task store are closed before the requester stops.

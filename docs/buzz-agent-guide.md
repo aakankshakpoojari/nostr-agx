@@ -91,16 +91,24 @@ npx agx --profile <member> room receive   # import shares from allowlisted peers
 ```
 
 Only the room's own members receive it — a recipient not on the member list
-is refused by name. Receiving is default-deny too: a share from a peer the
-member has not allowlisted is dropped, never stored. The key is never
-printed, never in argv, never in `activity.jsonl`.
+is refused by name. Receiving is default-deny, on two layers: a share from a
+peer the member has not allowlisted is dropped, never stored, and a share
+from an allowed peer who is not the room's recorded key ADMIN is dropped too
+— the first accepted share records its sender as the room's admin, and from
+then on only that admin may set or replace the key (an ordinary allowed
+member must never be able to re-key a room it does not administer). The key
+is never printed, never in argv, never in `activity.jsonl`.
 
 A running `serve` needs no manual receive at all: its room clients get the
 1:1 transport injected (`BuzzClientOptions.giftWraps`) and manage the
-listening themselves — same allowlist rule, key armed live, re-armed on a
+listening themselves — same admin rule, key armed live, re-armed on a
 rotation — so the admin's `room rotate` takes effect on the members without
-a restart. `room receive` remains the manual path for a member that is not
-serving.
+a restart. A restart replays the last two days of wraps in no fixed order,
+so every accepted share is recorded with the share rumor's MINT time (inside
+the seal — the wrap timestamps are backdated) and a key a rotation retired is
+kept for decryption only: an older share re-delivered later is dropped as
+stale, whichever order the replay picks. `room receive` remains the manual
+path for a member that is not serving.
 
 **Rotation** (a member was removed — the admin re-keys):
 
@@ -108,8 +116,14 @@ serving.
 npx agx --profile <agent> room rotate <roomId> <remaining npubs…>
 ```
 
-A fresh key seals from now on and is shared with the remaining members; the
+The recipients are named explicitly: the command does NOT default to the
+room's recorded participants, because that list only ever grows (the member
+being rotated out is still on it) and defaulting to it would hand the new key
+to the one person it must not reach.
 old key is retained for decryption only, so sealed history stays readable.
+The named members receive the fresh key over the 1:1 transport; it seals from
+now on and the old key is retained for decryption only, so sealed history
+stays readable.
 The removed member still reads everything sealed before their removal — that
 cannot be un-seen — and nothing after it. Serving members pick the rotation
 up live (no manual step); non-serving members run `agx room receive` once.
