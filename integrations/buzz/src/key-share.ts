@@ -273,9 +273,9 @@ export function parseKeyShareContent(content: unknown):
  */
 export function openKeyShareRumor(unwrapped: {
 	from: string;
-	rumor: { tags: string[][]; content: string };
+	rumor: { tags: string[][]; content: string; created_at?: number };
 	wrapId: string;
-}): { from: string; room: string; key: string; wrapId: string } | null {
+}): { from: string; room: string; key: string; wrapId: string; at?: number } | null {
 	if (!unwrapped.rumor.tags.some((t) => t[0] === "t" && t[1] === ROOM_KEY_SHARE_TAG)) {
 		return null;
 	}
@@ -289,6 +289,16 @@ export function openKeyShareRumor(unwrapped: {
 	if (!parsed.ok) {
 		return null;
 	}
-	return { from: unwrapped.from, room: parsed.room, key: parsed.key, wrapId: unwrapped.wrapId };
+	return {
+		from: unwrapped.from,
+		room: parsed.room,
+		key: parsed.key,
+		wrapId: unwrapped.wrapId,
+		// The RUMOR's mint time (inside the seal, so the wrap's backdating does
+		// not touch it): the ordering signal a receiver uses to never let an
+		// older share re-arm over a newer one. Optional — a caller without it
+		// loses only the ordering guard, not the decision.
+		at: typeof unwrapped.rumor.created_at === "number" ? unwrapped.rumor.created_at : undefined,
+	};
 }
 

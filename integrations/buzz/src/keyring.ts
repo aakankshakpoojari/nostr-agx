@@ -217,11 +217,38 @@ export class RoomKeyring implements RoomCipher {
 
 /** Build a keyring from a room-id → key-text record (the profile's `roomKeys`
  * config, a secret store's JSON export). A malformed key for ANY room fails
- * here, at load time — never mid-conversation. */
-export function roomKeyringFromEntries(entries: Record<string, string>): RoomKeyring {
+ * here, at load time — never mid-conversation.
+ *
+ * `retired` (room id → outgoing keys, the profile's `roomKeysRetired`) arms
+ * each room's old keys for DECRYPTION ONLY, so a keyring rebuilt after a
+ * restart still recognizes a rotation's stale re-delivery (`isRetired`) —
+ * the ordering guard a fresh process otherwise has no memory of. Only rooms
+ * that still hold a seal key are seeded; a retired-only room cannot be
+ * represented without conjuring a seal key. */
+export function roomKeyringFromEntries(
+	entries: Record<string, string>,
+	retired?: Record<string, string[]>,
+): RoomKeyring {
 	const keyring = new RoomKeyring();
 	for (const [h, text] of Object.entries(entries)) {
 		keyring.set(h, text);
+		const oldKeys = retired?.[h] ?? [];
+		// Rotate through the retired keys oldest-last: `rotate` retains the
+		// outgoing key for decryption and seals under the next, ending on the
+		// current entry — every old key decrypt-only, the stored key sealing.
+		for (const oldKey of oldKeys) {
+			try {
+				keyring.rotate(h, oldKey);
+			} catch {
+				// A malformed retired key must not fail the whole keyring: it is
+				// decrypt-only material, and a bad candidate just never opens.
+			}
+		}
+		if (oldKeys.length > 0) {
+			// The rotate chain left the LAST retired key sealing; put the stored
+			// entry back on top.
+			keyring.rotate(h, entries[h]);
+		}
 	}
 	return keyring;
 }
