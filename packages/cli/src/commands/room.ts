@@ -387,7 +387,16 @@ export function roomAttestCommand(options: RoomAttestOptions = {}): void {
 	say("");
 	kv("agent", `${profileName} (${agentIdentity.npub})`);
 	kv("owner", `${ownerProfile} (${toNpub(ownerFile.publicKey)})`);
-	kv("conditions", `${conditions}  (expires: ${new Date((Number(conditions.match(/created_at<(\d+)/)?.[1] ?? 0)) * 1000).toISOString()})`);
+	// Only a `created_at<…>` clause bounds the grant — `kind=` alone does not
+	// narrow it on Buzz, so without a `created_at<` there is NO expiry and
+	// printing an epoch-zero date would hide that.
+	const until = conditions.match(/created_at<(\d+)/)?.[1];
+	kv(
+		"conditions",
+		until
+			? `${conditions}  (expires: ${new Date(Number(until) * 1000).toISOString()})`
+			: `${conditions}  (no created_at< bound — an open-ended grant; pass --conditions 'kind=9&created_at<…' to bound it)`,
+	);
 	say("");
 	say("Stored in the profile's config; every room connection now presents it on its NIP-42 AUTH.");
 	say("The relay admits this agent through the owner's membership — no per-agent relay admission.");

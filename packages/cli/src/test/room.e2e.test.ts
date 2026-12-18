@@ -362,6 +362,14 @@ describe.skipIf(!existsSync(AGX))("room lifecycle e2e", () => {
 		expect(authTag![2]).toBe(att.conditions);
 		expect(authTag![3]).toBe(att.attestation);
 
+		// A `kind=9` grant WITHOUT a `created_at<` clause has no expiry at all —
+		// the human line must say so, not print an epoch-zero date. Re-minted
+		// AFTER the connect above, so the AUTH event still carries the default.
+		const unbounded = await agx("--profile", agent, "room", "attest", "--owner", owner, "--conditions", "kind=9");
+		expect(unbounded.code, unbounded.stderr).toBe(0);
+		expect(unbounded.stdout).toContain("no created_at< bound");
+		expect(unbounded.stdout).not.toContain("1970-01-01");
+
 		const post = relay
 			.storedEvents()
 			.filter((e) => e.kind === 9 && e.tags.some((t) => t[0] === "h" && t[1] === roomId))

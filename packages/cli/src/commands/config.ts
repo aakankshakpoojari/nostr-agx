@@ -4,6 +4,7 @@ import {
 	createApiClient,
 	toCliError,
 } from "../lib/api.js";
+import { verifyOwnerAttestation } from "@nostr-agx/buzz";
 import {
 	apiBaseUrlWasChosen,
 	assertApiBaseUrl,
@@ -27,6 +28,7 @@ import {
 	setCredential,
 } from "../lib/credentials.js";
 import { EXIT, usageError } from "../lib/errors.js";
+import { loadIdentity } from "../lib/identity.js";
 import {
 	heading,
 	info,
@@ -286,6 +288,19 @@ export async function configSetCommand(
 		);
 	}
 	const patch = coerceSettableValue(settable, raw);
+	if (settable === "roomAttestation" && patch.roomAttestation) {
+		// Shape alone says nothing: an attestation minted for another profile's
+		// key (or pasted with a typo) is well-formed AND useless. The client can
+		// verify the owner's signature against THIS profile's key here, at set
+		// time — never wait for the relay to refuse it mid-conversation.
+		const pubkey = loadIdentity(profileName).publicKey;
+		if (!verifyOwnerAttestation(pubkey, patch.roomAttestation)) {
+			throw usageError(
+				"The roomAttestation value does not verify for profile \"" + profileName + "\"'s key (minted for another profile, or corrupted in transit).",
+				"Mint it instead: agx room attest --owner <ownerProfile>   (or clear it: agx config set roomAttestation null)",
+			);
+		}
+	}
 	if (settable === "apiBaseUrl" && patch.apiBaseUrl) {
 		patch.apiBaseUrl = assertApiBaseUrl(patch.apiBaseUrl, {
 			exitCode: EXIT.usage,

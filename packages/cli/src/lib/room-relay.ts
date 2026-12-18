@@ -15,6 +15,11 @@ import { tailscaleRelayProxyForProfile } from "./tailscale/index.js";
  * warning is for operators, not for every client this process builds. */
 let unsealedWarned = false;
 
+/** Sources whose "empty value ignored" warning has been printed — the same
+ * source is re-resolved several times per process (serve's startup check and
+ * resolveRoomKey), and the warning must not repeat. */
+const emptySourceWarned = new Set<string>();
+
 /**
  * Where the room commands find their Buzz relay. Precedence: an explicit
  * `--relay <url>`, the `AGX_ROOM_RELAY` environment variable, then the profile's
@@ -101,7 +106,13 @@ export function resolveRoomKeyText(flag: string | undefined, profile: Profile): 
 		}
 		const text = value.trim();
 		if (text === "") {
-			warn(`An empty ${source} is ignored — resolving the room key from the next source (an empty value must not silently turn sealing off).`);
+			// The function runs more than once per process (serve resolves the key
+			// for its own check and again inside resolveRoomKey); say this once
+			// per source, not once per call.
+			if (!emptySourceWarned.has(source)) {
+				emptySourceWarned.add(source);
+				warn(`An empty ${source} is ignored — resolving the room key from the next source (an empty value must not silently turn sealing off).`);
+			}
 			continue;
 		}
 		rememberSecret(text);
@@ -224,9 +235,7 @@ export function resolveRoomAttestation(profile: Profile): OwnerAttestation | und
 		return undefined;
 	}
 	const resolved: OwnerAttestation = { owner: att.owner, conditions: att.conditions, sig: att.sig };
-	// Signature verification needs the AGENT's pubkey, which lives in the
-	// identity — the shape check here catches a corrupted config; the relay
-	// re-validates the signature against the authenticated key anyway.
+	// Shape check: a corrupted config fails here with a named problem.
 	if (!/^[0-9a-f]{64}$/.test(resolved.owner) || !/^[0-9a-f]{128}$/.test(resolved.sig)) {
 		throw configError(
 			"The profile's roomAttestation is malformed.",
@@ -234,6 +243,28 @@ export function resolveRoomAttestation(profile: Profile): OwnerAttestation | und
 		);
 	}
 	return resolved;
+}
+
+/**
+ * {@link resolveRoomAttestation}, plus the signature check the client CAN do
+ * before dialing: the attestation is signed for a specific agent key, so one
+ * minted for another profile (or after a key change) would only fail at the
+ * relay, mid-conversation. Every room path resolves the attestation through
+ * this — a verification the local client can make cheaply is never left to
+ * the relay alone.
+ */
+export function resolveVerifiedRoomAttestation(
+	profile: Profile,
+	agentPubkeyHex: string,
+): OwnerAttestation | undefined {
+	const att = resolveRoomAttestation(profile);
+	if (att && !verifyOwnerAttestation(agentPubkeyHex, att)) {
+		throw configError(
+			"The profile's roomAttestation does not verify for this profile's key (was it minted for another profile, or has the key changed?).",
+			"Re-mint it: agx room attest --owner <ownerProfile>",
+		);
+	}
+	return att;
 }
 
 /** The room socket for this profile. When the profile runs on the tailnet
@@ -290,19 +321,11 @@ export async function connectRoomRelay(
 ): Promise<{ client: BuzzClient; relayUrl: string }> {
 	const profile = effectiveProfile(profileName);
 	const relayUrl = resolveRoomRelayUrl(options?.relay, profile);
+	const agentPubkey = await signer.getPublicKey();
 	// An attestation that does not belong to THIS profile's key is a config
 	// error: the relay would refuse it (owner ≠ signer → gate fails), and the
 	// operator deserves the reason at load time, not on the first publish.
-	let ownerAttestation = resolveRoomAttestation(profile);
-	const agentPubkey = await signer.getPublicKey();
-	if (ownerAttestation) {
-		if (!verifyOwnerAttestation(agentPubkey, ownerAttestation)) {
-			throw configError(
-				"The profile's roomAttestation does not verify for this profile's key (was it minted for another profile, or has the key changed?).",
-				"Re-mint it: agx room attest --owner <ownerProfile>",
-			);
-		}
-	}
+	const ownerAttestation = resolveVerifiedRoomAttestation(profile, agentPubkey);
 	const giftWraps = options?.giftWrapSource
 		? {
 				source: options.giftWrapSource,
