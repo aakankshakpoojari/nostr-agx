@@ -1,15 +1,23 @@
 # Changelog
 
-## Unreleased
+## 0.10.0
+
+Released with `@nostr-agx/core`, `@nostr-agx/nostr`, `@nostr-agx/tailscale` and `@nostr-agx/buzz` 0.10.0. A Buzz room's key can now be shared, rotated and forgotten per meeting over the encrypted 1:1 transport, `AgxClient` requests can be cancelled with an `AbortSignal`, and `agx relay` keeps one copy of a replaceable event and honours NIP-09 deletions. A minor release rather than a patch, because several commands behave differently: see Changed.
+
+### Added
+
+- `agx room share`, `agx room receive`, `agx room rotate`, `agx room forget` and `agx room keys`: a per-room keyring holds one key per meeting, picked by room id. `share` delivers a room's key to named members inside a NIP-59 gift wrap, `agx serve` imports shares live, `rotate` makes a new key and shares it with the members you name, and `forget` drops a room's key.
+- Per-meeting room key sharing, hardened on the receiving side: a share is accepted only from a peer on the profile's allowlist who is ALSO the room's recorded key admin (the first accepted share records its sender as the room's admin; `agx serve` enforces the same rule live, and a room's local record's `requester` stands in until an admin is recorded). A rotation's outgoing key is retired for decryption on import, and every accepted share is recorded with the share rumor's mint time — the two-day replay window re-covers old wraps in no fixed order and the wrap timestamps are backdated, so a re-delivered retired or older share is dropped as stale instead of re-arming an old key over the current one, across restarts included. A room client seeded from the profile's keyring is also never broken by a share for a DIFFERENT room: the keyring takes over the cipher only when it holds a key for the client's own room.
+- `AgxClient.request()` and `streamRequest()` take an `AbortSignal` (`signal`). An abort rejects the caller with an `AbortError` (or the signal's reason), sends the peer a cancel once the request has been published, and never sends a request that was aborted before it went out. Handlers see the requester's cancellation through the optional `HandlerContext.signal`.
+- `agx relay` keeps only the newest replaceable event per author and kind (kinds 0, 3 and 10000–19999, with NIP-01's lowest-id tie-break) and honours NIP-09 deletions by `e` and `a` tag, including for events republished after the deletion. It now checks every event's id and signature, and answers `OK false` for an invalid, deleted or superseded event; an exact duplicate still gets `OK true`, as NIP-01 says.
 
 ### Changed
 
 - `agx room rotate` names its recipients: `agx room rotate <roomId>` with no recipients exits 2 with a usage error instead of sharing the new key with the room's recorded participants. That list only ever grows (`RoomStore` can add a member, never remove one), so the member being rotated out was still on it — the one person the new key must not reach. Name everyone who keeps access.
 - The client now verifies a stored `roomAttestation`'s signature, not only its shape: `agx config set roomAttestation` refuses a well-formed attestation minted for another profile's key (exit 2), and `agx serve --room` and the per-binding room connections verify it against this profile's key at startup instead of leaving the refusal to the relay mid-run. A stored attestation that does not verify now stops `serve` with a configuration error where it used to start and fail at the relay.
-
-### Added
-
-- Per-meeting room key sharing, hardened on the receiving side: a share is accepted only from a peer on the profile's allowlist who is ALSO the room's recorded key admin (the first accepted share records its sender as the room's admin; `agx serve` enforces the same rule live, and a room's local record's `requester` stands in until an admin is recorded). A rotation's outgoing key is retired for decryption on import, and every accepted share is recorded with the share rumor's mint time — the two-day replay window re-covers old wraps in no fixed order and the wrap timestamps are backdated, so a re-delivered retired or older share is dropped as stale instead of re-arming an old key over the current one, across restarts included. A room client seeded from the profile's keyring is also never broken by a share for a DIFFERENT room: the keyring takes over the cipher only when it holds a key for the client's own room.
+- `agx serve` bounds automated replies per peer as well as per conversation: at most 60 in any rolling hour for each peer. `--max-auto-depth 0` now means no automated replies (it used to become 4), and a value that is not a whole number from 0 to 255 exits 2 at startup instead of quietly running with 4.
+- `agx config show --json` leaves out `allow` entries that are not valid peer keys, the same entries `serve` and the gateway already ignore, and lists their places in the saved list as `invalidPositions`.
+- `agx identity new` and `agx identity import` create the identity file only if none is there, so two commands run at once can no longer both write one. Without `--force`, this needs a disk that supports hard links.
 
 ### Fixed
 
@@ -17,6 +25,8 @@
 - `AgxClient`: a restart stop (`stop({ preservePending: true })`) that lands during a request's first save no longer leaves a record for a task that was never sent, when the record is stored under the task ID. With a store whose `remove()` is asynchronous, the stop also waits for a genuine result whose record is being removed, and that result reaches its caller instead of the request being rejected; a `remove()` that never settles for such a result now holds the stop. That does not hold for a request made with `spawnOf`: if the stop starts before such a request has taken its handler's task slot back, it is still rejected, and the result whose record was removed is lost.
 - `agx serve --room-sealed-only` without a room key now exits 2 with a usage error: with no key, every room message arrives UNSEALED and the flag would still run the plaintext room lines as prompts, the opposite of what it asks for. Before, it warned at startup and ran anyway.
 - `agx room attest --conditions kind=9` (no `created_at<` clause) printed `expires: 1970-01-01T00:00:00.000Z`; a grant without a `created_at<` bound has no expiry, and the human output now says so.
+- A secret key given as the `agx search` text, a `peers` decision's peer or a listing id is refused with a usage error (exit 2) before anything is sent or saved, and is not printed back.
+- Gift-wrap proof-of-work is mined with `node:crypto`'s SHA-256 when it is available, about ten times faster, and the JavaScript hash remains the fallback. The mined events are byte-for-byte the same.
 
 ## 0.9.0
 
