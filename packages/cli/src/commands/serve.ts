@@ -39,7 +39,7 @@ import {
 	type ActivitySink,
 	type HandlerActivityContext,
 } from "../lib/activity.js";
-import { loadRoomCa, resolveVerifiedRoomAttestation, resolveRoomEvents, resolveRoomKey, resolveRoomKeyText, resolveRoomRelayUrl } from "../lib/room-relay.js";
+import { loadRoomCa, resolveRoomCipher, resolveRoomEvents, resolveRoomKeyEntries, resolveRoomKeyText, resolveRoomRelayUrl, resolveVerifiedRoomAttestation } from "../lib/room-relay.js";
 import {
 	capabilitiesToServe,
 	noTasksConflicts,
@@ -57,6 +57,7 @@ import {
 	SPAWN_LIFELINE_ENV,
 } from "../lib/spawn-provider.js";
 import { createTransport, makeLogger } from "../lib/transport.js";
+import { ingestKeyShare, newSeenStore } from "../lib/keyshare-ingest.js";
 import { resolveCapabilityPeer } from "../lib/dispatch.js";
 
 /** This CLI's entry, for spawned sub-agents (a copy of THIS binary serves).
@@ -275,9 +276,11 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	// `--room-sealed-only` has nothing to act on without a room key: every room
 	// message arrives UNSEALED and the plaintext lines would be run as prompts,
 	// which is exactly what the flag is there to refuse. Fail the run instead.
-	if (options.roomSealedOnly === true && resolveRoomKeyText(options.roomKey, profile) === undefined) {
+	// The per-room keyring counts as holding a key: a serve armed only through
+	// key shares holds no single key, but it is not unsealed either.
+	if (options.roomSealedOnly === true && resolveRoomKeyText(options.roomKey, profile) === undefined && Object.keys(profile.roomKeys ?? {}).length === 0) {
 		throw new AgxCliError(
-			"--room-sealed-only is set, but no room key resolved (--room-key / AGX_ROOM_KEY / config set roomKey): every room message arrives UNSEALED, so plaintext room lines would be run as prompts. Give this serve a key, or drop the flag.",
+			"--room-sealed-only is set, but no room key resolved (--room-key / AGX_ROOM_KEY / config set roomKey / the profile's roomKeys): every room message arrives UNSEALED, so plaintext room lines would be run as prompts. Give this serve a key, or drop the flag.",
 			{ exitCode: EXIT.usage },
 		);
 	}
@@ -286,11 +289,12 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	// when the profile is misconfigured, and a throw past the lock would leave
 	// this serve dead while its lock heartbeat kept beating on the profile.
 	// Per-binding rooms keep resolving inside their own skip-with-a-warning
-	// try/catch below.
+	// try/catch below. The pinned cipher resolves through the keyring, so a
+	// serve keyed only through `roomKeys` is validated pre-lock too.
 	const pinnedRoomAttestation =
 		options.room !== undefined ? resolveVerifiedRoomAttestation(profile, identity.publicKey) : undefined;
 	const pinnedRoomCipher =
-		options.room !== undefined ? resolveRoomKey(options.roomKey, profile) : undefined;
+		options.room !== undefined ? resolveRoomCipher(options.roomKey, profile, options.room) : undefined;
 	const logger = makeLogger(options.verbose ?? false);
 	const releaseLock = acquireLock(profileName);
 	// A spawned sub-agent's two lifecycle flags (set by its spawner, see
@@ -404,6 +408,64 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	// serve with room bindings would otherwise never exit.
 	const roomClients: BuzzClient[] = [];
 	const boundReporters: { capability?: string; room: string; reporter: RoomStatusReporter }[] = [];
+	/** The gift-wrap ingestion wiring for one room client: the 1:1 transport
+	 * injected as the gift-wrap source, and the SAME policy every other path
+	 * runs: the profile's allowlist plus per-room authority (`canReceive`),
+	 * persistence through the shared ingest helper (seen journal + roomKeys +
+	 * retired keys + the share ordering record), and a keyring seeded from the
+	 * profile's stored keys — so a restart cannot re-arm a rotation's old key
+	 * over the new one, and a share for another room cannot steal this
+	 * client's own seal. The client applies the key to its own live keyring —
+	 * no re-arm step here. */
+	const roomGiftWraps = (room: string) => {
+		const seenShares = newSeenStore(profileName);
+		const shareAllowlist = profile.allow.map((entry) => toHexPubkey(entry, "allowlist entry"));
+		// Room authority: the recorded key admin, else the room record's
+		// requester — a room with neither accepts its first share (the ingest
+		// records the sender as its admin) and refuses every later sender.
+		// Read LIVE: the first accepted share records an admin mid-run, and a
+		// later share must answer to it, not to the command's snapshot.
+		const canReceive = ({ from, room: sharedRoom }: { from: string; room: string }): boolean => {
+			const live = effectiveProfile(profileName);
+			const recorded = live.roomKeyAdmin[sharedRoom] ?? roomStore.byChannel(sharedRoom)?.requester ?? undefined;
+			return recorded === undefined || recorded === from;
+		};
+		return {
+			source: transport,
+			allowlist: shareAllowlist,
+			canReceive,
+			room,
+			seed: resolveRoomKeyEntries(options.roomKey, profile, room),
+			retired: profile.roomKeysRetired,
+			sharedAt: profile.roomKeysSharedAt,
+			onShare: (decision: {
+				accepted: boolean;
+				changed: boolean;
+				from: string;
+				room: string;
+				key?: string;
+				wrapId: string;
+				at?: number;
+				reason?: string;
+			}) => {
+				if (!decision.accepted) {
+					warn(redactSecrets(decision.reason ?? "key share refused"));
+					return;
+				}
+				if (!decision.key) {
+					return;
+				}
+				const outcome = ingestKeyShare(
+					{ from: decision.from, room: decision.room, key: decision.key, wrapId: decision.wrapId, at: decision.at },
+					{ profileName, allowlist: shareAllowlist, seen: seenShares },
+				);
+				if (outcome.accepted === "imported") {
+					say(`${kleur.green("KEY")}   imported for room ${kleur.bold(decision.room.slice(0, 8))} (from ${shortNpub(toDisplayNpub(decision.from))})`);
+				}
+			},
+		};
+	};
+
 	if (options.room) {
 		const roomRelayUrl = resolveRoomRelayUrl(options.roomRelay, profile);
 		const ownerAttestation = pinnedRoomAttestation;
@@ -412,6 +474,10 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			signer: identity.signer,
 			ca: loadRoomCa(options.roomCa, profile),
 			roomCipher: pinnedRoomCipher,
+			// Live key-share ingestion: the room client gets the 1:1 transport
+			// injected and manages the listening itself (allowlist, live
+			// keyring, re-arm) — a rotation lands without a manual receive.
+			giftWraps: roomGiftWraps(options.room),
 			pubkey: identity.publicKey,
 			ownerAttestation,
 			// On the tailnet the room relay is dialed through the SAME proxied
@@ -456,7 +522,8 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 					url: roomRelayUrl,
 					signer: identity.signer,
 					ca: loadRoomCa(options.roomCa, profile),
-					roomCipher: resolveRoomKey(options.roomKey, profile),
+					roomCipher: resolveRoomCipher(options.roomKey, profile, binding.room),
+					giftWraps: roomGiftWraps(binding.room),
 					pubkey: identity.publicKey,
 					ownerAttestation: resolveVerifiedRoomAttestation(profile, identity.publicKey),
 					wsImpl: transport.webSocket,

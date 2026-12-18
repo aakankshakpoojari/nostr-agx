@@ -120,6 +120,27 @@ describe("agx serve --room-sealed-only without a room key", () => {
 		expect(run.stderr).toContain("no room key resolved");
 		expect(run.stderr).toContain("plaintext room lines would be run as prompts");
 	});
+
+	it("takes the profile's per-room keyring as holding a key: a serve armed only through roomKeys is not refused", async () => {
+		updateProfile("default", { roomKeys: { "11111111-1111-1111-1111-111111111111": "66".repeat(32) } });
+
+		const run = await agx("serve", "--once", "--no-reply", "--no-tasks", "--room-sealed-only");
+		expect(run.code, run.stderr).not.toBe(2);
+		expect(run.stderr).not.toContain("no room key resolved");
+	});
+});
+
+describe("agx serve --room keyed through the per-room keyring", () => {
+	it("resolves the pinned room's cipher BEFORE the profile lock: a malformed keyring key exits with a configuration error", async () => {
+		updateProfile("default", {
+			roomKeys: { "11111111-1111-1111-1111-111111111111": "not-a-key" },
+			roomRelay: relayUrl(),
+		});
+
+		const run = await agx("serve", "--once", "--no-reply", "--no-tasks", "--room", "11111111-1111-1111-1111-111111111111");
+		expect(run.code, run.stderr).toBe(3);
+		expect(run.stderr).toContain("room encryption key is malformed");
+	});
 });
 
 describe("agx serve --room with a stored roomAttestation", () => {

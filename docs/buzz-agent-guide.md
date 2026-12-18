@@ -56,11 +56,14 @@ touch the room relay.
 
 ---
 
-## 2. Encryption: the key ceremony (once per deployment)
+## 2. Encryption: the key ceremony (per room)
 
 The room key seals kind-9 bodies **client-side** (AES-256-GCM) before the
 relay sees them. Generate it OUTSIDE Buzz, share it only with members that
-must READ the room, never with the relay:
+must READ the room, never with the relay. The key is PER ROOM — a client in
+two meetings holds two keys, and the room's `h` picks the key everywhere
+sealing happens (one deployment-wide key would let the other company on a
+shared relay read every room).
 
 ```sh
 npx agx room keygen                       # prints a 64-hex key, once
@@ -77,6 +80,55 @@ printf %s "$KEY" | npx agx --profile <agent> config set roomKey --stdin
 
 Precedence everywhere: `--room-key` flag → `AGX_ROOM_KEY` → the profile's
 `roomKey`. A malformed key fails at load time, never mid-conversation.
+
+**Share the key over the 1:1 transport, not by hand** (the encrypted
+point-to-point gift wrap — the Buzz relay never sees the key, and neither
+does any other relay):
+
+```sh
+printf %s "$KEY" | npx agx --profile <agent> room share <roomId> <npub1…> --key-stdin
+npx agx --profile <member> room receive   # import shares from allowlisted peers into the per-room keyring
+```
+
+Only the room's own members receive it — a recipient not on the member list
+is refused by name. Receiving is default-deny, on two layers: a share from a
+peer the member has not allowlisted is dropped, never stored, and a share
+from an allowed peer who is not the room's recorded key ADMIN is dropped too
+— the first accepted share records its sender as the room's admin, and from
+then on only that admin may set or replace the key (an ordinary allowed
+member must never be able to re-key a room it does not administer). The key
+is never printed, never in argv, never in `activity.jsonl`.
+
+A running `serve` needs no manual receive at all: its room clients get the
+1:1 transport injected (`BuzzClientOptions.giftWraps`) and manage the
+listening themselves — same admin rule, key armed live, re-armed on a
+rotation — so the admin's `room rotate` takes effect on the members without
+a restart. A restart replays the last two days of wraps in no fixed order,
+so every accepted share is recorded with the share rumor's MINT time (inside
+the seal — the wrap timestamps are backdated) and a key a rotation retired is
+kept for decryption only: an older share re-delivered later is dropped as
+stale, whichever order the replay picks. `room receive` remains the manual
+path for a member that is not serving.
+
+**Rotation** (a member was removed — the admin re-keys):
+
+```sh
+npx agx --profile <agent> room rotate <roomId> <remaining npubs…>
+```
+
+The recipients are named explicitly: the command does NOT default to the
+room's recorded participants, because that list only ever grows (the member
+being rotated out is still on it) and defaulting to it would hand the new key
+to the one person it must not reach.
+old key is retained for decryption only, so sealed history stays readable.
+The named members receive the fresh key over the 1:1 transport; it seals from
+now on and the old key is retained for decryption only, so sealed history
+stays readable.
+The removed member still reads everything sealed before their removal — that
+cannot be un-seen — and nothing after it. Serving members pick the rotation
+up live (no manual step); non-serving members run `agx room receive` once.
+**Forget** (`agx room forget <roomId>`) drops a meeting's key when it ends;
+`agx room keys` lists the keyring — room ids only, never key material.
 
 Two hardening behaviors that come with the key:
 
@@ -109,6 +161,9 @@ Facts to state to the operator:
 - A lost key loses the sealed history to everyone, including the members.
 - A human in Buzz Desktop reads a sealed room as ciphertext — by design.
   Human visibility goes through an agent that holds the key (step 5).
+- The relay still sees the social graph per room (membership, timing, body
+  lengths) — per-room keys narrow WHO can read a room, never what metadata
+  the relay holds.
 
 **Check:** post a line in a test room with the key armed, then read the
 relay's stored event — the body must start with `agx-enc:v2:` and must not
