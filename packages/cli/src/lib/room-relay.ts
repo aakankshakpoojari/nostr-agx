@@ -178,7 +178,17 @@ export function resolveRoomCipher(flag: string | undefined, profile: Profile, ro
 		}
 		return undefined;
 	}
-	return roomKeyringFromEntries(entries);
+	try {
+		return roomKeyringFromEntries(entries);
+	} catch (error) {
+		// A malformed per-room entry fails the same way a malformed single key
+		// does: a named configuration error at load time, not a bare crash from
+		// the keyring's decoder.
+		throw configError(
+			`The room encryption key is malformed: ${error instanceof Error ? error.message : String(error)}`,
+			"Re-arm the room with: agx room receive (or --room-key / AGX_ROOM_KEY)\n  Or drop the entry: agx room forget <roomId>",
+		);
+	}
 }
 
 function buildCipher(value: string): RoomCipher {

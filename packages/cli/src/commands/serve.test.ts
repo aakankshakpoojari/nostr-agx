@@ -122,6 +122,19 @@ describe("agx serve --room-sealed-only without a room key", () => {
 	});
 });
 
+describe("agx serve --room keyed through the per-room keyring", () => {
+	it("resolves the pinned room's cipher BEFORE the profile lock: a malformed keyring key exits with a configuration error", async () => {
+		updateProfile("default", {
+			roomKeys: { "11111111-1111-1111-1111-111111111111": "not-a-key" },
+			roomRelay: relayUrl(),
+		});
+
+		const run = await agx("serve", "--once", "--no-reply", "--no-tasks", "--room", "11111111-1111-1111-1111-111111111111");
+		expect(run.code, run.stderr).toBe(3);
+		expect(run.stderr).toContain("room encryption key is malformed");
+	});
+});
+
 describe("agx serve --room with a stored roomAttestation", () => {
 	it("verifies the attestation at startup and exits with a configuration error when it was minted for another key", async () => {
 		// Well-formed, but minted for a different agent's key.
