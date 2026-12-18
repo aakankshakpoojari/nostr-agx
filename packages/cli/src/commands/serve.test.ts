@@ -120,6 +120,14 @@ describe("agx serve --room-sealed-only without a room key", () => {
 		expect(run.stderr).toContain("no room key resolved");
 		expect(run.stderr).toContain("plaintext room lines would be run as prompts");
 	});
+
+	it("takes the profile's per-room keyring as holding a key: a serve armed only through roomKeys is not refused", async () => {
+		updateProfile("default", { roomKeys: { "11111111-1111-1111-1111-111111111111": "66".repeat(32) } });
+
+		const run = await agx("serve", "--once", "--no-reply", "--no-tasks", "--room-sealed-only");
+		expect(run.code, run.stderr).not.toBe(2);
+		expect(run.stderr).not.toContain("no room key resolved");
+	});
 });
 
 describe("agx serve --room keyed through the per-room keyring", () => {
