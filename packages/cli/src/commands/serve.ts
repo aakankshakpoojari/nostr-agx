@@ -39,7 +39,7 @@ import {
 	type ActivitySink,
 	type HandlerActivityContext,
 } from "../lib/activity.js";
-import { loadRoomCa, resolveRoomCipher, resolveRoomEvents, resolveRoomKey, resolveRoomKeyEntries, resolveRoomKeyText, resolveRoomRelayUrl, resolveVerifiedRoomAttestation } from "../lib/room-relay.js";
+import { loadRoomCa, resolveRoomCipher, resolveRoomEvents, resolveRoomKeyEntries, resolveRoomKeyText, resolveRoomRelayUrl, resolveVerifiedRoomAttestation } from "../lib/room-relay.js";
 import {
 	capabilitiesToServe,
 	noTasksConflicts,
@@ -289,11 +289,12 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	// when the profile is misconfigured, and a throw past the lock would leave
 	// this serve dead while its lock heartbeat kept beating on the profile.
 	// Per-binding rooms keep resolving inside their own skip-with-a-warning
-	// try/catch below.
+	// try/catch below. The pinned cipher resolves through the keyring, so a
+	// serve keyed only through `roomKeys` is validated pre-lock too.
 	const pinnedRoomAttestation =
 		options.room !== undefined ? resolveVerifiedRoomAttestation(profile, identity.publicKey) : undefined;
 	const pinnedRoomCipher =
-		options.room !== undefined ? resolveRoomKey(options.roomKey, profile) : undefined;
+		options.room !== undefined ? resolveRoomCipher(options.roomKey, profile, options.room) : undefined;
 	const logger = makeLogger(options.verbose ?? false);
 	const releaseLock = acquireLock(profileName);
 	// A spawned sub-agent's two lifecycle flags (set by its spawner, see
