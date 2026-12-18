@@ -39,7 +39,7 @@ import {
 	type ActivitySink,
 	type HandlerActivityContext,
 } from "../lib/activity.js";
-import { loadRoomCa, resolveRoomCipher, resolveRoomEvents, resolveRoomKeyEntries, resolveRoomKeyText, resolveRoomRelayUrl, resolveVerifiedRoomAttestation } from "../lib/room-relay.js";
+import { loadRoomCa, resolveRoomCipher, resolveRoomEvents, resolveRoomKey, resolveRoomKeyEntries, resolveRoomKeyText, resolveRoomRelayUrl, resolveVerifiedRoomAttestation } from "../lib/room-relay.js";
 import {
 	capabilitiesToServe,
 	noTasksConflicts,
@@ -276,9 +276,11 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	// `--room-sealed-only` has nothing to act on without a room key: every room
 	// message arrives UNSEALED and the plaintext lines would be run as prompts,
 	// which is exactly what the flag is there to refuse. Fail the run instead.
-	if (options.roomSealedOnly === true && resolveRoomKeyText(options.roomKey, profile) === undefined) {
+	// The per-room keyring counts as holding a key: a serve armed only through
+	// key shares holds no single key, but it is not unsealed either.
+	if (options.roomSealedOnly === true && resolveRoomKeyText(options.roomKey, profile) === undefined && Object.keys(profile.roomKeys ?? {}).length === 0) {
 		throw new AgxCliError(
-			"--room-sealed-only is set, but no room key resolved (--room-key / AGX_ROOM_KEY / config set roomKey): every room message arrives UNSEALED, so plaintext room lines would be run as prompts. Give this serve a key, or drop the flag.",
+			"--room-sealed-only is set, but no room key resolved (--room-key / AGX_ROOM_KEY / config set roomKey / the profile's roomKeys): every room message arrives UNSEALED, so plaintext room lines would be run as prompts. Give this serve a key, or drop the flag.",
 			{ exitCode: EXIT.usage },
 		);
 	}
