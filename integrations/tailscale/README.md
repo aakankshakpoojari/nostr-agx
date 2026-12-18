@@ -12,7 +12,7 @@ changes for hosts that do not use them.
 
 This is the **SDK integration** for applications that build their own transport.
 
-It requires `@nostr-agx/nostr` `^0.9.0`; the `relayProxy` transport option was first published
+It requires `@nostr-agx/nostr` `^0.10.0`; the `relayProxy` transport option was first published
 in 0.7.0.
 
 ## Install
