@@ -4,6 +4,7 @@ import {
 	type Server as TlsServer,
 } from "node:https";
 import type { AddressInfo } from "node:net";
+import { type Event, verifyEvent } from "nostr-tools";
 import WebSocket, { WebSocketServer } from "ws";
 import { NIP11_MEDIA_TYPE, relayInformation } from "../lib/relay-information.js";
 
@@ -19,13 +20,12 @@ import { NIP11_MEDIA_TYPE, relayInformation } from "../lib/relay-information.js"
  * it cannot mask a scheme bug against a real host).
  *
  * Implements only what `@nostr-agx/nostr`'s relay pool uses: EVENT publish with an OK
- * reply, REQ with filters + EOSE and live matching events, CLOSE, and NIP-40
- * (expired events are not served). It is a permissive fake: no kind allow-list,
- * no NIP-13 proof-of-work or expiration-required check — those belong to a
- * production relay's write policy. Notably it does NOT implement
- * replaceable-event semantics for kind 11337, nor does it apply kind-5
- * deletions — whether a given relay honours a deletion is not ours to decide,
- * which is exactly why a de-list is reported as "requested".
+ * reply, REQ with filters + EOSE and live matching events, CLOSE, NIP-01
+ * replaceable events (kinds 0, 3, and 10000–19999 such as 11337 cards and 10002
+ * relay lists), NIP-09 deletions (kind 5), and NIP-40 (expired events are not
+ * served). It is a permissive fake: no kind allow-list, no NIP-13
+ * proof-of-work or expiration-required check — those belong to a production
+ * relay's write policy.
  */
 
 export interface RelayEvent {
@@ -46,6 +46,128 @@ interface Filter {
 	until?: number;
 	limit?: number;
 	[tagFilter: string]: unknown;
+}
+
+interface RelayEventStore {
+	events: RelayEvent[];
+	deletedIds: Set<string>;
+	deletedAddressWatermarks: Map<string, number>;
+}
+
+function isReplaceableKind(kind: number): boolean {
+	return kind === 0 || kind === 3 || (kind >= 10_000 && kind < 20_000);
+}
+
+/** NIP-01 tie-breaker: newer `created_at` wins; on equal timestamp, lowest `id` wins. */
+function isNewerReplaceable(candidate: RelayEvent, existing: RelayEvent): boolean {
+	if (candidate.created_at !== existing.created_at) {
+		return candidate.created_at > existing.created_at;
+	}
+	return candidate.id < existing.id;
+}
+
+function dTagOf(ev: RelayEvent): string {
+	return ev.tags.find((t) => t[0] === "d")?.[1] ?? "";
+}
+
+function addressKey(pubkey: string, kind: number, dTag: string): string {
+	return `${pubkey}:${kind}:${dTag}`;
+}
+
+function deletedIdKey(pubkey: string, id: string): string {
+	return `${pubkey}:${id}`;
+}
+
+function applyDeletion(store: RelayEventStore, deletion: RelayEvent): void {
+	const targetIds = new Set<string>();
+	const targetAddresses: Array<{ kind: number; dTag: string }> = [];
+	for (const tag of deletion.tags) {
+		if (tag[0] === "e" && tag[1]) {
+			targetIds.add(tag[1]);
+			store.deletedIds.add(deletedIdKey(deletion.pubkey, tag[1]));
+		} else if (tag[0] === "a" && tag[1]) {
+			const parts = tag[1].split(":");
+			const kind = Number(parts[0]);
+			if (
+				parts.length >= 3 &&
+				Number.isInteger(kind) &&
+				parts[1] === deletion.pubkey
+			) {
+				const dTag = parts.slice(2).join(":");
+				targetAddresses.push({ kind, dTag });
+				const key = addressKey(deletion.pubkey, kind, dTag);
+				const prev = store.deletedAddressWatermarks.get(key) ?? Number.NEGATIVE_INFINITY;
+				if (deletion.created_at > prev) {
+					store.deletedAddressWatermarks.set(key, deletion.created_at);
+				}
+			}
+		}
+	}
+	if (targetIds.size === 0 && targetAddresses.length === 0) {
+		return;
+	}
+	for (let i = store.events.length - 1; i >= 0; i -= 1) {
+		const ev = store.events[i];
+		// NIP-09: a deletion event cannot delete another deletion event.
+		if (ev.kind === 5 || ev.pubkey !== deletion.pubkey) {
+			continue;
+		}
+		if (targetIds.has(ev.id)) {
+			store.events.splice(i, 1);
+			continue;
+		}
+		if (ev.created_at <= deletion.created_at) {
+			const evDTag = dTagOf(ev);
+			const matchedAddr = targetAddresses.some(
+				(addr) => addr.kind === ev.kind && addr.dTag === evDTag,
+			);
+			if (matchedAddr) {
+				store.events.splice(i, 1);
+			}
+		}
+	}
+}
+
+/** Store an event according to NIP-01/NIP-09 rules. */
+function storeEvent(
+	store: RelayEventStore,
+	ev: RelayEvent,
+): { accepted: true } | { accepted: false; ok: boolean; reason: string } {
+	if (store.events.some((existing) => existing.id === ev.id)) {
+		// NIP-01: exact duplicate returns OK true so retries after a lost OK aren't treated as refusals.
+		return { accepted: false, ok: true, reason: "duplicate: already have this event" };
+	}
+	if (ev.kind !== 5) {
+		if (store.deletedIds.has(deletedIdKey(ev.pubkey, ev.id))) {
+			return { accepted: false, ok: false, reason: "deleted: event was deleted" };
+		}
+		const watermark = store.deletedAddressWatermarks.get(
+			addressKey(ev.pubkey, ev.kind, dTagOf(ev)),
+		);
+		if (watermark !== undefined && ev.created_at <= watermark) {
+			return { accepted: false, ok: false, reason: "deleted: event was deleted" };
+		}
+	}
+	if (isReplaceableKind(ev.kind)) {
+		for (const existing of store.events) {
+			if (existing.pubkey === ev.pubkey && existing.kind === ev.kind) {
+				if (!isNewerReplaceable(ev, existing)) {
+					return { accepted: false, ok: false, reason: "duplicate: have a newer replaceable event" };
+				}
+			}
+		}
+		for (let i = store.events.length - 1; i >= 0; i -= 1) {
+			const existing = store.events[i];
+			if (existing.pubkey === ev.pubkey && existing.kind === ev.kind) {
+				store.events.splice(i, 1);
+			}
+		}
+	}
+	if (ev.kind === 5) {
+		applyDeletion(store, ev);
+	}
+	store.events.unshift(ev);
+	return { accepted: true };
 }
 
 /** NIP-40: a relay must not serve an event past its `expiration`. Every AGX
@@ -122,7 +244,7 @@ interface RelaySubscription {
 
 function attach(
 	server: Server | TlsServer,
-	stored: RelayEvent[],
+	store: RelayEventStore,
 	subscriptions: Set<RelaySubscription>,
 	options: RelayOptions,
 ): WebSocketServer {
@@ -159,8 +281,29 @@ function attach(
 			const [verb] = msg;
 
 			if (verb === "EVENT") {
-				const ev = msg[1] as RelayEvent;
-				stored.unshift(ev);
+				const rawEvent = msg[1];
+				const rawId =
+					rawEvent &&
+					typeof rawEvent === "object" &&
+					typeof (rawEvent as Partial<RelayEvent>).id === "string"
+						? (rawEvent as RelayEvent).id
+						: "";
+				let valid = false;
+				try {
+					valid = Boolean(rawEvent && typeof rawEvent === "object" && verifyEvent(rawEvent as Event));
+				} catch {
+					valid = false;
+				}
+				if (!valid) {
+					socket.send(JSON.stringify(["OK", rawId, false, "invalid: bad event signature"]));
+					return;
+				}
+				const ev = rawEvent as RelayEvent;
+				const result = storeEvent(store, ev);
+				if (!result.accepted) {
+					socket.send(JSON.stringify(["OK", ev.id, result.ok, result.reason]));
+					return;
+				}
 				socket.send(JSON.stringify(["OK", ev.id, true, ""]));
 				options.onEvent?.(ev);
 				for (const subscription of subscriptions) {
@@ -189,7 +332,7 @@ function attach(
 				let matched = 0;
 				for (const filter of filters) {
 					const limit = filter.limit ?? 500;
-					const hits = stored
+					const hits = store.events
 						.filter((ev) => matches(filter, ev))
 						.sort((a, b) => b.created_at - a.created_at)
 						.slice(0, limit);
@@ -231,14 +374,14 @@ async function bindRelay(
 	server: Server | TlsServer,
 	port: number,
 	host: string,
-	stored: RelayEvent[],
+	store: RelayEventStore,
 	subscriptions: Set<RelaySubscription>,
 	options: RelayOptions,
 ): Promise<WebSocketServer | null> {
 	if (!(await listen(server, port, host))) {
 		return null;
 	}
-	return attach(server, stored, subscriptions, options);
+	return attach(server, store, subscriptions, options);
 }
 
 function listen(
@@ -271,7 +414,11 @@ function listen(
 export async function startRelay(
 	options: RelayOptions = {},
 ): Promise<RunningRelay> {
-	const stored: RelayEvent[] = [];
+	const store: RelayEventStore = {
+		events: [],
+		deletedIds: new Set<string>(),
+		deletedAddressWatermarks: new Map<string, number>(),
+	};
 	const subscriptions = new Set<RelaySubscription>();
 	const requested = options.port ?? 7447;
 	const addresses: string[] = [];
@@ -281,7 +428,7 @@ export async function startRelay(
 		v4,
 		requested,
 		"127.0.0.1",
-		stored,
+		store,
 		subscriptions,
 		options,
 	);
@@ -294,7 +441,7 @@ export async function startRelay(
 	addresses.push(`127.0.0.1:${port}`);
 
 	const v6 = createServer();
-	const wssV6 = await bindRelay(v6, port, "::1", stored, subscriptions, options);
+	const wssV6 = await bindRelay(v6, port, "::1", store, subscriptions, options);
 	if (wssV6) {
 		addresses.push(`[::1]:${port}`);
 	}
@@ -316,7 +463,7 @@ export async function startRelay(
 			tlsV4,
 			options.tls.port,
 			"127.0.0.1",
-			stored,
+			store,
 			subscriptions,
 			options,
 		);
@@ -341,7 +488,7 @@ export async function startRelay(
 			tlsV6,
 			tlsPort,
 			"::1",
-			stored,
+			store,
 			subscriptions,
 			options,
 		);
@@ -354,13 +501,15 @@ export async function startRelay(
 		port,
 		tlsPort,
 		addresses,
-		events: () => [...stored],
+		events: () => [...store.events],
 		byAuthor: (pubkey, kind) =>
-			stored
+			store.events
 				.filter((e) => e.pubkey === pubkey && e.kind === kind)
 				.sort((a, b) => b.created_at - a.created_at),
 		clear: () => {
-			stored.length = 0;
+			store.events.length = 0;
+			store.deletedIds.clear();
+			store.deletedAddressWatermarks.clear();
 		},
 		close: async () => {
 			// A null WebSocketServer is a listener whose bind failed — nothing to shut.

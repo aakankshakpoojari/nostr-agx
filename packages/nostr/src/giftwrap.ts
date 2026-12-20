@@ -1,5 +1,5 @@
 import { sha256 } from "@noble/hashes/sha2.js";
-import { hexToBytes } from "@noble/hashes/utils.js";
+import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import {
 	type Event,
 	finalizeEvent,
@@ -61,6 +61,72 @@ export const AGX_POW_BITS = 12;
  * pinning a CPU forever. */
 const MAX_POW_ITERATIONS = 1 << 24;
 
+/** What mining needs from SHA-256: hash the fixed start of the event once, then
+ * copy that state for every attempt. `@noble/hashes` provides it directly and
+ * {@link fromNodeHash} makes `node:crypto` look the same. */
+interface Sha256State {
+	update(data: Uint8Array): Sha256State;
+	clone(): Sha256State;
+	digest(): Uint8Array;
+}
+type NewSha256 = () => Sha256State;
+
+/** The JavaScript SHA-256 every wrap was mined with before `node:crypto` was
+ * used, and still the fallback wherever `node:crypto` is missing. */
+const nobleSha256: NewSha256 = () => sha256.create();
+
+function fromNodeHash(hash: import("node:crypto").Hash): Sha256State {
+	return {
+		update(data) {
+			hash.update(data);
+			return this;
+		},
+		clone() {
+			return fromNodeHash(hash.copy());
+		},
+		digest() {
+			return hash.digest();
+		},
+	};
+}
+
+/** Two short pieces hashed once at load time to check `node:crypto`. */
+const PROBE_START = new TextEncoder().encode("agx-pow-probe-");
+const PROBE_END = new TextEncoder().encode("end");
+
+/** `node:crypto`'s SHA-256 is native code, about ten times faster than the
+ * JavaScript one on a large body, so mining a long message does not hold up the
+ * event loop for seconds. It is loaded lazily and may be absent (a browser or
+ * edge runtime). This answers `null`, and mining uses the JavaScript hash, when
+ * `node:crypto` cannot be loaded, has no `createHash`, has SHA-256 switched off,
+ * cannot copy a hash state, or does not give the same SHA-256 as the JavaScript
+ * one. Otherwise both give the same nonce and id. */
+function loadNodeSha256(
+	importCrypto: () => Promise<unknown> = () => import("node:crypto"),
+): Promise<NewSha256 | null> {
+	return Promise.resolve()
+		.then(importCrypto)
+		.then((m) => {
+			const { createHash } = m as typeof import("node:crypto");
+			const make: NewSha256 = () => fromNodeHash(createHash("sha256"));
+			// Do here, once, exactly what mining does with the hash: hash a prefix,
+			// copy it, finish the copy. A module without createHash, with SHA-256
+			// switched off, or whose hash cannot be copied (a browser bundler's
+			// shim) throws now and is caught below, not in the middle of a wrap.
+			// An answer that differs from the JavaScript SHA-256 is not trusted.
+			const got = make().update(PROBE_START).clone().update(PROBE_END).digest();
+			const want = nobleSha256().update(PROBE_START).update(PROBE_END).digest();
+			return bytesToHex(got) === bytesToHex(want) ? make : null;
+		})
+		.catch(() => null);
+}
+
+let nodeSha256Promise: Promise<NewSha256 | null> | undefined;
+function nodeSha256(): Promise<NewSha256 | null> {
+	nodeSha256Promise ??= loadNodeSha256();
+	return nodeSha256Promise;
+}
+
 /** An AGX event before wrapping: what the recipient ends up holding. */
 export interface Rumor {
 	id: string;
@@ -108,8 +174,16 @@ export function __mineWrapForTests(
 	template: Omit<UnsignedEvent, "pubkey">,
 	pubkey: string,
 	difficulty: number,
+	newHash?: NewSha256,
 ): UnsignedEvent {
-	return mineWrap(template, pubkey, difficulty);
+	return mineWrap(template, pubkey, difficulty, newHash);
+}
+
+/** Test seam for the `node:crypto` loader, with the import replaceable. */
+export function __loadNodeSha256ForTests(
+	importCrypto?: () => Promise<unknown>,
+): Promise<NewSha256 | null> {
+	return loadNodeSha256(importCrypto);
 }
 
 /** Stand-in for the nonce while serializing. Cannot occur elsewhere in a wrap:
@@ -145,6 +219,7 @@ function mineWrap(
 	template: Omit<UnsignedEvent, "pubkey">,
 	pubkey: string,
 	difficulty: number,
+	newHash: NewSha256 = nobleSha256,
 ): UnsignedEvent {
 	const nonceTag = ["nonce", "0", String(difficulty)];
 	const unsigned: UnsignedEvent = {
@@ -169,9 +244,7 @@ function mineWrap(
 		throw new Error("NIP-13: nonce placeholder not found in serialization");
 	}
 	const encoder = new TextEncoder();
-	const prefix = sha256
-		.create()
-		.update(encoder.encode(serialized.slice(0, at)));
+	const prefix = newHash().update(encoder.encode(serialized.slice(0, at)));
 	const suffix = encoder.encode(
 		serialized.slice(at + NONCE_PLACEHOLDER.length),
 	);
@@ -230,6 +303,7 @@ export async function wrapRumor(params: {
 		nip44.getConversationKey(ephemeral, params.recipientPubkey),
 	);
 	const wrapCreatedAt = randomBackdate(params.nowSec);
+	const newHash = (await nodeSha256()) ?? nobleSha256;
 	const mined = mineWrap(
 		{
 			kind: GIFT_WRAP_KIND,
@@ -247,6 +321,7 @@ export async function wrapRumor(params: {
 		},
 		getPublicKey(ephemeral),
 		params.powBits ?? AGX_POW_BITS,
+		newHash,
 	);
 	return finalizeEvent(
 		{
