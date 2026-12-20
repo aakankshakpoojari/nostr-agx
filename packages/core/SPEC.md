@@ -88,15 +88,20 @@ its own, ordered from strongest to weakest.
   the peer did not list (in particular not to `nip44`), and **MUST** report an error that is
   distinct from other send failures. The error's text **MUST NOT** repeat strings from the peer's
   card, which anyone can publish.
-- An `encryption` field that is present but not an array of short strings (reference limits: at
-  most 16 entries of at most 64 characters each) is read as an empty list, so there is no common
-  scheme. It does not hide the card's other fields. An empty list is likewise a peer that lists no
-  scheme.
+- The list is read entry by entry. An entry that is not a short string (reference limit: at most 64
+  characters) is skipped, and the entries next to it are still read, so one entry a reader does not
+  understand never hides the schemes listed beside it. A reader keeps at most the first 16 readable
+  entries and ignores the rest, so a card lists the schemes it most wants used first and keeps the
+  list short. An `encryption` field that is present but not an array is read as an empty list, so
+  there is no common scheme. None of this hides the card's other fields. An empty list, or one with
+  no readable entry, is likewise a peer that lists no scheme.
 - A sender MAY use a cached card (reference: a 10-minute cache, shared by every transport with the
   same identity and relays), so a change to a peer's list can take up to that long to be noticed.
   A lookup in which no relay answered says nothing about the peer: it reads as legacy for that send
-  and **SHOULD NOT** be cached, so the next send asks again. An answer is cached, whether it found
-  a card or found there is none.
+  and **SHOULD NOT** be cached, so the next send asks again. An answer from at least one relay is
+  cached, whether it found a card or found there is none, except a card with no scheme in common:
+  that one **SHOULD NOT** be cached, so a peer that starts listing a scheme the sender has is sent
+  to on the next try (each refused send costs one card lookup and publishes nothing).
 - A scheme the sender lists but has no way to apply **MUST** fail the same way as no common scheme
   (it **MUST NOT** be replaced by a weaker one). In the reference implementation the scheme chosen is
   what builds the seal, and any scheme other than `nip44` is refused there until its own seal exists.

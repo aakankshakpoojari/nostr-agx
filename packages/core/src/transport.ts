@@ -263,11 +263,12 @@ export interface AgxPeerCard {
 	capabilities: string[];
 	/** Claimed (unverified) domain identity, e.g. NIP-05 `name@domain`. */
 	nip05: string | null;
-	/** The encryption schemes the card says its agent can receive, as the card
-	 * wrote them. Absent when the card has no such field, which a sender reads as
-	 * `["nip44"]`; an empty list means the card lists none, including a field
-	 * that could not be read. Peer-supplied: see "Encryption negotiation" in
-	 * SPEC.md. */
+	/** The encryption schemes the card says its agent can receive: its readable
+	 * entries (at most the first 16), in the card's order; an entry that is not
+	 * a short string is skipped. Absent when the card has no such field, which a
+	 * sender reads as `["nip44"]`; an empty list means the card lists none,
+	 * including a field that is not an array. Peer-supplied: see "Encryption
+	 * negotiation" in SPEC.md. */
 	encryption?: string[];
 	skills?: AgxAgentSkill[];
 	extensions?: AgxAgentCardExtension[];
