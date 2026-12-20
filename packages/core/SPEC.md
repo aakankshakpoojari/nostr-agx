@@ -119,7 +119,7 @@ on; callers show their own words for it and never the card's:
   shortening the message.
 - The gateway answers HTTP 409 with the error code `no_common_encryption`.
 
-Limits of this rule. These four are known and are left for later changes, starting with NOS-31,
+Limits of this rule. These six are known and are left for later changes, starting with NOS-31,
 which introduces the first scheme other than `nip44`:
 
 - A card that cannot be found reads as legacy, so a party that can keep a peer's card from a sender's
@@ -132,6 +132,16 @@ which introduces the first scheme other than `nip44`:
   card sits elsewhere reads as legacy.
 - Receipts (`3839`) are not covered and still travel as `nip44`; this rule covers messages (rumor kind
   `3838`).
+- "No card" is concluded once one relay answers with nothing while the others time out or refuse, so
+  the relay that holds the card is never heard, and that answer is cached like any other. A party
+  that can answer for one of the sender's relays and keep the rest from answering can therefore hold
+  the sender to legacy `nip44` for the cache window.
+- A relay can serve an older card that its author signed and has since replaced. The signature still
+  checks, so the sender reads the older `encryption` list, and caches it if it has a scheme in common.
+
+Both of the last two are harmless while `nip44` is the only scheme: there is no weaker scheme to be
+held to, so the worst case is a message sent as `nip44` or a refusal. They **MUST** be handled
+before a second scheme relies on this rule; a later change does that for the hybrid scheme.
 
 ## Retention (NIP-40) (normative)
 
