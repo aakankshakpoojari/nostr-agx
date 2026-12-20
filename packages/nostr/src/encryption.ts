@@ -69,3 +69,16 @@ export function chooseEncryption(
 	}
 	return common;
 }
+
+/**
+ * Whether {@link chooseEncryption} would find a scheme for this peer, as a
+ * yes/no: `false` means a send to it would be refused. The same reading of
+ * `peerList` (`undefined` is legacy `nip44`, an empty list lists nothing).
+ */
+export function hasCommonEncryption(
+	peerList: readonly string[] | undefined,
+	ours: readonly string[] = SUPPORTED_ENCRYPTION,
+): boolean {
+	const theirs = new Set(peerList ?? LEGACY_ENCRYPTION);
+	return ours.some((scheme) => theirs.has(scheme));
+}

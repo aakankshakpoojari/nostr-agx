@@ -31,6 +31,7 @@ import {
 import {
 	AgxNoCommonEncryptionError,
 	chooseEncryption,
+	hasCommonEncryption,
 	SUPPORTED_ENCRYPTION,
 } from "./encryption";
 import type { AgentCardExtension, AgentSkill } from "./typed-card";
@@ -377,7 +378,13 @@ export class NostrTransport implements AgxTransport {
 		// lookup threw) nothing was learned about the peer, and caching "no card"
 		// would hold it to the legacy scheme for the whole window. This send still
 		// reads it as legacy, as it always has; the next one asks again.
-		if (card !== null || status?.reachable === true) {
+		// Nor a card that would be refused: the refusal tells the user to ask the
+		// peer to list a scheme we send, so the next send must see it when they
+		// do. Each send to such a peer looks it up again, and publishes nothing.
+		if (
+			(card !== null || status?.reachable === true) &&
+			hasCommonEncryption(card?.encryption, SUPPORTED_ENCRYPTION)
+		) {
 			evictExpired(peerCardCache);
 			peerCardCache.set(key, {
 				value: card,
@@ -596,7 +603,8 @@ export class NostrTransport implements AgxTransport {
 		// is signed or encrypted. The card comes through a 10-minute cache that
 		// outlives the transport (the same key as the relay list's), so a peer is
 		// looked up once per window for an identity and relay set, not once per
-		// send. No card, or a card we cannot read at all, reads as legacy `nip44`,
+		// send; a card that would be refused is not kept, so it is looked up on
+		// each send. No card, or a card we cannot read at all, reads as legacy `nip44`,
 		// which is what every send did before. A peer that lists nothing we
 		// support is refused here. The scheme chosen goes on to build the seal
 		// below (`signMessageEvent`), which refuses one it has no seal for rather
