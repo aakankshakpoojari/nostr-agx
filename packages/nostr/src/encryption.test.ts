@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
 	AgxNoCommonEncryptionError,
 	chooseEncryption,
+	hasCommonEncryption,
 	LEGACY_ENCRYPTION,
 	SUPPORTED_ENCRYPTION,
 } from "./encryption";
@@ -259,5 +260,50 @@ describe("AgxNoCommonEncryptionError", () => {
 
 	it("is not a public error: its text is not meant to be handed to a requester", () => {
 		expect(isAgxPublicError(failure())).toBe(false);
+	});
+});
+
+describe("hasCommonEncryption: whether a send to this peer would be refused", () => {
+	// The same rule as `chooseEncryption`, as a yes/no, for callers that only need
+	// to know whether a peer can be sent to (the card cache, capability dispatch).
+	it("reads no list as legacy `nip44`, which can be sent", () => {
+		expect(hasCommonEncryption(undefined)).toBe(true);
+	});
+
+	it("is true when the peer lists a scheme this sender has", () => {
+		expect(hasCommonEncryption(["only-a-future-scheme", "nip44"])).toBe(true);
+	});
+
+	it("is false for an empty list", () => {
+		expect(hasCommonEncryption([])).toBe(false);
+	});
+
+	it("is false when the peer lists only schemes this sender lacks", () => {
+		expect(hasCommonEncryption(["only-a-future-scheme", "NIP-44"])).toBe(false);
+	});
+
+	it("uses the sender's list it is given", () => {
+		expect(hasCommonEncryption(["b"], ["a", "b"])).toBe(true);
+		expect(hasCommonEncryption(["c"], ["a", "b"])).toBe(false);
+	});
+
+	it("agrees with chooseEncryption on every case", () => {
+		const lists: (string[] | undefined)[] = [
+			undefined,
+			[],
+			["nip44"],
+			["x"],
+			["x", "nip44"],
+			["nip44", "nip44"],
+		];
+		for (const list of lists) {
+			let chosen = true;
+			try {
+				chooseEncryption(list);
+			} catch {
+				chosen = false;
+			}
+			expect(hasCommonEncryption(list)).toBe(chosen);
+		}
 	});
 });

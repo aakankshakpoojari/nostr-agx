@@ -254,7 +254,7 @@ describe("publishMessage: the card cache outlives a single transport", () => {
 		expect(publishToRelays).toHaveBeenCalledTimes(2);
 	});
 
-	it("keeps refusing a peer on a new transport without another lookup", async () => {
+	it("looks a refusing peer up again on a new transport", async () => {
 		resolvePeerCard.mockResolvedValue(card(["only-a-future-scheme"]));
 		const secret = generateSecretKey();
 		const first = await NostrTransport.create({
@@ -269,7 +269,26 @@ describe("publishMessage: the card cache outlives a single transport", () => {
 		expect((await first.publishMessage(PEER, { text: "one" })).ok).toBe(false);
 		expect((await second.publishMessage(PEER, { text: "two" })).ok).toBe(false);
 
-		expect(resolvePeerCard).toHaveBeenCalledOnce();
+		expect(resolvePeerCard).toHaveBeenCalledTimes(2);
+	});
+
+	it("sends on a new transport once a refused peer lists `nip44`", async () => {
+		resolvePeerCard.mockResolvedValue(card(["only-a-future-scheme"]));
+		const secret = generateSecretKey();
+		const first = await NostrTransport.create({
+			signer: localSigner(secret),
+			relays: [OURS],
+		});
+		const second = await NostrTransport.create({
+			signer: localSigner(secret),
+			relays: [OURS],
+		});
+
+		expect((await first.publishMessage(PEER, { text: "one" })).ok).toBe(false);
+		resolvePeerCard.mockResolvedValue(card(["only-a-future-scheme", "nip44"]));
+		expect((await second.publishMessage(PEER, { text: "two" })).ok).toBe(true);
+
+		expect(publishToRelays).toHaveBeenCalledOnce();
 	});
 
 	it("does not share a card between two identities", async () => {
@@ -528,6 +547,39 @@ describe("publishMessage: what is remembered about a peer's card", () => {
 
 		expect(resolvePeerCard).toHaveBeenCalledOnce();
 	});
+
+	// A card that would be refused is not remembered: the refusal tells the user
+	// to ask the peer to list `nip44`, so the next send must see it when they do.
+	it("does not remember a card that would be refused", async () => {
+		resolvePeerCard.mockResolvedValue(card(["only-a-future-scheme"]));
+		const { transport } = await setup();
+
+		expect((await transport.publishMessage(PEER, { text: "one" })).ok).toBe(false);
+
+		expect(__peerCardCacheSizeForTests()).toBe(0);
+	});
+
+	it("does not remember a card with an empty list", async () => {
+		resolvePeerCard.mockResolvedValue(card([]));
+		const { transport } = await setup();
+
+		expect((await transport.publishMessage(PEER, { text: "one" })).ok).toBe(false);
+
+		expect(__peerCardCacheSizeForTests()).toBe(0);
+	});
+
+	it("sends on the next try once a refused peer lists `nip44`", async () => {
+		resolvePeerCard.mockResolvedValue(card(["only-a-future-scheme"]));
+		const { transport } = await setup();
+		expect((await transport.publishMessage(PEER, { text: "one" })).ok).toBe(false);
+
+		resolvePeerCard.mockResolvedValue(card(["nip44"]));
+		expect((await transport.publishMessage(PEER, { text: "two" })).ok).toBe(true);
+
+		expect(publishToRelays).toHaveBeenCalledOnce();
+		// That card can be sent to, so it is remembered from here on.
+		expect(__peerCardCacheSizeForTests()).toBe(1);
+	});
 });
 
 describe("publishMessage: the card lookup and the relay-list lookup run together", () => {
@@ -648,14 +700,14 @@ describe("publishMessage: the peer's card is read through the existing card cach
 		expect(publishToRelays).toHaveBeenCalledTimes(3);
 	});
 
-	it("keeps refusing a peer from the cached card, without another lookup", async () => {
+	it("looks a refusing peer up again on each send, and keeps refusing it", async () => {
 		resolvePeerCard.mockResolvedValue(card(["only-a-future-scheme"]));
 		const { transport } = await setup();
 
 		expect((await transport.publishMessage(PEER, { text: "one" })).ok).toBe(false);
 		expect((await transport.publishMessage(PEER, { text: "two" })).ok).toBe(false);
 
-		expect(resolvePeerCard).toHaveBeenCalledOnce();
+		expect(resolvePeerCard).toHaveBeenCalledTimes(2);
 		expect(publishToRelays).not.toHaveBeenCalled();
 	});
 
