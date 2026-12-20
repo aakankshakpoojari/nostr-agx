@@ -41,15 +41,32 @@ const peerCardContentSchema = z.object({
 	nip05: z.string().max(253).nullish(),
 	capabilities: z.array(z.string().max(200)).max(64).nullish(),
 	relays: z.array(z.string().max(512)).max(MAX_PEER_RELAYS).nullish(),
-	// A list we cannot read becomes an EMPTY list, not a missing one: a card that
-	// says something we cannot parse has not told us it accepts the legacy scheme.
-	// `.catch` also keeps a bad list from failing this whole parse, so it can
-	// never hide the card's capabilities.
+	// Read entry by entry, so a later version's entry this one cannot read (an
+	// object, a long name) never hides the schemes listed next to it: an entry
+	// that is not a string of at most 64 characters is dropped, and the first 16
+	// readable entries are kept. A value that is not an array at all becomes an
+	// EMPTY list, not a missing one: a card that says something we cannot parse
+	// has not told us it accepts the legacy scheme. No field, or `null`, stays
+	// missing (legacy). The field never fails this whole parse, so it can never
+	// hide the card's capabilities.
 	encryption: z
-		.array(z.string().max(MAX_ENCRYPTION_SCHEME_CHARS))
-		.max(MAX_PEER_ENCRYPTION_SCHEMES)
-		.nullish()
-		.catch([]),
+		.unknown()
+		.optional()
+		.transform((value): string[] | null | undefined => {
+			if (value === null || value === undefined) {
+				return value;
+			}
+			if (!Array.isArray(value)) {
+				return [];
+			}
+			return value
+				.filter(
+					(entry): entry is string =>
+						typeof entry === "string" &&
+						entry.length <= MAX_ENCRYPTION_SCHEME_CHARS,
+				)
+				.slice(0, MAX_PEER_ENCRYPTION_SCHEMES);
+		}),
 });
 
 export interface AgentCard {
