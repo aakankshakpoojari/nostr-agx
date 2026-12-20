@@ -308,12 +308,13 @@ export interface RoomKeygenOptions {
  * Generate a fresh AES-256 room key (BYO encryption, generated outside Buzz)
  * and print it once. The key is shared OUT-OF-BAND — an env var, a secret
  * store, or the agent harness config — with every member that must read the
- * room, and never inside an agx message, task input or room post: there its
- * safety would be only that of NIP-44's secp256k1 key exchange, and anyone who
- * archived the gift wrap could recover it later. It is never sent to the
- * relay: the relay operator relays ciphertext and cannot read a sealed body.
- * A human who needs visibility does not get the key; an agent that holds it
- * reports onward (Slack, email, a ticket) as its output capabilities allow.
+ * room. It is never put in an agx message, task input or room post, nor
+ * pasted into a chat, ticket or log. The one command that sends it is
+ * `agx room share`, which seals it to the members you name over the encrypted
+ * 1:1 transport. It is never sent to the relay: the relay operator relays
+ * ciphertext and cannot read a sealed body. A human who needs visibility does
+ * not get the key; an agent that holds it reports onward (Slack, email, a
+ * ticket) as its output capabilities allow.
  */
 export function roomKeygenCommand(_options: RoomKeygenOptions = {}): void {
 	const key = encodeRoomKey(generateRoomKey());
@@ -329,7 +330,7 @@ export function roomKeygenCommand(_options: RoomKeygenOptions = {}): void {
 	// the JSON) stays exactly as it was. It never repeats the key.
 	if (!isJsonMode()) {
 		notice(
-			"Never put this key in an agx message, task input or room post. Share it through a secret store, an environment variable or another out-of-band channel.",
+			"Never put this key in an agx message, task input or room post. Share it through a secret store, an environment variable or another out-of-band channel. The exception is `agx room share`, which seals the key to the members you name.",
 		);
 	}
 }
