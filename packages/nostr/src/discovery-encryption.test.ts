@@ -1,6 +1,7 @@
 import type { Event } from "nostr-tools";
 import { describe, expect, it } from "vitest";
 import { buildCard, parsePeerCard } from "./discovery";
+import { AgxNoCommonEncryptionError, chooseEncryption } from "./encryption";
 import { CARD_KIND } from "./kinds";
 
 // NOS-30: a sender can only choose a scheme from the peer's card if reading the
@@ -83,10 +84,6 @@ describe("parsePeerCard: an unreadable encryption list", () => {
 		["a bare string", "nip44"],
 		["a number", 44],
 		["an object", { nip44: true }],
-		["a list with a non-string in it", ["nip44", 7]],
-		["a list with a null in it", ["nip44", null]],
-		["a list with a scheme over 64 characters", ["x".repeat(65), "nip44"]],
-		["a list with more than 16 schemes", Array.from({ length: 17 }, (_, i) => `s${i}`)],
 	];
 
 	for (const [name, value] of unreadable) {
@@ -103,4 +100,73 @@ describe("parsePeerCard: an unreadable encryption list", () => {
 			expect(card).toHaveProperty("encryption", []);
 		});
 	}
+});
+
+describe("parsePeerCard: a list with bad entries in it", () => {
+	// A bad entry is dropped on its own; the good entries next to it are kept, so
+	// one entry this version cannot read never turns a list into "lists nothing".
+	const sixteen = Array.from({ length: 16 }, (_, i) => `s${i}`);
+	const withBadEntries: [string, unknown[], string[]][] = [
+		["a list with a non-string in it", ["nip44", 7], ["nip44"]],
+		["a list with a null in it", ["nip44", null], ["nip44"]],
+		["a list with a scheme over 64 characters", ["x".repeat(65), "nip44"], ["nip44"]],
+		[
+			"a list with more than 16 schemes",
+			Array.from({ length: 17 }, (_, i) => `s${i}`),
+			sixteen,
+		],
+	];
+
+	for (const [name, value, kept] of withBadEntries) {
+		it(`keeps the rest of the card and the readable entries of ${name}`, () => {
+			const card = parsePeerCard(cardEvent({ ...BASE, encryption: value }));
+			expect(card).toMatchObject({
+				displayName: "Acme",
+				capabilities: ["invoice.review"],
+				nip05: "acme@example.com",
+			});
+			expect(card).toHaveProperty("encryption", kept);
+		});
+	}
+
+	it("drops every kind of bad entry and keeps the good ones in the card's order", () => {
+		const card = parsePeerCard(
+			cardEvent({
+				...BASE,
+				encryption: [{ nip44: true }, "a", 7, null, "x".repeat(65), ["nip44"], "b", true],
+			}),
+		);
+		expect(card?.encryption).toEqual(["a", "b"]);
+	});
+
+	it("reads a list of only bad entries as listing nothing", () => {
+		const card = parsePeerCard(cardEvent({ ...BASE, encryption: [7, null, {}] }));
+		expect(card).toHaveProperty("encryption", []);
+	});
+
+	it("keeps the first 16 READABLE entries: bad ones do not use up the 16", () => {
+		const list: unknown[] = [7, null, "x".repeat(65), ...Array.from({ length: 20 }, (_, i) => `s${i}`)];
+		const card = parsePeerCard(cardEvent({ ...BASE, encryption: list }));
+		expect(card?.encryption).toEqual(sixteen);
+	});
+
+	it("still sends `nip44` to a card with one bad entry next to `nip44`", () => {
+		const card = parsePeerCard(
+			cardEvent({ ...BASE, encryption: [{ future: "object-entry" }, "nip44"] }),
+		);
+		expect(chooseEncryption(card?.encryption)).toBe("nip44");
+	});
+
+	it("still sends `nip44` to a 17-entry list that has `nip44` among the first 16", () => {
+		const list = Array.from({ length: 17 }, (_, i) => (i === 4 ? "nip44" : `s${i}`));
+		const card = parsePeerCard(cardEvent({ ...BASE, encryption: list }));
+		expect(chooseEncryption(card?.encryption)).toBe("nip44");
+	});
+
+	it("still refuses a card whose list is not an array", () => {
+		const card = parsePeerCard(cardEvent({ ...BASE, encryption: "nip44" }));
+		expect(() => chooseEncryption(card?.encryption)).toThrow(
+			AgxNoCommonEncryptionError,
+		);
+	});
 });
