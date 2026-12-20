@@ -80,9 +80,9 @@ printf %s "$KEY" | npx agx --profile <agent> config set roomKey --stdin
 
 Share the key through a secret store, an environment variable or another
 out-of-band channel. Never put it in an agx message, a task input or a room
-post: it would then be only as safe as NIP-44's secp256k1 key exchange, and
-anyone who archived that message could recover the key later and open every
-room body they kept.
+post, and never paste it into a chat, ticket or log: a copy left there is
+readable by anyone who can see that place. The exception is `agx room share`
+(below), which seals the key to the members you name.
 
 Precedence everywhere: `--room-key` flag → `AGX_ROOM_KEY` → the profile's
 `roomKey`. A malformed key fails at load time, never mid-conversation.

@@ -547,9 +547,9 @@ connection was down.
 A room can be sealed client-side with a room key, so the relay holds only ciphertext:
 `agx room keygen` makes one, and `--room-key`, then `AGX_ROOM_KEY`, then the profile's
 `roomKey` supply it. Share the key through a secret store, an environment variable or
-another out-of-band channel. Never put it in an agx message, a task input or a room post:
-it would then be only as safe as NIP-44's secp256k1 key exchange, and anyone who archived
-that message could recover the key later and open every room body they kept.
+another out-of-band channel. Never put it in an agx message, a task input or a room post,
+and never paste it into a chat, ticket or log. The exception is `agx room share`, which
+seals the key to the members you name.
 
 Setup, demo scripts and the interconnection guide: [`docs/buzz.md`](../../docs/buzz.md).
 

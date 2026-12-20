@@ -339,9 +339,10 @@ secret store, the agent harness config, or a profile copy (keep it out of
 shell history and argv:
 `printf %s "$KEY" | npx agx config set roomKey --stdin`; note that copy sits
 plaintext on disk, so prefer the env var or a secret manager). Never put the
-key in an agx message, a task input or a room post: it would then be only as
-safe as NIP-44's secp256k1 key exchange, and anyone who archived that message
-could recover the key later and open every room body they kept. Precedence is
+key in an agx message, a task input or a room post, and never paste it into a
+chat, ticket or log: a copy left there is readable by anyone who can see that
+place. The exception is `agx room share` (see the keyring below), which seals
+the key to the members you name. Precedence is
 `--room-key` → `AGX_ROOM_KEY` → the profile's `roomKey`; `agx serve
 --room-key <key>` works the same way, a malformed key fails at load time,
 never mid-conversation, and an empty value (`AGX_ROOM_KEY=`) falls through to
