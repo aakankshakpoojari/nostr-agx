@@ -1,3 +1,4 @@
+import { GIFT_WRAP_KIND } from "./kinds";
 import {
 	type AgxIncomingMessage,
 	type AgxIncomingReceipt,
@@ -191,6 +192,12 @@ export class NostrTransport implements AgxTransport {
 	private proxyReleased = false;
 	private onMessageHandlers = new Set<(msg: AgxIncomingMessage) => void | Promise<void>>();
 	private onReceiptHandlers = new Set<(receipt: AgxIncomingReceipt) => void | Promise<void>>();
+	/**
+	 * Host-level gift-wrap rumors (rumors that open for us but do not route as
+	 * a message or receipt). The transport is agnostic of what they mean — the
+	 * handler decides and may claim them.
+	 */
+	private onGiftWrapHandlers = new Set<(unwrapped: UnwrappedRumor) => boolean | Promise<boolean>>();
 	private messageListenerOptions = new Map<
 		(msg: AgxIncomingMessage) => void | Promise<void>,
 		AgxTransportListenerOptions | undefined
@@ -940,7 +947,7 @@ export class NostrTransport implements AgxTransport {
 			}
 			const opened = openMessageRumor(unwrapped);
 			if (opened) {
-				messages.push({
+				messages.push({					
 					from: opened.senderPubkey,
 					eventId: opened.eventId,
 					transportId: event.id,
@@ -958,6 +965,17 @@ export class NostrTransport implements AgxTransport {
 					...(opened.evidence ? { evidence: opened.evidence } : {}),
 				});
 			} else {
+				// Not a message: an unrouted gift-wrap rumor. A registered host
+				// handler may claim it (a host-level rumor type); unclaimed, it
+				// is counted malformed and discarded exactly as before. A
+				// CLAIMED wrap is also recorded in `discarded` — the host's
+				// seen-store then skips it on the next poll, so a claimed share
+				// is decided ONCE, not re-opened every poll for as long as the
+				// two-day wrap window covers it.
+				if (await this.fireGiftWrap(unwrapped)) {
+					discarded.push(event.id);
+					continue;
+				}
 				malformed += 1;
 				discarded.push(event.id);
 			}
@@ -1079,8 +1097,45 @@ export class NostrTransport implements AgxTransport {
 		return { ok: a.ok && b.ok };
 	}
 
-	async start(): Promise<void> {
-		if (this.started) {
+	/**
+	 * Publish an already-wrapped event (a NIP-59 gift wrap built by the host —
+	 * a room-key share, for instance) to the recipient's advertised relays ∪
+	 * ours. This is the transport's publish path without the message/rumor
+	 * layer: the caller owns the rumor, the seal and the wrap.
+	 */
+	async publishGiftWrap(
+		to: string,
+		wrap: Event,
+	): Promise<{ ok: boolean; eventId: string; accepted: number; total: number; errors: string[] }> {
+		const recipient = normalizePubkey(to);
+		if (!recipient) {
+			throw new Error(`Invalid recipient identity: "${to}"`);
+		}
+		if (wrap.kind !== GIFT_WRAP_KIND) {
+			throw new Error(`publishGiftWrap carries a kind-1059 wrap; got kind ${wrap.kind}`);
+		}
+		// NIP-65: route to the recipient's relays ∪ ours (best-effort, cached) —
+		// the same targets a message takes, because the recipient polls their
+		// own set.
+		const { relays: peerRelays } = await this.cachedPeerRelays(recipient);
+		const targets = Array.from(new Set([...this.relays, ...peerRelays]));
+		const published = await publishToRelays(
+			targets,
+			wrap,
+			this.signer,
+			this.ws,
+			(url) => this.webSocketForRelay(url),
+		);
+		return {
+			ok: published.ok,
+			eventId: wrap.id,
+			accepted: published.accepted,
+			total: published.total,
+			errors: published.errors ?? [],
+		};
+	}
+
+	async start(): Promise<void> {		if (this.started) {
 			return;
 		}
 		if (this.proxyReleased) {
@@ -1111,6 +1166,7 @@ export class NostrTransport implements AgxTransport {
 			pubkey: this.publicKey,
 			logger: this.logger,
 			ws: this.ws,
+			onGiftWrapRumor: (unwrapped) => this.fireGiftWrap(unwrapped),
 			isKnown: async (transportIds) => {
 				const registrations = [
 					...this.messageListenerOptions.values(),
@@ -1234,5 +1290,32 @@ export class NostrTransport implements AgxTransport {
 			this.onReceiptHandlers.delete(handler);
 			this.receiptListenerOptions.delete(handler);
 		};
+	}
+
+	/**
+	 * Listen to gift-wrap RUMORS that open for this identity but do not route
+	 * as a message or a receipt — live (a started transport's subscription)
+	 * and on `poll()`. The transport is agnostic of what such a rumor means;
+	 * the handler decides. Return `true` to CLAIM it: it is then neither
+	 * counted malformed nor discarded, and re-delivery (the two-day wrap
+	 * window re-covers on every poll, a reconnect re-subscribes) is the
+	 * handler's dedupe. Without any handler, unrouted wraps are accounted
+	 * exactly as before.
+	 */
+	onGiftWrap(
+		handler: (unwrapped: UnwrappedRumor) => boolean | Promise<boolean>,
+	): Unsubscribe {
+		this.onGiftWrapHandlers.add(handler);
+		return () => {
+			this.onGiftWrapHandlers.delete(handler);
+		};
+	}
+
+	private async fireGiftWrap(unwrapped: UnwrappedRumor): Promise<boolean> {
+		if (this.onGiftWrapHandlers.size === 0) {
+			return false;
+		}
+		const verdicts = await Promise.all(Array.from(this.onGiftWrapHandlers, (handler) => handler(unwrapped)));
+		return verdicts.some(Boolean);
 	}
 }

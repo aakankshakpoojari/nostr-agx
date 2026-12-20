@@ -1,8 +1,11 @@
 import type { AgxLogger } from "@nostr-agx/core";
-import { type AgxSigner } from "@nostr-agx/nostr";
+import { type AgxSigner, type UnwrappedRumor } from "@nostr-agx/nostr";
 import { type Event, type EventTemplate, type Filter, getEventHash, verifyEvent } from "nostr-tools";
 import WebSocket from "ws";
 import type { RoomCipher } from "./cipher.js";
+import { decodeRoomKey } from "./cipher.js";
+import { openKeyShareRumor } from "./key-share.js";
+import { RoomKeyring, roomKeyringFromEntries } from "./keyring.js";
 import { attestationAuthTag, type OwnerAttestation } from "./owner-attestation.js";
 
 /**
@@ -100,6 +103,79 @@ export interface BuzzClientOptions {
 	 * no per-agent admission at the relay, room staffing governs the rest.
 	 * Reused on every (re)connect. */
 	ownerAttestation?: OwnerAttestation;
+	/**
+	 * Per-room key-share ingestion over the host's 1:1 transport (AGX room
+	 * collaboration). The transport is injected, and stays agnostic: it only
+	 * reports every gift-wrap rumor that opened for this identity but did not
+	 * route as a message or a receipt (`NostrTransport.onGiftWrap`); THIS
+	 * client owns the format and the policy — recognize the key share, refuse
+	 * senders outside the allowlist, arm the key live, and hand the decision
+	 * to the host for durable storage. Sealed with `seed`, the client also
+	 * replaces `roomCipher` with its own live {@link RoomKeyring}, so an
+	 * imported (or rotated) key takes effect on the next body without a
+	 * reconnect.
+	 */
+	giftWraps?: {
+		/** The injected transport — anything with the transport's generic
+		 * `onGiftWrap(handler)` hook. */
+		source: GiftWrapSource;
+		/** Hex pubkeys whose key shares THIS client accepts (default-deny). */
+		allowlist: string[];
+		/**
+		 * Per-room authority, on top of `allowlist`: which senders may set a
+		 * room's key at all. A key is the room ADMIN's to give — an ordinary
+		 * allowlisted peer must never be able to re-key a room it does not
+		 * administer (a key arriving from anyone else would make every later
+		 * body unreadable to the room's real members). Return false to refuse
+		 * the share — claimed, never armed, never stored. When omitted, the
+		 * flat allowlist governs every room.
+		 */
+		canReceive?: (share: { from: string; room: string }) => boolean;
+		/** The room THIS client serves (its `h`) — sealing and opening for it
+		 * is the client's own job, so the live keyring takes over the cipher
+		 * only once it holds a key for this room. A share for ANY OTHER room
+		 * is stored in the keyring without disturbing this client's sealing. */
+		room?: string;
+		/** This client's existing per-room keys, room id → hex/base64 — the
+		 * seed the live keyring starts from. */
+		seed?: Record<string, string>;
+		/** Each room's retired (outgoing) keys, room id → keys — armed for
+		 * decryption only, so a re-delivered share of a rotation's OLD key is
+		 * recognized as retired and dropped, whichever order a replay picks. */
+		retired?: Record<string, string[]>;
+		/** Each room's last accepted share, room id → the share rumor's mint
+		 * time (seconds). A share minted BEFORE the recorded one for its room
+		 * is stale — replay order is not trusted — and is dropped. */
+		sharedAt?: Record<string, number>;
+		/** A share was decided on: accepted (`changed` = the room's seal key
+		 * actually changed) or refused. The HOST persists; key material stays
+		 * out of the callback unless the host asks for it. */
+		onShare?: (decision: {
+			accepted: boolean;
+			changed: boolean;
+			from: string;
+			room: string;
+			/** 64-hex — what was accepted (refusals carry no key). */
+			key?: string;
+			wrapId: string;
+			/** The share rumor's mint time, when the transport carried it. */
+			at?: number;
+			reason?: string;
+		}) => void | Promise<void>;
+	};
+}
+
+/** A synchronous or asynchronous unsubscribe, as the transport's
+ * `onGiftWrap` hook returns. */
+export type Unsubscribe = () => void;
+
+/** The transport-side hook a key-share-ingesting client needs: the host's
+ * 1:1 transport (`NostrTransport`) implements it with `onGiftWrap`. Kept as a
+ * structural interface — the Buzz client does not import the transport. */
+export interface GiftWrapSource {
+	onGiftWrap(
+		handler: (unwrapped: UnwrappedRumor) => boolean | Promise<boolean>,
+	): Unsubscribe | Promise<Unsubscribe>;
 }
 
 type SocketLike = {
@@ -212,7 +288,8 @@ export class BuzzClient {
 	readonly url: string;
 	/** The room cipher, when this client was built with one. Read by the room
 	 * layer (`room.ts`); see {@link BuzzClientOptions.roomCipher}. */
-	readonly roomCipher: RoomCipher | undefined;
+	/** The room's cipher, swappable live (see {@link setRoomCipher}). */
+	roomCipher: RoomCipher | undefined;
 	/** The signer's hex pubkey, when provided (see BuzzClientOptions.pubkey). */
 	readonly pubkey: string | undefined;
 	private readonly signer: AgxSigner;
@@ -245,9 +322,41 @@ export class BuzzClient {
 	private reconnectAttempts = 0;
 	private reconnectTimer: NodeJS.Timeout | null = null;
 
+	/** The live keyring behind gift-wrap ingestion (`giftWraps` option). */
+	private keyring?: RoomKeyring;
+	private giftWraps?: BuzzClientOptions["giftWraps"];
+	private giftWrapUnsubscribe?: Unsubscribe | Promise<Unsubscribe>;
+	/** Per room: the mint time of the newest share accepted for it — an older
+	 * share arriving later (a replay re-covering a rotation) is stale and is
+	 * dropped. Seeded from the host's persisted record, so the guard survives
+	 * a restart; advanced on every accepted share. */
+	private readonly sharedAt = new Map<string, number>();
+
 	constructor(options: BuzzClientOptions) {
 		this.url = options.url;
-		this.roomCipher = options.roomCipher;
+		if (options.giftWraps) {
+			// Key-share ingestion owns the cipher: a live RoomKeyring seeded with
+			// the host's per-room keys AND its retired ones, so an imported (or
+			// rotated) key arms itself — set() retains the outgoing key for
+			// decryption — every later body seals under the current key, and a
+			// replayed OLD share is recognized as retired instead of re-arming.
+			// The keyring takes over the cipher only when it can serve THIS
+			// client's room: a share for another room is filed without stealing
+			// the seal from a room the host armed by other means.
+			this.keyring = roomKeyringFromEntries(options.giftWraps.seed ?? {}, options.giftWraps.retired);
+			this.roomCipher =
+				options.giftWraps.room === undefined || this.keyring.canDecrypt(options.giftWraps.room)
+					? this.keyring.size > 0
+						? this.keyring
+						: options.roomCipher
+					: options.roomCipher;
+			for (const [h, at] of Object.entries(options.giftWraps.sharedAt ?? {})) {
+				this.sharedAt.set(h, at);
+			}
+			this.giftWraps = options.giftWraps;
+		} else {
+			this.roomCipher = options.roomCipher;
+		}
 		this.pubkey = options.pubkey;
 		this.ownerAttestation = options.ownerAttestation;
 		this.signer = options.signer;
@@ -255,6 +364,122 @@ export class BuzzClient {
 		this.wsImpl = options.wsImpl ?? WebSocket;
 		this.ca = options.ca;
 		this.reconnectEnabled = options.reconnect !== false;
+		if (this.giftWraps) {
+			// Registered for the lifetime of the client: the injected transport
+			// reports every unrouted gift-wrap rumor; this client recognizes the
+			// key shares among them and claims them (the transport neither
+			// counts nor discards a claimed rumor).
+			this.giftWrapUnsubscribe = this.giftWraps.source.onGiftWrap((unwrapped) =>
+				this.onGiftWrapRumor(unwrapped),
+			);
+		}
+	}
+
+	/** One unrouted gift-wrap rumor from the injected transport. Returns true
+	 * (claims the rumor) when it was a key share — decided or refused. */
+	private async onGiftWrapRumor(unwrapped: UnwrappedRumor): Promise<boolean> {
+		const share = openKeyShareRumor(unwrapped);
+		if (!share || !this.giftWraps) {
+			return false;
+		}
+		const { allowlist, onShare } = this.giftWraps;
+		const refused = async (reason: string): Promise<void> => {
+			// Claimed and refused: this wrap is ours to decide on, and the
+			// decision is final — the host hears the refusal, never the key.
+			await onShare?.({
+				accepted: false,
+				changed: false,
+				from: share.from,
+				room: share.room,
+				wrapId: share.wrapId,
+				reason,
+			});
+		};
+		if (!allowlist.includes(share.from)) {
+			await refused(
+				`key share from a peer not on this client's allowlist (${share.from.slice(0, 8)}…) — dropped, never stored`,
+			);
+			return true;
+		}
+		// Room authority: a key is the room ADMIN's to give, not any allowed
+		// peer's. An ordinary member who could re-key a room would make every
+		// later body unreadable to its real members — the host says who may.
+		if (this.giftWraps.canReceive && !this.giftWraps.canReceive({ from: share.from, room: share.room })) {
+			await refused(
+				`key share for room ${share.room.slice(0, 8)} from ${share.from.slice(0, 8)}… is not this room's recorded key admin — dropped, never stored`,
+			);
+			return true;
+		}
+		let key: Uint8Array;
+		try {
+			key = decodeRoomKey(share.key);
+		} catch {
+			await refused("the share did not carry a valid room key");
+			return true;
+		}
+		// Replay order is not trusted: a share minted BEFORE the newest one
+		// this room already accepted (in this run, or before a restart per the
+		// host's record) is stale and must not re-arm over the current key.
+		const at = share.at;
+		if (at !== undefined) {
+			const newest = this.sharedAt.get(share.room);
+			if (newest !== undefined && at < newest) {
+				await refused(
+					`stale key share for room ${share.room.slice(0, 8)} (minted before the share already accepted) — dropped`,
+				);
+				return true;
+			}
+		}
+		// A stale re-delivery — an old share arriving again AFTER a rotation
+		// (nothing marks a live-claimed wrap seen across reconnects) — must
+		// not re-arm the retired key over the current one. It is acknowledged
+		// (claimed, already-armed) and dropped.
+		if (this.keyring?.isRetired(share.room, key)) {
+			if (at !== undefined) {
+				this.sharedAt.set(share.room, Math.max(at, this.sharedAt.get(share.room) ?? 0));
+			}
+			await onShare?.({
+				accepted: true,
+				changed: false,
+				from: share.from,
+				room: share.room,
+				key: share.key,
+				wrapId: share.wrapId,
+				at,
+			});
+			return true;
+		}
+		const changed = this.keyring?.set(share.room, key) ?? false;
+		// The keyring takes over the cipher only when it can serve THIS
+		// client's room: a share for another room is filed without stealing
+		// the seal from a room the host armed by other means.
+		if (this.keyring && (this.giftWraps.room === undefined || this.keyring.canDecrypt(this.giftWraps.room))) {
+			this.roomCipher = this.keyring;
+		}
+		if (at !== undefined) {
+			this.sharedAt.set(share.room, Math.max(at, this.sharedAt.get(share.room) ?? 0));
+		}
+		await onShare?.({
+			accepted: true,
+			changed,
+			from: share.from,
+			room: share.room,
+			key: share.key,
+			wrapId: share.wrapId,
+			at,
+		});
+		return true;
+	}
+
+	/**
+	 * Swap the room cipher on a LIVE client — how a key rotation or a freshly
+	 * imported key share takes effect without reconnecting. The next body this
+	 * client seals or opens uses the new cipher; nothing in flight changes.
+	 * `undefined` disarms sealing (the room runs unsealed, warned at the room
+	 * layer).
+	 */
+	setRoomCipher(cipher: RoomCipher | undefined): void {
+		this.roomCipher = cipher;
 	}
 
 	/** Whether the current connection has answered the relay's challenge. */
@@ -631,6 +856,13 @@ export class BuzzClient {
 	/** Close the socket and stop reconnecting. Subscriptions are forgotten. */
 	close(): void {
 		this.closedByUser = true;
+		const unsubscribe = this.giftWrapUnsubscribe;
+		this.giftWrapUnsubscribe = undefined;
+		if (typeof unsubscribe === "function") {
+			unsubscribe();
+		} else {
+			void unsubscribe?.then((off) => off()).catch(() => undefined);
+		}
 		if (this.reconnectTimer) {
 			clearTimeout(this.reconnectTimer);
 			this.reconnectTimer = null;

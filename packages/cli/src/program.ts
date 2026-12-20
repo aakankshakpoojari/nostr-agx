@@ -48,10 +48,15 @@ import { relayCommand } from "./commands/relay.js";
 import {
 	roomCloseCommand,
 	roomCreateCommand,
+	roomForgetCommand,
 	roomKeygenCommand,
 	roomAttestCommand,
+	roomKeysListCommand,
 	roomListCommand,
 	roomPostCommand,
+	roomReceiveCommand,
+	roomRotateCommand,
+	roomShareCommand,
 	roomStaffCommand,
 } from "./commands/room.js";
 import {
@@ -645,7 +650,7 @@ export function buildProgram(): Command {
 		)
 		.option(
 			"--max-auto-depth <n>",
-			"stop auto-replying once a conversation reaches this automated-reply depth",
+			"stop auto-replying once a conversation reaches this automated-reply depth (0-255; 0 never auto-replies to a direct message)",
 			"4",
 		)
 		.option("--reply-text <text>", "fixed reply body")
@@ -907,6 +912,38 @@ export function buildProgram(): Command {
 			"generate a fresh AES-256 room key (client-side encryption the relay cannot read); share it out-of-band with the room's members only",
 		)
 		.action((options) => roomKeygenCommand(withGlobals(options)));
+	room
+		.command("share <channelId> <recipients...>")
+		.description(
+			"deliver this room's key to named members over the encrypted 1:1 transport (gift wrap) — only the room's members receive it; the relay never sees the key",
+		)
+		.option("--key-stdin", "read the key from stdin (never argv): printf %s \"$KEY\" | agx room share … --key-stdin")
+		.option("-v, --verbose", "log transport activity")
+		.action((channelId, recipients, options) => roomShareCommand(channelId, recipients, withGlobals(options)));
+	room
+		.command("rotate <channelId> [recipients...]")
+		.description(
+			"make a new key for the room and share it with the members you name (a member was removed — name everyone who keeps access); old sealed bodies stay readable under the retired key",
+		)
+		.option("--key-stdin", "read the NEW key from stdin instead of generating one")
+		.option("-v, --verbose", "log transport activity")
+		.action((channelId, recipients, options) => roomRotateCommand(channelId, recipients ?? [], withGlobals(options)));
+	room
+		.command("forget <channelId>")
+		.description("drop this room's key from the profile's keyring — for a meeting that has ended")
+		.action((channelId, options) => roomForgetCommand(channelId, withGlobals(options)));
+	room
+		.command("keys")
+		.description("list the rooms this profile's keyring holds — room ids only, never key material")
+		.action((options) => roomKeysListCommand(withGlobals(options)));
+	room
+		.command("receive")
+		.description(
+			"poll the 1:1 inbox for room keys shared to this profile and import them into the per-room keyring (only from allowlisted peers)",
+		)
+		.option("--wait <seconds>", "kept for compatibility; one poll pass covers the two-day wrap window", "20")
+		.option("-v, --verbose", "log transport activity")
+		.action((options) => roomReceiveCommand(withGlobals(options)));
 	room
 		.command("attest")
 		.description(

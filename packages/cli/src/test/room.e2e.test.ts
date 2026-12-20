@@ -362,10 +362,86 @@ describe.skipIf(!existsSync(AGX))("room lifecycle e2e", () => {
 		expect(authTag![2]).toBe(att.conditions);
 		expect(authTag![3]).toBe(att.attestation);
 
+		// A `kind=9` grant WITHOUT a `created_at<` clause has no expiry at all —
+		// the human line must say so, not print an epoch-zero date. Re-minted
+		// AFTER the connect above, so the AUTH event still carries the default.
+		const unbounded = await agx("--profile", agent, "room", "attest", "--owner", owner, "--conditions", "kind=9");
+		expect(unbounded.code, unbounded.stderr).toBe(0);
+		expect(unbounded.stdout).toContain("no created_at< bound");
+		expect(unbounded.stdout).not.toContain("1970-01-01");
+
 		const post = relay
 			.storedEvents()
 			.filter((e) => e.kind === 9 && e.tags.some((t) => t[0] === "h" && t[1] === roomId))
 			.at(-1)!;
 		expect(post.pubkey).not.toBe(att.owner);
 	}, 30_000);
+	it("two rooms, two keys: the keyring picks by room id", async () => {
+		const owner = "e2e-ring-owner";
+		await newAgentProfile(owner);
+		const keyA = encodeRoomKey(generateRoomKey());
+		const keyB = encodeRoomKey(generateRoomKey());
+
+		const createdA = await agx("--profile", owner, "--json", "room", "create", "t-ring-a", "--topic", "acme");
+		const createdB = await agx("--profile", owner, "--json", "room", "create", "t-ring-b", "--topic", "otherco");
+		expect(createdA.code, createdA.stderr).toBe(0);
+		expect(createdB.code, createdB.stderr).toBe(0);
+		const roomA = (JSON.parse(createdA.stdout) as { roomId: string }).roomId;
+		const roomB = (JSON.parse(createdB.stdout) as { roomId: string }).roomId;
+
+		// The per-room keyring (what `room receive` / `room rotate` write): two
+		// meetings, two keys, one profile. A shared deployment key would hand
+		// otherco every acme room — the point of the per-room keyring.
+		const set = await agx(
+			"--profile",
+			owner,
+			"config",
+			"set",
+			"roomKeys",
+			JSON.stringify({ [roomA]: keyA, [roomB]: keyB }),
+		);
+		expect(set.code, set.stderr).toBe(0);
+
+		const postedA = await agx("--profile", owner, "room", "post", roomA, "acme discusses acme things", "--status", "working");
+		const postedB = await agx("--profile", owner, "room", "post", roomB, "otherco discusses otherco things", "--status", "working");
+		expect(postedA.code, postedA.stderr).toBe(0);
+		expect(postedB.code, postedB.stderr).toBe(0);
+
+		// The relay holds ciphertext for both rooms — and each room's body
+		// opens ONLY under that room's key.
+		const storedA = relay.storedEvents().filter((e) => e.kind === 9 && e.tags.some((t) => t[0] === "h" && t[1] === roomA));
+		const storedB = relay.storedEvents().filter((e) => e.kind === 9 && e.tags.some((t) => t[0] === "h" && t[1] === roomB));
+		expect(storedA).toHaveLength(1);
+		expect(storedB).toHaveLength(1);
+		expect(openStored(aesRoomCipher(decodeRoomKey(keyA)), storedA[0]!)).toBe("acme discusses acme things");
+		expect(openStored(aesRoomCipher(decodeRoomKey(keyB)), storedB[0]!)).toBe("otherco discusses otherco things");
+		// The cross key opens neither: acme's body is unreadable to otherco.
+		expect(() => openStored(aesRoomCipher(decodeRoomKey(keyB)), storedA[0]!)).toThrow();
+		expect(() => openStored(aesRoomCipher(decodeRoomKey(keyA)), storedB[0]!)).toThrow();
+
+		// `room keys` lists both rooms and prints no key material.
+		const listed = await agx("--profile", owner, "--json", "room", "keys");
+		expect(listed.code, listed.stderr).toBe(0);
+		const ring = JSON.parse(listed.stdout) as { rooms: { roomId: string; sealed: boolean }[] };
+		expect(ring.rooms.map((r) => r.roomId).sort()).toEqual([roomA, roomB].sort());
+		expect(listed.stdout).not.toContain(keyA);
+		expect(listed.stdout).not.toContain(keyB);
+
+		// `room forget` drops one meeting's key without touching the other.
+		const forgotten = await agx("--profile", owner, "--json", "room", "forget", roomA);
+		expect(forgotten.code, forgotten.stderr).toBe(0);
+		const after = await agx("--profile", owner, "--json", "room", "keys");
+		const afterRing = JSON.parse(after.stdout) as { rooms: { roomId: string }[] };
+		expect(afterRing.rooms.map((r) => r.roomId)).toEqual([roomB]);
+		// …and a post to the forgotten room now runs UNSEALED (its body is
+		// plaintext on the relay — visible, and safe to sweep for).
+		const plainPost = await agx("--profile", owner, "room", "post", roomA, "key forgotten, unsealed again");
+		expect(plainPost.code, plainPost.stderr).toBe(0);
+		const plain = relay
+			.storedEvents()
+			.filter((e) => e.kind === 9 && e.tags.some((t) => t[0] === "h" && t[1] === roomA))
+			.at(-1)!;
+		expect(plain.content.startsWith(ROOM_SEAL_PREFIX)).toBe(false);
+	}, 30_000);
 });
+

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { mintOwnerAttestation } from "@nostr-agx/buzz";
 import { getProfile, loadConfig, resolveProfileName, saveProfile } from "../lib/config.js";
 import { getCredential } from "../lib/credentials.js";
 import { createIdentity } from "../lib/identity.js";
@@ -110,6 +111,34 @@ describe("agx config set roomKey", () => {
 		expect(cleared.code).toBe(0);
 		const show = await agx("config", "show", "--json");
 		expect((jsonDocuments(show.stdout)[0] as Record<string, any>).roomKey).toBeNull();
+	});
+});
+
+describe("agx config set roomAttestation", () => {
+	const OWNER_SECRET = "22".repeat(32);
+	function identityPubkey(): string {
+		return JSON.parse(readFileSync(join(box.home, "profiles", "default", "identity.json"), "utf8")).publicKey;
+	}
+
+	it("verifies the owner's signature against THIS profile's key at set time (exit 2 on a mismatch)", async () => {
+		expect((await agx("identity", "new")).code).toBe(0);
+		// Well-formed but minted for another agent key: shape alone would pass.
+		const wrong = mintOwnerAttestation("33".repeat(32), OWNER_SECRET, "kind=9");
+		const set = await agx("config", "set", "roomAttestation", JSON.stringify(wrong));
+		expect(set.code).toBe(2);
+		expect(set.stderr).toContain("does not verify");
+		// Nothing is stored on a refused value.
+		expect(loadConfig().profiles.default?.roomAttestation ?? null).toBeNull();
+		// Minted for this profile's own key: stored.
+		const good = mintOwnerAttestation(identityPubkey(), OWNER_SECRET, "kind=9");
+		const okRun = await agx("config", "set", "roomAttestation", JSON.stringify(good));
+		expect(okRun.code, okRun.stderr).toBe(0);
+		expect(loadConfig().profiles.default?.roomAttestation).toEqual(good);
+	});
+
+	it("null clears it, and null needs no verification", async () => {
+		expect((await agx("config", "set", "roomAttestation", "null", "--json")).code).toBe(0);
+		expect(loadConfig().profiles.default?.roomAttestation ?? null).toBeNull();
 	});
 });
 

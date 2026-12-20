@@ -1,8 +1,10 @@
+import { normalizePubkey } from "@nostr-agx/nostr";
 import {
 	BEST_EFFORT_RPC_TIMEOUT_MS,
 	createApiClient,
 	toCliError,
 } from "../lib/api.js";
+import { verifyOwnerAttestation } from "@nostr-agx/buzz";
 import {
 	apiBaseUrlWasChosen,
 	assertApiBaseUrl,
@@ -26,6 +28,7 @@ import {
 	setCredential,
 } from "../lib/credentials.js";
 import { EXIT, usageError } from "../lib/errors.js";
+import { loadIdentity } from "../lib/identity.js";
 import {
 	heading,
 	info,
@@ -124,11 +127,28 @@ export function configShowCommand(options: ConfigOptions): void {
 	kv("nip05", profile.nip05);
 	kv("allow", `${profile.allow.length} peer(s)`);
 	kv("file", configPath());
+	// An entry of `allow` that is not a valid peer key may be a secret key pasted in
+	// by mistake, so `--json` leaves it out and names it by its place in the saved
+	// list (counted from 1, as `agx doctor` counts) instead of printing its text. A
+	// peer key is 32 bytes (64 hex characters); `normalizePubkey` also accepts an
+	// npub that carries another number of bytes, so the length is checked here.
+	const allow: string[] = [];
+	const invalidPositions: number[] = [];
+	for (const [index, entry] of profile.allow.entries()) {
+		const hex = normalizePubkey(entry);
+		if (hex === null || hex.length !== 64) {
+			invalidPositions.push(index + 1);
+		} else {
+			allow.push(entry);
+		}
+	}
 	json({
 		profile: profileName,
 		...profile,
+		allow,
 		roomKey: maskKey(_roomKey),
 		credentials,
+		...(invalidPositions.length > 0 ? { invalidPositions } : {}),
 	});
 }
 
@@ -268,6 +288,19 @@ export async function configSetCommand(
 		);
 	}
 	const patch = coerceSettableValue(settable, raw);
+	if (settable === "roomAttestation" && patch.roomAttestation) {
+		// Shape alone says nothing: an attestation minted for another profile's
+		// key (or pasted with a typo) is well-formed AND useless. The client can
+		// verify the owner's signature against THIS profile's key here, at set
+		// time — never wait for the relay to refuse it mid-conversation.
+		const pubkey = loadIdentity(profileName).publicKey;
+		if (!verifyOwnerAttestation(pubkey, patch.roomAttestation)) {
+			throw usageError(
+				"The roomAttestation value does not verify for profile \"" + profileName + "\"'s key (minted for another profile, or corrupted in transit).",
+				"Mint it instead: agx room attest --owner <ownerProfile>   (or clear it: agx config set roomAttestation null)",
+			);
+		}
+	}
 	if (settable === "apiBaseUrl" && patch.apiBaseUrl) {
 		patch.apiBaseUrl = assertApiBaseUrl(patch.apiBaseUrl, {
 			exitCode: EXIT.usage,
