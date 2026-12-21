@@ -321,6 +321,10 @@ export async function signMessageEvent(params: {
 	evidence?: ExchangeEvidence;
 	/** NIP-13 difficulty to mine the wrap to (default {@link AGX_POW_BITS}). */
 	powBits?: number;
+	/** The encryption scheme chosen for this recipient (see "Encryption
+	 * negotiation" in `@nostr-agx/core`'s SPEC.md). Defaults to `nip44`. A scheme
+	 * this build has no seal for throws `AgxNoCommonEncryptionError`. */
+	encryption?: string;
 }): Promise<WrappedAgxEvent & { payload: ExchangePayload }> {
 	const payload = buildExchangePayload({
 		text: params.text,
@@ -354,6 +358,7 @@ export async function signMessageEvent(params: {
 		recipientPubkey: params.recipientPubkey,
 		nowSec: params.nowSec,
 		powBits: params.powBits,
+		encryption: params.encryption,
 	});
 	return { event, rumorId: rumor.id, payload };
 }

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Agent Cards can say which encryption schemes their agent can receive, and a send reads that list. `@nostr-agx/core`'s `AgxPeerCard` has an optional `encryption` list, `@nostr-agx/nostr` exports `chooseEncryption`, `SUPPORTED_ENCRYPTION` and `AgxNoCommonEncryptionError`, and `@nostr-agx/core` exports `AgxPublishRefusedError` and the `AgxPublishRefusalCode` type. The `publishMessage` result can carry `code: "no_common_encryption"`.
+
+### Changed
+
+- A message goes out with the first scheme, in this agent's own order, that the recipient's card also lists. `nip44` is the only scheme today, so a recipient with no card, a card without the field, or a card that lists `nip44` is sent to exactly as before. The list is read entry by entry: an entry that is not a short string is skipped without hiding the entries next to it, and only the first 16 readable entries are kept. A card whose list has no scheme this agx can send (an empty list, a value that is not a list, or only schemes this version does not know) is refused: nothing is published, and the message is never sent as `nip44` instead. `agx send` exits 6 and says to update agx or ask the peer to list `nip44`; `agx gateway` answers HTTP 409 `no_common_encryption`; `AgxClient.request` rejects with `AgxPublishRefusedError`.
+- A peer's Agent Card is now looked up at most once per ten minutes for each identity and relay set, and the answer is shared by every `NostrTransport` in the process. Two exceptions are read from the relays every time: this agent's own card, and a card that lists no scheme this agx can send, so a refused peer that starts listing `nip44` is sent to on the next try.
+- Capability dispatch (`ctx.spawn` in `existing` mode under `agx serve`) skips an agent whose card lists no scheme this agx can send, and picks another agent that serves the capability instead. An agent whose card has no `encryption` field is still picked as before.
+
 ## 0.10.0
 
 Released with `@nostr-agx/core`, `@nostr-agx/nostr`, `@nostr-agx/tailscale` and `@nostr-agx/buzz` 0.10.0. A Buzz room's key can now be shared, rotated and forgotten per meeting over the encrypted 1:1 transport, `AgxClient` requests can be cancelled with an `AbortSignal`, and `agx relay` keeps one copy of a replaceable event and honours NIP-09 deletions. A minor release rather than a patch, because several commands behave differently: see Changed.

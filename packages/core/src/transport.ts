@@ -6,6 +6,18 @@ import type {
 	ReceiptStatus,
 } from "./wire";
 
+/**
+ * Why a transport declined to publish at all, when it can say so in a way a
+ * caller can act on. Set only when nothing was sent.
+ *
+ * - `no_common_encryption`: the peer's Agent Card lists no encryption scheme
+ *   this sender can send with (see "Encryption negotiation" in SPEC.md).
+ *
+ * A refusal about the message itself (too long, too large, bad evidence) has no
+ * code; callers read those from `errors`.
+ */
+export type AgxPublishRefusalCode = "no_common_encryption";
+
 /** Removes one listener registered with an {@link AgxTransport} listener hook. */
 export type Unsubscribe = () => void;
 
@@ -79,6 +91,10 @@ export interface AgxTransport {
 		accepted?: number;
 		total?: number;
 		errors?: string[];
+		/** Why nothing was sent, when the transport can name the reason in a form a
+		 * caller can act on; see {@link AgxPublishRefusalCode}. Absent for an
+		 * ordinary failure and for a send that went out. */
+		code?: AgxPublishRefusalCode;
 		/** Which endpoints did not take it, why, and which KIND of failure it was.
 		 * Attributed rather than flattened, so a host can tell "the recipient's
 		 * relay rejected this" from "one of ours was briefly down" — outcomes that
@@ -247,6 +263,13 @@ export interface AgxPeerCard {
 	capabilities: string[];
 	/** Claimed (unverified) domain identity, e.g. NIP-05 `name@domain`. */
 	nip05: string | null;
+	/** The encryption schemes the card says its agent can receive: its readable
+	 * entries (at most the first 16), in the card's order; an entry that is not
+	 * a short string is skipped. Absent when the card has no such field, which a
+	 * sender reads as `["nip44"]`; an empty list means the card lists none,
+	 * including a field that is not an array. Peer-supplied: see "Encryption
+	 * negotiation" in SPEC.md. */
+	encryption?: string[];
 	skills?: AgxAgentSkill[];
 	extensions?: AgxAgentCardExtension[];
 	typedMetadataWarnings?: AgxAgentCardMetadataWarning[];
