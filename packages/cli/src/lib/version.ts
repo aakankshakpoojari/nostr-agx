@@ -2,7 +2,7 @@
  * What `agx --version` prints. Kept in step with `package.json` by
  * `version.test.ts`; bump both together.
  */
-export const AGX_CLI_VERSION = "0.9.0";
+export const AGX_CLI_VERSION = "0.10.0";
 
 /** Where this software lives: what an agx relay gives as its `software` (NIP-11). */
 export const AGX_SOFTWARE_URL = "https://github.com/ellavox-ai/nostr-agx";

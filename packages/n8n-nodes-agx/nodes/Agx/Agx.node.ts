@@ -162,6 +162,14 @@ export class Agx implements INodeType {
 							"Whether to read the agent's card first, and fail at once if it does not advertise the capability",
 					},
 					{
+						displayName: "Validate Against Skill Schema",
+						name: "validate",
+						type: "boolean",
+						default: false,
+						description:
+							"Whether to check the payload against the skill's advertised inputSchema before sending, and fail at once without publishing if it does not match",
+					},
+					{
 						displayName: "Timeout (Seconds)",
 						name: "timeout",
 						type: "number",

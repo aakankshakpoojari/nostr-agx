@@ -68,6 +68,81 @@ What this buys, and what it does not: a relay (or anyone reading it) learns who 
 nothing about who sent it, when, or what kind of AGX event it is. The recipient is still visible,
 because it is what makes the wrap pollable by `#p`.
 
+## Encryption negotiation (normative)
+
+An Agent Card MAY carry `encryption`: a JSON array of the encryption schemes its agent can receive,
+each a short plain string. `nip44` is the only scheme this version defines; it is the envelope
+described above. A reader treats each entry as an opaque identifier and compares it exactly
+(case-sensitive).
+
+A sender chooses the scheme for a message from two lists: the peer's, read from its Agent Card, and
+its own, ordered from strongest to weakest.
+
+- The peer's list is the card's `encryption`. A card with no `encryption` field (or `null`), and a
+  peer whose card the sender cannot find or read, are read as `["nip44"]`, so toward an agent that
+  predates this rule a sender behaves exactly as it did before.
+- The sender uses the **first scheme in its own order that the peer also lists**. The peer's order is
+  not consulted. Taking the sender's first common entry is also the no-downgrade rule: a sender
+  **MUST NOT** pick a scheme while a stronger one is common to both lists.
+- If no scheme is common, the sender **MUST NOT** send the message, **MUST NOT** fall back to a scheme
+  the peer did not list (in particular not to `nip44`), and **MUST** report an error that is
+  distinct from other send failures. The error's text **MUST NOT** repeat strings from the peer's
+  card, which anyone can publish.
+- The list is read entry by entry. An entry that is not a short string (reference limit: at most 64
+  characters) is skipped, and the entries next to it are still read, so one entry a reader does not
+  understand never hides the schemes listed beside it. A reader keeps at most the first 16 readable
+  entries and ignores the rest, so a card lists the schemes it most wants used first and keeps the
+  list short. An `encryption` field that is present but not an array is read as an empty list, so
+  there is no common scheme. None of this hides the card's other fields. An empty list, or one with
+  no readable entry, is likewise a peer that lists no scheme.
+- A sender MAY use a cached card (reference: a 10-minute cache, shared by every transport with the
+  same identity and relays), so a change to a peer's list can take up to that long to be noticed.
+  A lookup in which no relay answered says nothing about the peer: it reads as legacy for that send
+  and **SHOULD NOT** be cached, so the next send asks again. An answer from at least one relay is
+  cached, whether it found a card or found there is none, except a card with no scheme in common:
+  that one **SHOULD NOT** be cached, so a peer that starts listing a scheme the sender has is sent
+  to on the next try (each refused send costs one card lookup and publishes nothing).
+- A scheme the sender lists but has no way to apply **MUST** fail the same way as no common scheme
+  (it **MUST NOT** be replaced by a weaker one). In the reference implementation the scheme chosen is
+  what builds the seal, and any scheme other than `nip44` is refused there until its own seal exists.
+
+The reference implementation is `chooseEncryption` and `SUPPORTED_ENCRYPTION` in `@nostr-agx/nostr`;
+this build sends `nip44` only. Its transport refuses before the message is signed or encrypted (the
+card lookup itself may sign a relay authentication challenge, so "before anything is signed" would
+claim too much), publishes nothing, and returns `ok: false`, `total: 0`, the typed error's fixed text
+(`AgxNoCommonEncryptionError`) and `code: "no_common_encryption"`. The code is what a caller branches
+on; callers show their own words for it and never the card's:
+
+- `AgxClient.request` rejects with `AgxPublishRefusedError` (its `code` is `"no_common_encryption"`)
+  instead of the generic "publish failed".
+- `agx send` exits 6 (remote) and points at updating agx or asking the peer to list `nip44`, not at
+  shortening the message.
+- The gateway answers HTTP 409 with the error code `no_common_encryption`.
+
+Limits of this rule. These six are known and are left for later changes, starting with NOS-31,
+which introduces the first scheme other than `nip44`:
+
+- A card that cannot be found reads as legacy, so a party that can keep a peer's card from a sender's
+  relays can hold that sender to `nip44`. A scheme stronger than `nip44` must settle how a sender
+  avoids that before anyone relies on it.
+- A card that is unreadable in any other field is dropped whole, so it also reads as legacy even when
+  it carries an `encryption` list (it is not refused, and not read for the list). Which of the two a
+  stronger scheme needs is undecided.
+- The card is asked of the sender's own relays only, not of the peer's own relays, so a peer whose
+  card sits elsewhere reads as legacy.
+- Receipts (`3839`) are not covered and still travel as `nip44`; this rule covers messages (rumor kind
+  `3838`).
+- "No card" is concluded once one relay answers with nothing while the others time out or refuse, so
+  the relay that holds the card is never heard, and that answer is cached like any other. A party
+  that can answer for one of the sender's relays and keep the rest from answering can therefore hold
+  the sender to legacy `nip44` for the cache window.
+- A relay can serve an older card that its author signed and has since replaced. The signature still
+  checks, so the sender reads the older `encryption` list, and caches it if it has a scheme in common.
+
+Both of the last two are harmless while `nip44` is the only scheme: there is no weaker scheme to be
+held to, so the worst case is a message sent as `nip44` or a refusal. They **MUST** be handled
+before a second scheme relies on this rule; a later change does that for the hybrid scheme.
+
 ## Retention (NIP-40) (normative)
 
 Every wrap **MUST** carry an `expiration` tag equal to its own (backdated) `created_at` plus one

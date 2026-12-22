@@ -5013,3 +5013,376 @@ describe("AgxClient drops a late working update for a request it has finished", 
 		});
 	}, 30_000);
 });
+
+describe("task cancellation (AbortSignal and StreamResponse.cancel)", () => {
+	it("rejects immediately without publishing when signal is already aborted", async () => {
+		const bus = new MemoryBus();
+		const alice = new AgxClient({ transport: bus.transport(ALICE) });
+		const controller = new AbortController();
+		controller.abort();
+
+		await expect(
+			alice.request(BOB, "slow.task", { a: 1 }, { signal: controller.signal }),
+		).rejects.toMatchObject({ name: "AbortError" });
+		await expect(
+			alice.streamRequest(BOB, "slow.task", { a: 1 }, { signal: controller.signal }),
+		).rejects.toMatchObject({ name: "AbortError" });
+		expect(bus.inbox.get(BOB) ?? []).toHaveLength(0);
+	});
+
+	it("sends cancel, cleans up durable store, and aborts the responder's ctx.signal", async () => {
+		const bus = new MemoryBus();
+		const records = new Map<string, { key: string; taskId: string }>();
+		const pendingRequests = {
+			list: () => [],
+			save: (r: { key: string; taskId: string }) => {
+				records.set(r.key, r);
+			},
+			remove: (key: string) => {
+				records.delete(key);
+			},
+		};
+		const alice = new AgxClient({
+			transport: bus.transport(ALICE),
+			pendingRequests: pendingRequests as never,
+		});
+		await alice.restorePendingRequests();
+		const bob = new AgxClient({
+			transport: bus.transport(BOB),
+			authorize: "accept-all",
+			maxConcurrentTasks: 2,
+		});
+
+		let handlerSignal: AbortSignal | undefined;
+		let abortedObserved = false;
+		let releaseHandler!: () => void;
+		const handlerStarted = new Promise<void>((resolve) => {
+			bob.handle("slow.work", async (_task, ctx) => {
+				handlerSignal = ctx.signal;
+				ctx.signal?.addEventListener("abort", () => {
+					abortedObserved = true;
+				});
+				resolve();
+				await new Promise<void>((done) => {
+					releaseHandler = done;
+				});
+				return { ok: true };
+			});
+		});
+
+		const controller = new AbortController();
+		const pending = alice.request(
+			BOB,
+			"slow.work",
+			{},
+			{ timeoutMs: 30_000, signal: controller.signal },
+		);
+
+		await new Promise((r) => setTimeout(r, 10));
+		await bob.pump();
+		await handlerStarted;
+		expect(handlerSignal?.aborted).toBe(false);
+		expect(records.size).toBe(1);
+
+		controller.abort();
+		await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+		expect(records.size).toBe(0);
+
+		// Flush any async cancel send and pump Bob so Bob receives the cancel envelope.
+		await Promise.resolve();
+		await bob.pump();
+		expect(handlerSignal?.aborted).toBe(true);
+		expect(abortedObserved).toBe(true);
+
+		releaseHandler();
+		await bob.tasksSettled();
+		// Canceled task must not publish a terminal result.
+		await alice.pump();
+		expect(bus.inbox.get(ALICE)?.filter((m) => {
+			const env = parseTaskEnvelope(m.text);
+			return env?.t === "res" && (env.status === "completed" || env.status === "failed");
+		}) ?? []).toHaveLength(0);
+	});
+
+	it("sends cancel when aborted while publishMessage is in flight", async () => {
+		const bus = new MemoryBus();
+		const base = bus.transport(ALICE);
+		let releasePublish!: () => void;
+		let publishedFirst = false;
+		const wrapped = {
+			...base,
+			publishMessage: async (to: string, msg: Parameters<typeof base.publishMessage>[1]) => {
+				if (!publishedFirst) {
+					publishedFirst = true;
+					await new Promise<void>((r) => {
+						releasePublish = r;
+					});
+				}
+				return base.publishMessage(to, msg);
+			},
+		};
+		const alice = new AgxClient({ transport: wrapped });
+		const controller = new AbortController();
+		const pending = alice.request(
+			BOB,
+			"slow.work",
+			{},
+			{ timeoutMs: 30_000, signal: controller.signal },
+		);
+
+		// Abort while publishMessage is still unresolved.
+		await Promise.resolve();
+		controller.abort();
+		releasePublish();
+		await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+
+		await new Promise((r) => setTimeout(r, 10));
+		const envelopes = (bus.inbox.get(BOB) ?? []).map((m) => parseTaskEnvelope(m.text));
+		expect(envelopes.some((e) => e?.t === "cancel")).toBe(true);
+	});
+
+	it("supports StreamResponse.cancel() and is a no-op after completion", async () => {
+		const bus = new MemoryBus();
+		const alice = new AgxClient({ transport: bus.transport(ALICE) });
+		const bob = new AgxClient({
+			transport: bus.transport(BOB),
+			authorize: "accept-all",
+			maxConcurrentTasks: 2,
+		});
+
+		let handlerSignal: AbortSignal | undefined;
+		let releaseHandler!: () => void;
+		bob.handle("stream.work", async (_task, ctx) => {
+			handlerSignal = ctx.signal;
+			await new Promise<void>((r) => {
+				releaseHandler = r;
+			});
+			return { done: true };
+		});
+
+		const stream = await alice.streamRequest(BOB, "stream.work", {}, { timeoutMs: 30_000 });
+		const errors: string[] = [];
+		stream.on("error", (err) => errors.push(err));
+
+		await bob.pump();
+		expect(handlerSignal?.aborted).toBe(false);
+
+		await stream.cancel();
+		await expect(stream.result).rejects.toMatchObject({ name: "AbortError" });
+		expect(errors.length).toBeGreaterThan(0);
+
+		await bob.pump();
+		expect(handlerSignal?.aborted).toBe(true);
+
+		releaseHandler();
+		await bob.tasksSettled();
+		// Second cancel is a safe no-op.
+		await expect(stream.cancel()).resolves.toBeUndefined();
+	});
+
+	it("does not abort ctx.signal on responder stop()", async () => {
+		const bus = new MemoryBus();
+		const alice = new AgxClient({ transport: bus.transport(ALICE) });
+		const bob = new AgxClient({
+			transport: bus.transport(BOB),
+			authorize: "accept-all",
+			maxConcurrentTasks: 2,
+		});
+
+		let handlerSignal: AbortSignal | undefined;
+		let releaseHandler!: () => void;
+		let handlerStarted!: () => void;
+		const started = new Promise<void>((r) => {
+			handlerStarted = r;
+		});
+		bob.handle("stop.safe", async (_task, ctx) => {
+			handlerSignal = ctx.signal;
+			handlerStarted();
+			await new Promise<void>((r) => {
+				releaseHandler = r;
+			});
+			return "finished";
+		});
+
+		const pending = alice.request(BOB, "stop.safe", {}, { timeoutMs: 30_000 });
+		await new Promise((r) => setTimeout(r, 10));
+		await bob.pump();
+		await started;
+		const stopping = bob.stop();
+		expect(handlerSignal?.aborted).toBe(false);
+
+		releaseHandler();
+		await bob.tasksSettled();
+		await stopping;
+		await alice.pump();
+		await expect(pending).resolves.toBe("finished");
+	});
+
+	it("does not publish req or cancel when aborted during durable save('publishing')", async () => {
+		const bus = new MemoryBus();
+		const records = new Map<string, { key: string; phase: string }>();
+		let releaseSave!: () => void;
+		let notifySaveStarted!: () => void;
+		const saveStarted = new Promise<void>((resolve) => {
+			notifySaveStarted = resolve;
+		});
+		const pendingRequests = {
+			list: () => [],
+			save: (r: { key: string; phase: string }) => {
+				records.set(r.key, r);
+				notifySaveStarted();
+				return new Promise<void>((done) => {
+					releaseSave = done;
+				});
+			},
+			remove: (key: string) => {
+				records.delete(key);
+			},
+		};
+		const alice = new AgxClient({
+			transport: bus.transport(ALICE),
+			pendingRequests: pendingRequests as never,
+		});
+		await alice.restorePendingRequests();
+
+		const controller = new AbortController();
+		const pending = alice.request(
+			BOB,
+			"slow.save",
+			{},
+			{ timeoutMs: 30_000, signal: controller.signal },
+		);
+		await saveStarted;
+		controller.abort();
+		await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+
+		releaseSave();
+		await new Promise((r) => setTimeout(r, 10));
+		expect(bus.inbox.get(BOB) ?? []).toHaveLength(0);
+		expect(records.size).toBe(0);
+	});
+
+	it("rejects immediately with signal.reason even if durable remove() hangs or fails, and never writes 'waiting' back on stop({ preservePending: true })", async () => {
+		const bus = new MemoryBus();
+		const base = bus.transport(ALICE);
+		let releasePublish!: () => void;
+		let publishCount = 0;
+		const wrapped = {
+			...base,
+			publishMessage: async (to: string, msg: Parameters<typeof base.publishMessage>[1]) => {
+				publishCount += 1;
+				if (publishCount === 1) {
+					await new Promise<void>((r) => {
+						releasePublish = r;
+					});
+				}
+				return base.publishMessage(to, msg);
+			},
+		};
+		const savedPhases: string[] = [];
+		const records = new Map<string, { key: string; phase: string }>();
+		let removeCalls = 0;
+		const pendingRequests = {
+			list: () => [],
+			save: (r: { key: string; phase: string }) => {
+				savedPhases.push(r.phase);
+				records.set(r.key, r);
+			},
+			remove: async (key: string) => {
+				removeCalls += 1;
+				// First remove (from cancelPending) hangs briefly then rejects.
+				if (removeCalls === 1) {
+					await new Promise((r) => setTimeout(r, 20));
+					throw new Error("disk error");
+				}
+				records.delete(key);
+			},
+		};
+		const alice = new AgxClient({
+			transport: wrapped,
+			pendingRequests: pendingRequests as never,
+		});
+		await alice.restorePendingRequests();
+
+		const customReason = new Error("caller aborted");
+		const controller = new AbortController();
+		const pending = alice.request(
+			BOB,
+			"slow.work",
+			{},
+			{ timeoutMs: 0, signal: controller.signal },
+		);
+
+		// Abort while publishMessage is in flight, then immediately stop({ preservePending: true }).
+		await new Promise((r) => setTimeout(r, 10));
+		controller.abort(customReason);
+		await expect(pending).rejects.toBe(customReason);
+
+		const stopping = alice.stop({ preservePending: true });
+		releasePublish();
+		await stopping;
+		await new Promise((r) => setTimeout(r, 30));
+
+		const envelopes = (bus.inbox.get(BOB) ?? []).map((m) => parseTaskEnvelope(m.text));
+		expect(envelopes.filter((e) => e?.t === "cancel")).toHaveLength(1);
+		expect(savedPhases).toEqual(["publishing"]);
+		expect(removeCalls).toBeGreaterThanOrEqual(1);
+	});
+
+	it("stop({ preservePending: true }) waits for an aborted waiting request's durable removal", async () => {
+		const bus = new MemoryBus();
+		const records = new Map<string, { key: string; phase: string }>();
+		let releaseRemove!: () => void;
+		let notifyRemoveStarted!: () => void;
+		const removeStarted = new Promise<void>((resolve) => {
+			notifyRemoveStarted = resolve;
+		});
+		const pendingRequests = {
+			list: () => [...records.values()],
+			save: (r: { key: string; phase: string }) => {
+				records.set(r.key, r);
+			},
+			remove: (key: string) => {
+				notifyRemoveStarted();
+				return new Promise<void>((done) => {
+					releaseRemove = () => {
+						records.delete(key);
+						done();
+					};
+				});
+			},
+		};
+		const alice = new AgxClient({
+			transport: bus.transport(ALICE),
+			pendingRequests: pendingRequests as never,
+		});
+		await alice.restorePendingRequests();
+
+		const controller = new AbortController();
+		const pending = alice.request(
+			BOB,
+			"slow.work",
+			{},
+			{ timeoutMs: 30_000, signal: controller.signal },
+		);
+		// Let save("publishing"), publishMessage, and save("waiting") complete.
+		await new Promise((r) => setTimeout(r, 20));
+		expect(records.size).toBe(1);
+
+		controller.abort();
+		await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+		await removeStarted;
+
+		let stopFinished = false;
+		const stopping = alice.stop({ preservePending: true }).then(() => {
+			stopFinished = true;
+		});
+		await new Promise((r) => setTimeout(r, 20));
+		expect(stopFinished).toBe(false);
+
+		releaseRemove();
+		await stopping;
+		expect(stopFinished).toBe(true);
+		expect(records.size).toBe(0);
+	});
+});

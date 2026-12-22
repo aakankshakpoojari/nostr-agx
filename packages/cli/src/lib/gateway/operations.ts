@@ -175,6 +175,12 @@ async function awaitTaskResult(
 		if (error instanceof AgxTaskFailedError) {
 			throw new ApiError(502, "task_failed", `${req.npub} reported that the task failed: ${message}`);
 		}
+		// This client's own planned stop (the gateway shutting down), not the peer's
+		// word: the peer's failure was classified above. Nothing from the error text
+		// goes to the caller, and the code is the one the task store already uses.
+		if (message === "AGX client stopped") {
+			throw new ApiError(503, "gateway_stopping", "The gateway is stopping");
+		}
 		if (message.startsWith("AGX request timed out")) {
 			throw new ApiError(
 				504,
@@ -323,6 +329,11 @@ export async function sendMessage(deps: OperationDeps, input: unknown): Promise<
 			res.rejected.length > 0
 				? res.rejected.map((r) => `${r.relay} (${r.error})`).join("; ")
 				: res.errors.join("; ") || "unknown error";
+		// About the peer's Agent Card, not about the request: a conflict, not a
+		// malformed message. The text is the transport's own fixed sentence.
+		if (res.code === "no_common_encryption") {
+			throw new ApiError(409, "no_common_encryption", detail);
+		}
 		if (res.total === 0) {
 			throw new ApiError(400, "message_rejected", detail);
 		}

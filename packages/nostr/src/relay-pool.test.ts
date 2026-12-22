@@ -1257,4 +1257,70 @@ describe("listenEvents refuses a replayed old gift wrap", () => {
 			MAX_WRAP_BACKDATE_SEC,
 		);
 	});
+
+	it("drops an event with an invalid signature before expiration, onDiscarded, or unwrapRumor", async () => {
+		const signer = signerSpy();
+		const onDiscarded = vi.fn();
+		const callback = vi.fn();
+		mockVerify.mockReturnValue(false);
+		responder = () => ({
+			events: [
+				ev({
+					id: "forged-wrap",
+					created_at: NOW_SEC,
+					tags: [
+						["p", ME],
+						["expiration", String(NOW_SEC - 10)],
+					],
+				}),
+			],
+			eose: true,
+		});
+		await listenEvents(
+			signer as never,
+			["wss://a"],
+			{ pubkey: ME, onDiscarded },
+			callback,
+		);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(mockVerify).toHaveBeenCalledTimes(1);
+		expect(signer.getPublicKey).not.toHaveBeenCalled();
+		expect(signer.nip44Decrypt).not.toHaveBeenCalled();
+		expect(onDiscarded).not.toHaveBeenCalled();
+		expect(callback).not.toHaveBeenCalled();
+	});
+
+	it("reuses the verified-id cache on live events while rejecting a tampered copy of the same id", async () => {
+		const signer = signerSpy();
+		const onDiscarded = vi.fn();
+		const sharedId = "cached-live-wrap-id";
+		responder = () => ({ events: [], eose: true });
+		await listenEvents(
+			signer as never,
+			["wss://a"],
+			{ pubkey: ME, onDiscarded },
+			vi.fn(),
+		);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const handler = subscriptionHandlers[0];
+		if (!handler) throw new Error("no live handler was registered");
+
+		mockVerify.mockReturnValue(true);
+		mockHash.mockReturnValue(sharedId);
+		await handler.onevent(ev({ id: sharedId, created_at: NOW_SEC }));
+		expect(mockVerify).toHaveBeenCalledTimes(1);
+		expect(signer.getPublicKey).toHaveBeenCalledTimes(1);
+
+		// A tampered event reusing the same id fails the hash check without calling verifyEvent again
+		// and does not poison onDiscarded or call the signer.
+		onDiscarded.mockClear();
+		mockHash.mockReturnValue("different-hash");
+		await handler.onevent(
+			ev({ id: sharedId, created_at: NOW_SEC, content: "tampered" }),
+		);
+		expect(mockVerify).toHaveBeenCalledTimes(1);
+		expect(signer.getPublicKey).toHaveBeenCalledTimes(1);
+		expect(onDiscarded).not.toHaveBeenCalled();
+	});
 });

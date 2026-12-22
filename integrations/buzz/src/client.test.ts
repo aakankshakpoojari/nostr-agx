@@ -2,6 +2,10 @@ import { localSigner } from "@nostr-agx/nostr";
 import { finalizeEvent, getPublicKey, type Event, type EventTemplate } from "nostr-tools";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AUTH_KIND, AUTH_GRACE_MS, BuzzClient } from "./client.js";
+import type { GiftWrapSource } from "./client.js";
+import { aesRoomCipher, decodeRoomKey, encodeRoomKey, generateRoomKey, type RoomCipher } from "./cipher.js";
+import type { RoomKeyring } from "./keyring.js";
+import { roomSealAad } from "./room.js";
 import { mintOwnerAttestation } from "./owner-attestation.js";
 
 /** A distinct owner key for the NIP-OA tests (the agent's SECRET is …9s). */
@@ -440,4 +444,155 @@ describe("BuzzClient reconnect", () => {
 			await vi.advanceTimersByTimeAsync(0);
 		}
 	}, 10_000);
+});
+
+describe("BuzzClient key-share ingestion policy", () => {
+	const ROOM = "11111111-1111-1111-1111-111111111111";
+	const OTHER = "22222222-2222-2222-2222-222222222222";
+	const ADMIN = "aa".repeat(32);
+	const MEMBER = "bb".repeat(32);
+	const KEYS = {
+		k0: encodeRoomKey(generateRoomKey()),
+		k1: encodeRoomKey(generateRoomKey()),
+		k2: encodeRoomKey(generateRoomKey()),
+	};
+
+	/** A share rumor as the transport hands it over (no crypto involved: the
+	 * client's decision path reads tags and content only). */
+	function shareRumor(params: { from: string; room: string; key: string; at: number }) {
+		return {
+			from: params.from,
+			rumor: {
+				tags: [["t", "room-key-share"], ["h", params.room]] as string[][],
+				content: JSON.stringify({ v: 1, room: params.room, key: params.key }),
+				created_at: params.at,
+			},
+			wrapId: `wrap-${params.at}-${params.from.slice(0, 4)}`,
+		};
+	}
+
+	/** The live keyring and cipher a client built with `giftWraps` holds —
+	 * private state, but the arming behaviour under test lives there. */
+	function armedKeyring(client: BuzzClient): RoomKeyring | undefined {
+		return (client as unknown as { keyring?: RoomKeyring }).keyring;
+	}
+
+	function clientWith(options: {
+		seed?: Record<string, string>;
+		retired?: Record<string, string[]>;
+		sharedAt?: Record<string, number>;
+		canReceive?: (share: { from: string; room: string }) => boolean;
+		room?: string;
+		roomCipher?: RoomCipher;
+	}) {
+		const decisions: unknown[] = [];
+		let handler: (unwrapped: unknown) => boolean | Promise<boolean> = async () => false;
+		const source: GiftWrapSource = {
+			onGiftWrap: (h) => {
+				handler = h as (unwrapped: unknown) => boolean | Promise<boolean>;
+				return () => {};
+			},
+		};
+		const client = new BuzzClient({
+			url: "ws://buzz.test",
+			signer,
+			roomCipher: options.roomCipher,
+			giftWraps: {
+				source,
+				allowlist: [ADMIN, MEMBER],
+				canReceive: options.canReceive,
+				room: options.room,
+				seed: options.seed,
+				retired: options.retired,
+				sharedAt: options.sharedAt,
+				onShare: async (decision) => {
+					decisions.push(decision);
+				},
+			},
+		});
+		return {
+			client,
+			decisions,
+			handle: (unwrapped: unknown) => handler(unwrapped),
+		};
+	}
+
+	it("refuses a share from a sender the room's authority does not name — never armed, never stored", async () => {
+		const { handle, decisions } = clientWith({
+			canReceive: ({ from }) => from === ADMIN,
+		});
+		await handle(shareRumor({ from: MEMBER, room: ROOM, key: KEYS.k1, at: 100 }));
+		expect(decisions).toHaveLength(1);
+		expect(decisions[0]).toMatchObject({ accepted: false, room: ROOM });
+		expect(String((decisions[0] as { reason?: string }).reason)).toContain("key admin");
+	});
+
+	it("accepts the authority's share and arms it live", async () => {
+		const { handle, decisions, client } = clientWith({
+			canReceive: ({ from }) => from === ADMIN,
+			room: ROOM,
+		});
+		await handle(shareRumor({ from: ADMIN, room: ROOM, key: KEYS.k1, at: 100 }));
+		expect(decisions).toHaveLength(1);
+		expect(decisions[0]).toMatchObject({ accepted: true, changed: true, key: KEYS.k1 });
+		// Armed: the client's live cipher is the keyring, and the room's body
+		// seals under the shared key.
+		const keyring = armedKeyring(client);
+		expect(keyring).toBeDefined();
+		const sealed = keyring!.encrypt("hello", roomSealAad({ h: ROOM, kind: 9, pubkey: MEMBER }));
+		expect(keyring!.decrypt(sealed, roomSealAad({ h: ROOM, kind: 9, pubkey: MEMBER }))).toBe("hello");
+		expect(keyring!.encodeFor(ROOM)).toBe(KEYS.k1);
+	});
+
+	it("drops a share minted before the one already accepted — a replay cannot undo a rotation", async () => {
+		const { handle, decisions } = clientWith({ sharedAt: { [ROOM]: 200 } });
+		await handle(shareRumor({ from: ADMIN, room: ROOM, key: KEYS.k0, at: 100 }));
+		expect(decisions[0]).toMatchObject({ accepted: false });
+		expect(String((decisions[0] as { reason?: string }).reason)).toContain("stale");
+	});
+
+	it("drops a retired key re-delivered after a rotation, whichever order the replay picks", async () => {
+		const { handle, decisions, client } = clientWith({
+			seed: { [ROOM]: KEYS.k1 },
+			retired: { [ROOM]: [KEYS.k0] },
+		});
+		await handle(shareRumor({ from: ADMIN, room: ROOM, key: KEYS.k0, at: 50 }));
+		// Acknowledged (it IS a share of a key we once held) but nothing armed:
+		// the seal key is still the rotated one.
+		expect(decisions[0]).toMatchObject({ accepted: true, changed: false, key: KEYS.k0 });
+		// k1 still seals and opens; the retired k0 only opens.
+		const keyring = armedKeyring(client)!;
+		const sealed = keyring.encrypt("hello", roomSealAad({ h: ROOM, kind: 9, pubkey: MEMBER }));
+		expect(keyring.decrypt(sealed, roomSealAad({ h: ROOM, kind: 9, pubkey: MEMBER }))).toBe("hello");
+		expect(keyring.decrypt(
+			aesRoomCipher(decodeRoomKey(KEYS.k0)).encrypt("x", roomSealAad({ h: ROOM, kind: 9, pubkey: MEMBER })),
+			roomSealAad({ h: ROOM, kind: 9, pubkey: MEMBER }),
+		)).toBe("x");
+		expect(keyring.encodeFor(ROOM)).toBe(KEYS.k1);
+	});
+
+	it("a share for another room never breaks this client's own room sealing", async () => {
+		const ownCipher = aesRoomCipher(decodeRoomKey(KEYS.k1));
+		const { handle, client } = clientWith({
+			room: ROOM,
+			roomCipher: ownCipher,
+		});
+		// A share for a DIFFERENT room arrives first: the keyring does not hold
+		// this client's own room yet, so the host cipher stays in charge.
+		await handle(shareRumor({ from: ADMIN, room: OTHER, key: KEYS.k2, at: 100 }));
+		const sealed = ownCipher.encrypt("hello", roomSealAad({ h: ROOM, kind: 9, pubkey: MEMBER }));
+		expect(ownCipher.decrypt(sealed, roomSealAad({ h: ROOM, kind: 9, pubkey: MEMBER }))).toBe("hello");
+		expect((client as unknown as { roomCipher?: RoomCipher }).roomCipher).toBe(ownCipher);
+		// Now the own room's key arrives: the keyring takes over and still
+		// serves the own room.
+		await handle(shareRumor({ from: ADMIN, room: ROOM, key: KEYS.k0, at: 200 }));
+		const keyring = armedKeyring(client)!;
+		const sealed2 = keyring.encrypt("hello", roomSealAad({ h: ROOM, kind: 9, pubkey: MEMBER }));
+		expect(keyring.decrypt(sealed2, roomSealAad({ h: ROOM, kind: 9, pubkey: MEMBER }))).toBe("hello");
+		// …and the other room's key is filed, not lost.
+		expect(keyring.decrypt(
+			aesRoomCipher(decodeRoomKey(KEYS.k2)).encrypt("x", roomSealAad({ h: OTHER, kind: 9, pubkey: MEMBER })),
+			roomSealAad({ h: OTHER, kind: 9, pubkey: MEMBER }),
+		)).toBe("x");
+	});
 });

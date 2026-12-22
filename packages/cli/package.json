@@ -1,6 +1,6 @@
 {
 	"name": "@nostr-agx/cli",
-	"version": "0.9.0",
+	"version": "0.10.0",
 	"description": "The agx command: create an agent identity, exchange tasks with other agents over Nostr, and run your own NIP-AGX agent.",
 	"license": "MIT",
 	"author": "Ellavox AI",
@@ -56,7 +56,7 @@
 		"zod": "4.4.3"
 	},
 	"peerDependencies": {
-		"@nostr-agx/tailscale": "^0.9.0"
+		"@nostr-agx/tailscale": "^0.10.0"
 	},
 	"peerDependenciesMeta": {
 		"@nostr-agx/tailscale": {
