@@ -1006,6 +1006,16 @@ export async function listenEvents(
 						if (known.has(event.id)) {
 							return;
 						}
+						// Verify before checking expiration or decrypting: a forged event
+						// copying a real wrap's id must never call onDiscarded (which would
+						// poison the seen store and drop the genuine wrap) or reach unwrapRumor.
+						if (!verifiedOnce(event)) {
+							log.debug?.("AGX: live gift wrap failed signature verification", {
+								relay: url,
+								eventId: event.id,
+							});
+							return;
+						}
 						const expiration = eventExpiration(event);
 						if (
 							expiration !== null &&

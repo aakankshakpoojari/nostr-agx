@@ -2,8 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- Agent Cards can say which encryption schemes their agent can receive, and a send reads that list. `@nostr-agx/core`'s `AgxPeerCard` has an optional `encryption` list, `@nostr-agx/nostr` exports `chooseEncryption`, `SUPPORTED_ENCRYPTION` and `AgxNoCommonEncryptionError`, and `@nostr-agx/core` exports `AgxPublishRefusedError` and the `AgxPublishRefusalCode` type. The `publishMessage` result can carry `code: "no_common_encryption"`.
+
 ### Changed
 
+- A message goes out with the first scheme, in this agent's own order, that the recipient's card also lists. `nip44` is the only scheme today, so a recipient with no card, a card without the field, or a card that lists `nip44` is sent to exactly as before. The list is read entry by entry: an entry that is not a short string is skipped without hiding the entries next to it, and only the first 16 readable entries are kept. A card whose list has no scheme this agx can send (an empty list, a value that is not a list, or only schemes this version does not know) is refused: nothing is published, and the message is never sent as `nip44` instead. `agx send` exits 6 and says to update agx or ask the peer to list `nip44`; `agx gateway` answers HTTP 409 `no_common_encryption`; `AgxClient.request` rejects with `AgxPublishRefusedError`.
+- A peer's Agent Card is now looked up at most once per ten minutes for each identity and relay set, and the answer is shared by every `NostrTransport` in the process. Two exceptions are read from the relays every time: this agent's own card, and a card that lists no scheme this agx can send, so a refused peer that starts listing `nip44` is sent to on the next try.
+- Capability dispatch (`ctx.spawn` in `existing` mode under `agx serve`) skips an agent whose card lists no scheme this agx can send, and picks another agent that serves the capability instead. An agent whose card has no `encryption` field is still picked as before.
 - `agx room keygen` prints one more line, on stderr and not with `--json`: never put the room key in an agx message, task input or room post, and share it through a secret store, an environment variable or another out-of-band channel. The exception is `agx room share`, which seals the key to the members you name. The key and the JSON on stdout are unchanged. `agx room --help` and `agx room keygen --help`, the Buzz README, `docs/buzz.md`, `docs/buzz-agent-guide.md` and the CLI README say the same.
 
 ## 0.10.0

@@ -69,10 +69,26 @@ export async function sendCommand(
 			//    0, rejected: []`). No relay was ever contacted, so this is a usage
 			//    error, not a network problem, and "check the relay is running"
 			//    sends the operator to debug the one thing that was never touched.
+			//    A fourth early return, for a recipient whose card lists no scheme we
+			//    can send, is about the recipient and not the message: it carries
+			//    `code: "no_common_encryption"` and is handled before this branch.
 			// 2. Every relay the RECIPIENT advertises refused it (`peerRefused`):
 			//    our own relays are demonstrably fine.
 			// 3. Everything else: genuinely could not reach / was refused by our
 			//    own relays.
+			if (res.code === "no_common_encryption") {
+				// Not a message problem, and nothing was published: the recipient's
+				// card lists no encryption scheme this agx can send. The text is the
+				// transport's own fixed sentence, which never repeats the card.
+				throw new AgxCliError(
+					(res.errors ?? []).join("; ") || "No common encryption scheme with this recipient.",
+					{
+						exitCode: EXIT.remote,
+						remediation:
+							"The recipient's Agent Card lists no encryption scheme this agx version can send.\n  Update agx, or ask them to list `nip44` on their card.",
+					},
+				);
+			}
 			if (res.total === 0) {
 				const detail = (res.errors ?? []).join("; ") || "unknown error";
 				throw new AgxCliError(detail, {

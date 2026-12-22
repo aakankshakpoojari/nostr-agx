@@ -1,4 +1,4 @@
-import { CARD_KIND, fetchByFilterWithStatus, parsePeerCard, toNpub, type WebSocketImpl } from "@nostr-agx/nostr";
+import { CARD_KIND, fetchByFilterWithStatus, hasCommonEncryption, parsePeerCard, toNpub, type WebSocketImpl } from "@nostr-agx/nostr";
 import type { Event } from "nostr-tools";
 import type { AgxLogger } from "@nostr-agx/core";
 
@@ -9,7 +9,8 @@ import type { AgxLogger } from "@nostr-agx/core";
  * Pipeline: a bounded card scan over the profile's relays (kind 11337, the
  * SSRF/fan-out discipline of `@nostr-agx/nostr` discovery) → capability match →
  * the caller's allowlist predicate (default-deny: discovery finds candidates,
- * authorization decides) → deterministic pick. Cards are claims; the allowlist
+ * authorization decides) → a peer this agent can send to (its card lists a
+ * scheme in common) → deterministic pick. Cards are claims; the allowlist
  * is the decision.
  */
 
@@ -19,6 +20,9 @@ export interface DispatchCandidate {
 	npub: string;
 	nip05: string | null;
 	capabilities: string[];
+	/** The card's `encryption` list, only when the card has the field; no field
+	 * reads as legacy `nip44`. */
+	encryption?: string[];
 }
 
 export interface CardScanResult {
@@ -57,6 +61,7 @@ export async function scanAgentCards(params: {
 			npub: toNpub(event.pubkey),
 			nip05: card.nip05,
 			capabilities: card.capabilities,
+			...(card.encryption === undefined ? {} : { encryption: card.encryption }),
 		});
 	}
 	const candidates = [...byPubkey.values()];
@@ -64,8 +69,10 @@ export async function scanAgentCards(params: {
 }
 
 /**
- * Deterministic pick among the candidates that serve `capability` and pass the
- * allowlist predicate. Order: a claimed NIP-05 first (a verifiable identity is
+ * Deterministic pick among the candidates that serve `capability`, pass the
+ * allowlist predicate, and can be sent to: a peer whose card lists no scheme in
+ * common would only have the request refused, while another peer may serve the
+ * same capability. Order: a claimed NIP-05 first (a verifiable identity is
  * the better claim — live verification plugs in here without API change), then
  * pubkey order so the same scan always picks the same agent.
  */
@@ -77,6 +84,7 @@ export function pickPeer(
 	const eligible = candidates
 		.filter((c) => c.capabilities.includes(capability))
 		.filter((c) => opts?.allowed?.(c.pubkey) ?? true)
+		.filter((c) => hasCommonEncryption(c.encryption))
 		.sort((a, b) => Number(b.nip05 != null) - Number(a.nip05 != null) || (a.pubkey < b.pubkey ? -1 : 1));
 	return eligible[0] ?? null;
 }

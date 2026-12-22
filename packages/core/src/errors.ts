@@ -1,3 +1,5 @@
+import type { AgxPublishRefusalCode } from "./transport";
+
 /*
  * Marks that let the client recognise AgxPublicError and AgxTaskDeclined made by
  * another copy of this package. `Symbol.for` keys are shared by the whole
@@ -80,6 +82,36 @@ export class AgxInvalidInputError extends Error {
 	constructor(public readonly problem: string) {
 		super(`AGX request: invalid_input: ${problem}`);
 		this.name = "AgxInvalidInputError";
+	}
+}
+
+/**
+ * How `request` rejects when the transport declined to publish and named the
+ * reason in `code` (see {@link AgxPublishRefusalCode}). Local only: nothing was
+ * sent. The message is our own fixed text for the code, never text the
+ * transport or the peer supplied. A code this build has no text for (a newer
+ * transport's) gets one generic sentence; the code itself stays on `code` and
+ * is not repeated in the message.
+ */
+export class AgxPublishRefusedError extends Error {
+	constructor(
+		public readonly code: AgxPublishRefusalCode,
+		peer: string,
+	) {
+		super(publishRefusedMessage(code, peer));
+		this.name = "AgxPublishRefusedError";
+	}
+}
+
+function publishRefusedMessage(
+	code: AgxPublishRefusalCode,
+	peer: string,
+): string {
+	switch (code) {
+		case "no_common_encryption":
+			return `AGX request: no common encryption scheme with ${peer}: its Agent Card lists none that this agent can send. Nothing was sent.`;
+		default:
+			return `AGX request: publish refused to ${peer}. Nothing was sent.`;
 	}
 }
 
