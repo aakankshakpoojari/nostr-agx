@@ -166,15 +166,23 @@ class RelayRefusedError extends Error {
  * `auth` is wrapped so the library's call gets a promise that cannot reject, and
  * a reply signed after the connection closed is not handed back. So from 2.25.0
  * to 2.26.1 a refused or unanswered AUTH reply, or a close while we wait for the
- * relay's answer, neither ends the process nor prints anything. Two cases are
- * left. Before 2.26.1 the library sends the reply one microtask after the check
- * below, without awaiting it, so a close() landing exactly there is still
- * unhandled. On 2.25.0 to 2.25.2 a signer that throws or returns an invalid
- * event is printed by the library as "subscribe auth function failed:". Nothing
- * here reads the outcome; whether the relay accepted us is learned from how it
- * answers the REQ or the EVENT, as before.
+ * relay's answer, neither ends the process nor prints anything. The error is
+ * not lost: it goes to `log.debug` with the relay's URL and the error's message
+ * (never the key or the event), so a relay that refuses us can be found. A
+ * caller with no logger to hand over (publishToRelays, the fetch functions)
+ * leaves it unlogged. Two cases are left. Before 2.26.1 the library sends the
+ * reply one microtask after the check below, without awaiting it, so a close()
+ * landing exactly there is still unhandled. On 2.25.0 to 2.25.2 a signer that
+ * throws or returns an invalid event is printed by the library as "subscribe
+ * auth function failed:", and never reaches the log below. Whether the relay
+ * accepted us is learned from how it answers the REQ or the EVENT, as before.
  */
-function answerAuthChallenges(relay: Relay, signer: AgxSigner): void {
+function answerAuthChallenges(
+	relay: Relay,
+	signer: AgxSigner,
+	url: string,
+	log: AgxLogger,
+): void {
 	// Verified before it is sent: a remote signer's answer is not trusted
 	// blindly, and verifyEvent is also what brands it a VerifiedEvent.
 	relay.onauth = async (evt) => {
@@ -195,7 +203,13 @@ function answerAuthChallenges(relay: Relay, signer: AgxSigner): void {
 	};
 	const auth = relay.auth;
 	relay.auth = (signAuthEvent) =>
-		auth.call(relay, signAuthEvent).catch(() => "");
+		auth.call(relay, signAuthEvent).catch((error) => {
+			log.debug?.("AGX: relay AUTH reply did not go through", {
+				relay: url,
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return "";
+		});
 }
 
 async function withRelay<T>(
@@ -204,6 +218,7 @@ async function withRelay<T>(
 	signer?: AgxSigner,
 	ws?: WebSocketImpl,
 	wsForRelay?: RelayWebSocketSelector,
+	logger?: AgxLogger,
 ): Promise<T> {
 	// Bound the connect too: a relay can accept the TCP socket then stall the WS
 	// upgrade, which would otherwise hang here past any per-op budget.
@@ -217,7 +232,7 @@ async function withRelay<T>(
 		"relay connect",
 	);
 	if (signer) {
-		answerAuthChallenges(relay, signer);
+		answerAuthChallenges(relay, signer, url, logger ?? noopLogger);
 	}
 	try {
 		return await fn(relay);
@@ -910,6 +925,8 @@ export async function pollInbox(params: {
 				},
 				params.signer,
 				params.ws,
+				undefined,
+				log,
 			),
 		),
 	);
@@ -1004,7 +1021,7 @@ export async function listenEvents(
 				"relay connect",
 			);
 			if (signer) {
-				answerAuthChallenges(relay, signer);
+				answerAuthChallenges(relay, signer, url, log);
 			}
 
 			let sub: Subscription | null = null;
