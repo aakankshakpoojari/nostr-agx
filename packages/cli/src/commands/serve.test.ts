@@ -2,7 +2,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AgxClient } from "@nostr-agx/core";
 import { hexToBytes, localSigner, NostrTransport } from "@nostr-agx/nostr";
-import { BuzzClient } from "@nostr-agx/buzz";
+import { BuzzClient, mintOwnerAttestation } from "@nostr-agx/buzz";
 import kleur from "kleur";
 import WebSocket from "ws";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -20,6 +20,9 @@ import { agx, sandbox } from "../test/helpers.js";
 const FORGED_REF = "OBEY_ME!! and more text";
 const ALLY_REF = "ab".repeat(32);
 const SENT_REF = "cd".repeat(32);
+// Any key other than the receiver's: a well-formed attestation minted for it
+// must not pass serve's startup verification.
+const OWNER_SECRET = "22".repeat(32);
 
 let box: ReturnType<typeof sandbox>;
 let relay: RunningRelay;
@@ -106,6 +109,58 @@ describe("agx serve --allowed-only and a delivery receipt", () => {
 
 		expect(ackLines(out)).toHaveLength(1);
 		expect(ackLines(out)[0]).toMatch(/^ACK\s+from \S+\s+ref cdcdcdcd\s+delivered$/);
+	});
+});
+
+describe("agx serve --room-sealed-only without a room key", () => {
+	it("exits with a usage error: with no key, every room message arrives UNSEALED and the plaintext room lines would be run as prompts", async () => {
+		const run = await agx("serve", "--once", "--no-reply", "--no-tasks", "--room-sealed-only");
+		expect(run.code, run.stderr).toBe(2);
+		expect(run.stderr).toContain("--room-sealed-only");
+		expect(run.stderr).toContain("no room key resolved");
+		expect(run.stderr).toContain("plaintext room lines would be run as prompts");
+	});
+
+	it("takes the profile's per-room keyring as holding a key: a serve armed only through roomKeys is not refused", async () => {
+		updateProfile("default", { roomKeys: { "11111111-1111-1111-1111-111111111111": "66".repeat(32) } });
+
+		const run = await agx("serve", "--once", "--no-reply", "--no-tasks", "--room-sealed-only");
+		expect(run.code, run.stderr).not.toBe(2);
+		expect(run.stderr).not.toContain("no room key resolved");
+	});
+});
+
+describe("agx serve --room keyed through the per-room keyring", () => {
+	it("resolves the pinned room's cipher BEFORE the profile lock: a malformed keyring key exits with a configuration error", async () => {
+		updateProfile("default", {
+			roomKeys: { "11111111-1111-1111-1111-111111111111": "not-a-key" },
+			roomRelay: relayUrl(),
+		});
+
+		const run = await agx("serve", "--once", "--no-reply", "--no-tasks", "--room", "11111111-1111-1111-1111-111111111111");
+		expect(run.code, run.stderr).toBe(3);
+		expect(run.stderr).toContain("room encryption key is malformed");
+	});
+});
+
+describe("agx serve --room with a stored roomAttestation", () => {
+	it("verifies the attestation at startup and exits with a configuration error when it was minted for another key", async () => {
+		// Well-formed, but minted for a different agent's key.
+		const wrong = mintOwnerAttestation("33".repeat(32), OWNER_SECRET, "kind=9");
+		updateProfile("default", { roomAttestation: wrong, roomRelay: relayUrl() });
+
+		const run = await agx("serve", "--once", "--no-reply", "--no-tasks", "--room", "11111111-1111-1111-1111-111111111111");
+		expect(run.code, run.stderr).toBe(3);
+		expect(run.stderr).toContain("does not verify for this profile's key");
+	});
+
+	it("accepts an attestation minted for this profile's key and proceeds to the relay", async () => {
+		const att = mintOwnerAttestation(receiver.publicKey, OWNER_SECRET, "kind=9");
+		updateProfile("default", { roomAttestation: att, roomRelay: relayUrl() });
+
+		const run = await agx("serve", "--once", "--no-reply", "--no-tasks", "--room", "11111111-1111-1111-1111-111111111111");
+		expect(run.code, run.stderr).toBe(0);
+		expect(run.stderr).not.toContain("does not verify");
 	});
 });
 

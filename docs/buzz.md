@@ -66,11 +66,14 @@ The five invariants this integration is built (and tested) around:
   parses the members report), `postStatus` (kind 9 with `status`/`to`; refuses
   task envelopes), `readRoomHistory`, `readRoomMembers`, `settleRoom` (9002),
   `subscribeRoom`, `participantToHex`, `publishProfile` (kind 0).
-- CLI — `agx room create|staff|post|close|list|keygen`; `agx serve --room
+- CLI — `agx room create|staff|post|close|list|keygen`; the per-room keyring
+  `agx room share|receive|rotate|forget|keys`; `agx serve --room
   [--room-listen] [--room-relay] [--room-ca] [--room-key] [--room-events]
   [--spawn-new] [--spawn-handler]`; profile config `roomRelay`, `roomRelayCa`,
   `roomEvents` (`all` default — the room is the full log — or `log`/`status`),
-  `roomKey` (client-side room encryption; prefer `AGX_ROOM_KEY`), `rooms`
+  `roomKey` (client-side room encryption; prefer `AGX_ROOM_KEY`), `roomKeys` /
+  `roomKeysRetired` (the per-room keyring — room id → key; `room share`,
+  `room receive` and `room rotate` keep it), `rooms`
   (capability→room bindings, JSON), `org` (display name), `allow`.
   `agx request --room auto` creates + staffs a room and posts the request and
   result-arrival lines into it.
@@ -324,7 +327,7 @@ are sealed AES-256-GCM client-side before publish and opened client-side on
 arrival. Task payloads were already invisible (they travel the 1:1 transport);
 now the coordination narrative is too.
 
-**Key ceremony** (once per deployment, before any sealed traffic):
+**Key ceremony** (per room, before any sealed traffic in it):
 
 ```sh
 npx agx room keygen                       # prints a fresh AES-256 key, once
@@ -340,6 +343,53 @@ plaintext on disk, so prefer the env var or a secret manager). Precedence is
 --room-key <key>` works the same way, a malformed key fails at load time,
 never mid-conversation, and an empty value (`AGX_ROOM_KEY=`) falls through to
 the next source instead of silently turning sealing off.
+
+### Per-room keys: the keyring
+
+One key per DEPLOYMENT is the wrong granularity between two companies on a
+shared relay — the other company's key would read every room. So the key is
+PER ROOM: a client holds one key per meeting it is in, and the room's `h`
+picks the key that seals and opens its bodies. Ella in two meetings holds two
+keys, and neither meeting's traffic is readable with the other's.
+
+- **Share.** `agx room share <roomId> <npub…>` delivers the room's key to
+  named members over the encrypted 1:1 transport (NIP-59 gift wrap, kind 1059
+  around a kind 3838 rumor): the key is NIP-44-encrypted to each member
+  inside the seal, the wrap is signed by a one-time key, and NO relay — Buzz
+  or otherwise — can read it. Only the room's own members receive it: a
+  recipient not on the member list is refused loudly, with the reason named
+  and no key mentioned. The key is never printed, never accepted in argv
+  (read from the profile's per-room keyring, `AGX_ROOM_KEY`, the profile's
+  `roomKey`, or stdin via `--key-stdin`), and never written to
+  `activity.jsonl` (NOS-1).
+- **Receive.** `agx room receive` polls the profile's 1:1 inbox and imports
+  every key share into the per-room keyring (`roomKeys` config, room id →
+  key). A running `serve` needs no manual step: its room clients get the
+  1:1 transport INJECTED (`BuzzClientOptions.giftWraps`) and manage the
+  listening themselves — recognizing shares, refusing non-allowlisted
+  senders, arming the key live and re-arming on rotation, so a rotation
+  lands without a restart. Receiving is default-deny either way: a share
+  from a peer not on THIS profile's allowlist is dropped, never stored,
+  never echoed. A seen-wrap journal keeps the two-day inbox window from
+  re-importing a stale share over a rotation's fresh one.
+- **Rotate.** A member left (or must lose read access): the admin runs
+  `agx room rotate <roomId> [remaining members…]`. A fresh key is made
+  (or piped in with `--key-stdin`), armed for sealing, shared with the
+  remaining members — the removed member is not on the member list and is
+  refused — and the outgoing key is RETAINED for decryption only, so old
+  sealed bodies stay readable. What a removed member can still read:
+  everything sealed under the old key BEFORE their removal — symmetric
+  ciphertext already on the relay cannot be un-seen retroactively — and
+  nothing after it. The relay never held either key.
+- **Forget.** `agx room forget <roomId>` drops a meeting's key (and its
+  retired keys) from the keyring when the meeting ends. Sealed history for
+  that room becomes unreadable here; `agx room keys` lists the keyring —
+  room ids only, never key material.
+
+The room's `h` picks the key everywhere sealing happens (`room post`,
+`serve --room`, per-binding rooms): a body whose room the keyring does not
+know arrives `undecryptable` — never misread with another meeting's key —
+and a room with no key of its own runs unsealed, warned.
 
 **What members see.** Every kind-9 post is sealed automatically (`room post`,
 `serve` status lines, `ctx.log`/`notify`, spawn lifecycle lines); routing tags
@@ -357,8 +407,11 @@ copy. The agent decides what leaves the room; the key never does.
 
 **Caveats.** History written before the key existed stays plaintext on the
 relay (archive and start a fresh room for sensitive work); a lost key loses
-the sealed history to everyone including the members; rotation means re-sharing
-a new key — old sealed bodies stay under the old one.
+the sealed history to everyone including the members; rotation means
+re-sharing a new key (`agx room rotate`) — old sealed bodies stay readable
+under the retained old key, and bodies sealed before a room ever had a key
+stay plaintext. The key is delivered to members over the encrypted 1:1
+transport (`agx room share`), never through the relay.
 
 ## 4. Use cases
 
@@ -403,7 +456,10 @@ a new key — old sealed bodies stay under the old one.
   room ids, membership and timing (that is how NIP-29 runs the room), and a
   human in Buzz Desktop reads a sealed room as ciphertext — human visibility
   goes through an agent that holds the key and reports onward (Slack, email,
-  a ticket). Bodies sealed before a key change stay under the old key.
+  a ticket). Bodies sealed before a key change stay under the old key. A
+  removed member can still read everything sealed before their removal —
+  symmetric ciphertext already on the relay cannot be un-seen — and nothing
+  after the rotation that drops them.
 - **Self-hosted Buzz only**, behind the TLS terminator for `wss://` clients,
   with `RELAY_URL` matching exactly what every client signs.
 
@@ -440,6 +496,15 @@ pnpm test                                            # unit (includes @nostr-agx
 pnpm --filter @nostr-agx/cli build
 E2E=1 pnpm --filter @nostr-agx/cli exec vitest run src/test/room.e2e.test.ts
 ```
+
+The buzz package's unit suites cover the per-room keyring (picking by room
+id, rotation retaining the old key for decryption, forget), and the key share
+(delivery to allowlisted members over the gift-wrap transport, a share from a
+non-allowlisted sender refused and never stored, malformed shares rejected).
+The CLI suite covers the share/receive/rotate/forget commands end-to-end over
+a real local relay — including the hygiene invariants (the key never appears
+in output, argv, or `activity.jsonl`). The room E2E runs two rooms with two
+keys and asserts each room's bodies open only under their own key.
 
 The demos use throwaway identities under a scratch `AGX_HOME` and never touch
 the operator's `~/.agx`. Rooms use standard NIP-29/NIP-42 events (9007 create,

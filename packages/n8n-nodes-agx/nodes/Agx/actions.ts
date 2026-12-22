@@ -1,4 +1,5 @@
 import {
+	AgxInvalidInputError,
 	DEFAULT_CONTENT_TYPE,
 	matchesCapability,
 	randomId,
@@ -127,6 +128,7 @@ export async function requestTasks(
 		const payload = parsePayload(ctx, ctx.getNodeParameter("payload", i, "{}"), i);
 		const options = ctx.getNodeParameter("options", i, {}) as {
 			checkCard?: boolean;
+			validate?: boolean;
 			timeout?: unknown;
 		};
 		const timeoutSec = numberOption(options.timeout, "Timeout (Seconds)", 30, {
@@ -177,8 +179,25 @@ export async function requestTasks(
 
 		let output: unknown;
 		try {
-			output = await requester.request(peer, capability, payload, timeoutSec * 1000);
+			output = await requester.request(
+				peer,
+				capability,
+				payload,
+				timeoutSec * 1000,
+				options.validate === true,
+			);
 		} catch (error) {
+			if (error instanceof AgxInvalidInputError) {
+				throw new NodeOperationError(
+					ctx.getNode(),
+					`Payload does not match ${npub}'s input schema for "${capability}": ${error.problem}`,
+					{
+						itemIndex: i,
+						description:
+							"Nothing was sent. Fix the payload or turn off Validate Against Skill Schema.",
+					},
+				);
+			}
 			const message = messageOf(error);
 			if (message.startsWith("AGX task requires input")) {
 				throw new NodeOperationError(

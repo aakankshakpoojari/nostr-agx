@@ -7,10 +7,12 @@ export {
 	AUTH_KIND,
 	BuzzClient,
 	type BuzzClientOptions,
+	type GiftWrapSource,
 	type RelayOk,
 	type SubscribeHandlers,
 	type Subscription,
 	type TlsCa,
+	type Unsubscribe,
 } from "./client.js";
 export {
 	aesRoomCipher,
@@ -31,6 +33,27 @@ export {
 	AGENT_AUTH_DOMAIN,
 	type OwnerAttestation,
 } from "./owner-attestation.js";
+export {
+	createKeyShareRumor,
+	type KeyShareDelivery,
+	type KeyShareRefusal,
+	type KeyShareRefused,
+	openKeyShareRumor,
+	type ReceivedKeyShare,
+	type ReceiveKeyShareResult,
+	receiveKeyShare,
+	type RoomKeyShareContent,
+	ROOM_KEY_SHARE_TAG,
+	parseKeyShareContent,
+	type ShareRoomKeyResult,
+	shareRoomKey,
+} from "./key-share.js";
+export {
+	roomKeyringEntries,
+	roomKeyringFromEntries,
+	roomOfAad,
+	RoomKeyring,
+} from "./keyring.js";
 export {
 	ROOM_CHAT_KIND,
 	ROOM_CREATE_KIND,

@@ -923,6 +923,16 @@ export async function listenEvents(
 	params: { pubkey: string } & AgxTransportListenerOptions & {
 		logger?: AgxLogger;
 		ws?: WebSocketImpl;
+		/**
+		 * Every gift-wrap rumor that opened for us and did NOT route as a
+		 * message or receipt. Transport-agnostic: the binding knows nothing
+		 * about what such a rumor means — the host decides (a host-level rumor
+		 * type, junk, anything). Return `true` to CLAIM it: the wrap is then
+		 * neither counted malformed nor discarded, and re-delivery after a
+		 * reconnect is the host's dedupe. Return `false`/undefined to leave
+		 * the default accounting (malformed → discarded → skipped as seen).
+		 */
+		onGiftWrapRumor?: (unwrapped: UnwrappedRumor) => boolean | Promise<boolean>;
 	},
 	callback: (
 		data: AgxIncomingMessage | AgxIncomingReceipt,
@@ -996,6 +1006,16 @@ export async function listenEvents(
 						if (known.has(event.id)) {
 							return;
 						}
+						// Verify before checking expiration or decrypting: a forged event
+						// copying a real wrap's id must never call onDiscarded (which would
+						// poison the seen store and drop the genuine wrap) or reach unwrapRumor.
+						if (!verifiedOnce(event)) {
+							log.debug?.("AGX: live gift wrap failed signature verification", {
+								relay: url,
+								eventId: event.id,
+							});
+							return;
+						}
 						const expiration = eventExpiration(event);
 						if (
 							expiration !== null &&
@@ -1067,6 +1087,12 @@ export async function listenEvents(
 								// Forwarded as the sender declared it; trusting it is the host's call.
 								...(opened.evidence ? { evidence: opened.evidence } : {}),
 							});
+							return;
+						}
+						// Not a message, not a receipt: an unrouted gift-wrap rumor. The
+						// host may claim it (a host-level rumor type it recognizes);
+						// otherwise it is accounted malformed and discarded, as before.
+						if (params.onGiftWrapRumor && (await params.onGiftWrapRumor(unwrapped))) {
 							return;
 						}
 						await params.onDiscarded?.([event.id]);
