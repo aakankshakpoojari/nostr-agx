@@ -76,6 +76,7 @@ export class Requester {
 		capability: string,
 		payload: unknown,
 		timeoutMs: number,
+		validate?: boolean,
 	): Promise<unknown> {
 		if (this.waiting === 0 && nowSec() - this.lastPolledSec > MAX_WRAP_BACKDATE_SEC) {
 			this.client = this.newClient();
@@ -83,7 +84,10 @@ export class Requester {
 		}
 		// Registers the pending request before it returns, so the poll below
 		// cannot miss a result that arrives early.
-		const result = this.client.request(peer, capability, payload, { timeoutMs });
+		const result = this.client.request(peer, capability, payload, {
+			timeoutMs,
+			...(validate ? { validate: true } : {}),
+		});
 		this.waiting += 1;
 		this.poll();
 		try {

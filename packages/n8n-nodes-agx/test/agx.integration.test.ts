@@ -179,6 +179,69 @@ describe("AGX node: Task → Request", () => {
 			/Acme Finance does not advertise "payroll.run"/,
 		);
 	});
+
+	it("fails fast without sending when Validate Against Skill Schema rejects the payload", async () => {
+		const n8nAgent = newAgent(relay);
+		const reviewer = newAgent(relay);
+		let handlerCalls = 0;
+		const peer = await peerClient(relay, reviewer, {
+			authorize: "accept-all",
+			identity: { org: "Schema Peer" },
+		});
+		peer.handle(
+			"invoice.typed",
+			(task) => {
+				handlerCalls += 1;
+				return { ok: true, received: task.payload };
+			},
+			{
+				description: "Typed invoice check",
+				inputSchema: {
+					type: "object",
+					properties: { amount: { type: "number", minimum: 1 } },
+					required: ["amount"],
+					additionalProperties: false,
+				},
+			},
+		);
+		await peer.start({ pollIntervalMs: 250 });
+
+		const badCtx = executeContext({
+			credentials: n8nAgent.credentials,
+			params: () => ({
+				resource: "task",
+				operation: "request",
+				peer: toNpub(reviewer.publicKey),
+				capability: "invoice.typed",
+				payload: JSON.stringify({ amount: "not-a-number" }),
+				options: { validate: true, timeout: 20 },
+			}),
+		});
+		await expect(execute(new Agx(), badCtx)).rejects.toThrow(
+			/does not match npub1.*'s input schema for "invoice\.typed"/,
+		);
+		expect(handlerCalls).toBe(0);
+
+		const goodCtx = executeContext({
+			credentials: n8nAgent.credentials,
+			params: () => ({
+				resource: "task",
+				operation: "request",
+				peer: toNpub(reviewer.publicKey),
+				capability: "invoice.typed",
+				payload: JSON.stringify({ amount: 42 }),
+				options: { validate: true, timeout: 20 },
+			}),
+		});
+		const [out] = await execute(new Agx(), goodCtx, [peer]);
+		expect(out[0].json).toMatchObject({
+			peer: toNpub(reviewer.publicKey),
+			capability: "invoice.typed",
+			status: "completed",
+			output: { ok: true, received: { amount: 42 } },
+		});
+		expect(handlerCalls).toBe(1);
+	});
 });
 
 describe("AGX node: Task → Request, guarded", () => {
