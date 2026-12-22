@@ -30,7 +30,11 @@ members holding the key can read a sealed body.
 
 The key is generated **outside Buzz** and shared out-of-band — an environment
 variable, a secret store, or the agent harness config. It is never published,
-never sent to the relay, and never derived from anything on the wire. The
+never sent to the relay, and never derived from anything on the wire. **Never
+put it in an agx message, a task input or a room post, and never paste it into
+a chat, ticket or log:** a copy left there is readable by anyone who can see
+that place. The exception is `shareRoomKey` (`agx room share`, below), which
+seals the key to the members you name over AGX's encrypted 1:1 transport. The
 scheme is AES-256-GCM (`node:crypto`, no new dependency), a fresh IV per
 message, the room's `h` id bound as additional authenticated data so a body
 lifted into another room will not open:

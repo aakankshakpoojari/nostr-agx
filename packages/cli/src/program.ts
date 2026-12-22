@@ -860,6 +860,10 @@ export function buildProgram(): Command {
 		.command("room")
 		.description(
 			"coordinate a task in a Buzz room (NIP-29): create, staff, post status, archive",
+		)
+		.addHelpText(
+			"after",
+			"\nRoom key: share it through a secret store, an environment variable or another out-of-band channel. Never put it in an agx message, task input or room post. The exception is `agx room share`, which seals the key to the members you name.",
 		);
 	room
 		.command("create <taskId>")
@@ -909,7 +913,7 @@ export function buildProgram(): Command {
 	room
 		.command("keygen")
 		.description(
-			"generate a fresh AES-256 room key (client-side encryption the relay cannot read); share it out-of-band with the room's members only",
+			"generate a fresh AES-256 room key (client-side encryption the relay cannot read); share it out-of-band with the room's members only, never in an agx message, task input or room post (the exception is `agx room share`)",
 		)
 		.action((options) => roomKeygenCommand(withGlobals(options)));
 	room
