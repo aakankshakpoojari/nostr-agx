@@ -254,7 +254,9 @@ async function enableViaEllaworx(
 	profileName: string,
 	options: TailscaleEnableOptions,
 ): Promise<void> {
-	const profile = getProfile(profileName);
+	// A config.json that cannot be read stops the command here, before anything
+	// is minted. The copy that is changed is read later, under the lock.
+	getProfile(profileName);
 	const entry = getCredential(profileName);
 	if (!entry) {
 		throw authError(
@@ -286,33 +288,37 @@ async function enableViaEllaworx(
 		hostLabel: hostname(),
 	});
 
-	const next = updateProfile(profileName, {
-		tailscale: {
-			...profile.tailscale,
-			enabled: true,
-			authMode: "oauth",
-			hostname:
-				options.hostname === undefined
-					? profile.tailscale.hostname
-					: options.hostname || null,
-			stateDir:
-				options.stateDir === undefined
-					? profile.tailscale.stateDir
-					: options.stateDir || null,
-			ephemeral: profile.tailscale.ephemeral,
-			// The minted credential is for Tailscale's control plane, so a control
-			// server stored earlier (a Headscale, say) must not be kept: the node
-			// would try to join it with the Ellaworx-minted key.
-			controlUrl: null,
-			oauth: {
-				...profile.tailscale.oauth,
-				tokenUrl: credential.tokenUrl,
-				tokenAuth: credential.tokenAuth ?? profile.tailscale.oauth.tokenAuth,
-				clientId: credential.clientId,
-				tailnet: credential.tailnet,
-				apiBaseUrl: credential.apiBaseUrl ?? profile.tailscale.oauth.apiBaseUrl,
+	let clearedControlUrl: string | null = null;
+	const next = updateProfile(profileName, (profile) => {
+		clearedControlUrl = profile.tailscale.controlUrl;
+		return {
+			tailscale: {
+				...profile.tailscale,
+				enabled: true,
+				authMode: "oauth",
+				hostname:
+					options.hostname === undefined
+						? profile.tailscale.hostname
+						: options.hostname || null,
+				stateDir:
+					options.stateDir === undefined
+						? profile.tailscale.stateDir
+						: options.stateDir || null,
+				ephemeral: profile.tailscale.ephemeral,
+				// The minted credential is for Tailscale's control plane, so a control
+				// server stored earlier (a Headscale, say) must not be kept: the node
+				// would try to join it with the Ellaworx-minted key.
+				controlUrl: null,
+				oauth: {
+					...profile.tailscale.oauth,
+					tokenUrl: credential.tokenUrl,
+					tokenAuth: credential.tokenAuth ?? profile.tailscale.oauth.tokenAuth,
+					clientId: credential.clientId,
+					tailnet: credential.tailnet,
+					apiBaseUrl: credential.apiBaseUrl ?? profile.tailscale.oauth.apiBaseUrl,
+				},
 			},
-		},
+		};
 	});
 	// The secret goes into profiles/<name>/tailscale.json (mode 0600), never
 	// into config.json, and is never printed.
@@ -331,9 +337,9 @@ async function enableViaEllaworx(
 	kv("hostname", status.hostname);
 	kv("state dir", stateDirDescription(status));
 	kv("transport", "SOCKS5 relay proxy (bundled tsnet)");
-	if (profile.tailscale.controlUrl) {
+	if (clearedControlUrl) {
 		info(
-			`Cleared the stored control server (${profile.tailscale.controlUrl}): an Ellaworx tailnet joins through Tailscale's own control plane.`,
+			`Cleared the stored control server (${clearedControlUrl}): an Ellaworx tailnet joins through Tailscale's own control plane.`,
 		);
 	}
 
@@ -388,7 +394,6 @@ export async function tailscaleEnableCommand(
 	if (options.ellaworx) {
 		return await enableViaEllaworx(profileName, options);
 	}
-	const profile = getProfile(profileName);
 	if (
 		(options.authKey !== undefined || options.authKeyStdin) &&
 		oauthRouteRequested(options)
@@ -450,7 +455,7 @@ export async function tailscaleEnableCommand(
 		validateControlUrl(options.controlUrl, "--control-url");
 	}
 
-	const next = updateProfile(profileName, {
+	const next = updateProfile(profileName, (profile) => ({
 		tailscale: {
 			...profile.tailscale,
 			enabled: true,
@@ -489,7 +494,7 @@ export async function tailscaleEnableCommand(
 						: profile.tailscale.oauth.tags,
 			},
 		},
-	});
+	}));
 
 	if (authKey || oauthSecret) {
 		saveTailscaleSecret(profileName, {
@@ -562,7 +567,12 @@ export async function tailscaleUpCommand(
 		patch.stateDir = options.stateDir || null;
 	}
 	if (Object.keys(patch).length > 0) {
-		updateProfile(profileName, { tailscale: { ...profile.tailscale, ...patch } });
+		// Built from the profile read once the lock is held, so a change made while this waited is
+		// kept. It is the effective profile (this run's environment overrides included), as it was
+		// when the read was made before the lock.
+		updateProfile(profileName, () => ({
+			tailscale: { ...effectiveProfile(profileName).tailscale, ...patch },
+		}));
 		profile = effectiveProfile(profileName);
 	}
 	const authKey = await secretOption(
@@ -632,14 +642,15 @@ export async function tailscaleDisableCommand(
 	options: TailscaleDisableOptions,
 ): Promise<void> {
 	const profileName = resolveProfileName(options.profile);
-	const profile = getProfile(profileName);
+	// The profile is switched off first. If it cannot be (config.json is not valid, or another command
+	// keeps the config lock) this stops here, and the stored secret is still there.
+	const next = updateProfile(profileName, (profile) => ({
+		tailscale: { ...profile.tailscale, enabled: false },
+	}));
 	let forgot = false;
 	if (options.forget) {
 		forgot = forgetTailscaleSecret(profileName);
 	}
-	const next = updateProfile(profileName, {
-		tailscale: { ...profile.tailscale, enabled: false },
-	});
 	heading("agx tailscale disable");
 	kv("profile", profileName);
 	kv("opted in", "no");
