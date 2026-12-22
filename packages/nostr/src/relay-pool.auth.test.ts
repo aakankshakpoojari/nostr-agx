@@ -498,3 +498,87 @@ describe("controls: what must keep working", () => {
 		expect(unhandled.map(String)).toEqual([]);
 	});
 });
+
+describe("an AUTH reply that does not go through", () => {
+	// The failure is kept from nostr-tools, because it would end the process. It
+	// goes to the logger the caller injected instead, at debug level: a short
+	// message, the relay's URL and the error's message. Without that, a relay
+	// that refuses us, or a connection that closes first, leaves no trace at all.
+	const REFUSAL = "restricted: this key is not on the list";
+
+	it("is logged with the relay and the reason when an inbox poll meets a relay that refuses it", async () => {
+		const relay = await startRelay({ authReply: "refuse" });
+		const debug = vi.fn();
+		const res = await pollInbox({
+			relays: [relay.url],
+			pubkey: ME,
+			since: 1000,
+			signer: signer(),
+			logger: { debug },
+		});
+		await settle();
+
+		// The poll is unaffected: it completes and the process is not ended.
+		expect(res).toEqual({ events: [], complete: true });
+		expect(debug).toHaveBeenCalledWith(expect.stringMatching(/AUTH/), {
+			relay: relay.url,
+			error: REFUSAL,
+		});
+		expectQuiet();
+	});
+
+	it("is logged with the relay and the reason when a listener's relay refuses it, and the listener stays open", async () => {
+		const relay = await startRelay({ authReply: "refuse" });
+		const debug = vi.fn();
+		const subs = await listenEvents(
+			signer(),
+			[relay.url],
+			{ pubkey: ME, logger: { debug } },
+			() => {},
+		);
+		await settle();
+		const stillOpen = subs.map((s) => s.relay.connected);
+		for (const sub of subs) {
+			sub.close();
+			sub.relay.close();
+		}
+		await settle();
+
+		expect(stillOpen).toEqual([true]);
+		expect(debug).toHaveBeenCalledWith(expect.stringMatching(/AUTH/), {
+			relay: relay.url,
+			error: REFUSAL,
+		});
+		expectQuiet();
+	});
+
+	it("is logged without the key, the signer's public key or the AUTH event", async () => {
+		const relay = await startRelay({ authReply: "refuse" });
+		const secret = generateSecretKey();
+		const debug = vi.fn();
+		await pollInbox({
+			relays: [relay.url],
+			pubkey: ME,
+			since: 1000,
+			signer: localSigner(secret),
+			logger: { debug },
+		});
+		await settle();
+
+		// Without this the checks below would pass on a log that never happened.
+		expect(debug).toHaveBeenCalled();
+		const sent = relay.frames.find((f) => f[0] === "AUTH")?.[1] as Event;
+		expect(sent).toBeDefined();
+		const everything = JSON.stringify(debug.mock.calls);
+		for (const secretish of [
+			Buffer.from(secret).toString("hex"),
+			getPublicKey(secret),
+			sent.id,
+			sent.sig,
+			"challenge-1",
+		]) {
+			expect(everything).not.toContain(secretish);
+		}
+		expectQuiet();
+	});
+});
