@@ -12,6 +12,10 @@
 - A peer's Agent Card is now looked up at most once per ten minutes for each identity and relay set, and the answer is shared by every `NostrTransport` in the process. Two exceptions are read from the relays every time: this agent's own card, and a card that lists no scheme this agx can send, so a refused peer that starts listing `nip44` is sent to on the next try.
 - Capability dispatch (`ctx.spawn` in `existing` mode under `agx serve`) skips an agent whose card lists no scheme this agx can send, and picks another agent that serves the capability instead. An agent whose card has no `encryption` field is still picked as before.
 
+### Fixed
+
+- A relay's NIP-42 AUTH challenge could end the whole Node process using `@nostr-agx/nostr` (`agx send`, `agx inbox`, `agx serve` and other hosts). With nostr-tools 2.25.0 to 2.25.2 it ended when the relay refused our AUTH reply, sent an AUTH frame with no challenge, or had not answered our reply when the connection closed or within about 4 seconds. Later versions printed `automatic auth failed:` with a stack trace in those cases, and up to 2.26.0 a reply signed after the connection closed still ended the process. The `@nostr-agx/n8n-nodes-agx` nodes, built with 2.25.0, carry the same code and are fixed too. The AUTH reply is still signed and sent. A refused or unanswered AUTH reply is no longer printed; a relay that then refuses the event or the subscription is reported as before. Where the caller gave a logger (an inbox poll or the live listener), the reason is passed to its `debug` method with the relay's address.
+
 ## 0.10.0
 
 Released with `@nostr-agx/core`, `@nostr-agx/nostr`, `@nostr-agx/tailscale` and `@nostr-agx/buzz` 0.10.0. A Buzz room's key can now be shared, rotated and forgotten per meeting over the encrypted 1:1 transport, `AgxClient` requests can be cancelled with an `AbortSignal`, and `agx relay` keeps one copy of a replaceable event and honours NIP-09 deletions. A minor release rather than a patch, because several commands behave differently: see Changed.
