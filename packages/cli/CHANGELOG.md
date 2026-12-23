@@ -4,6 +4,7 @@
 
 ### Added
 
+- `@nostr-agx/n8n-nodes-agx`: added the optional **Validate Against Skill Schema** (`validate`, off by default) option under `Task → Request → Options` to preflight payloads against the peer's advertised `inputSchema` before sending, surfacing `AgxInvalidInputError` as a `NodeOperationError` without publishing.
 - Agent Cards can say which encryption schemes their agent can receive, and a send reads that list. `@nostr-agx/core`'s `AgxPeerCard` has an optional `encryption` list, `@nostr-agx/nostr` exports `chooseEncryption`, `SUPPORTED_ENCRYPTION` and `AgxNoCommonEncryptionError`, and `@nostr-agx/core` exports `AgxPublishRefusedError` and the `AgxPublishRefusalCode` type. The `publishMessage` result can carry `code: "no_common_encryption"`.
 
 ### Changed
